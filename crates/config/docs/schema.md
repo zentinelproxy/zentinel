@@ -640,7 +640,8 @@ Web Application Firewall configuration.
 | `inspect-request-body` | `bool` | `true` | Send request bodies to the route's agents that subscribe to `request_body`. `#false` keeps them from every agent. Without a `waf` block, request bodies go to those agents too, with the defaults below except `content-types` (every content type is sent) |
 | `inspect-response-body` | `bool` | `false` | Inspect response bodies |
 | `max-inspection-bytes` | `u64` | `1048576` | The most of a request body held for the agents in `request-body-mode "buffer"`, counted as received. A content-coded body may not decode to more than this either (`decompress`), in every mode that decodes it. A body of up to this many bytes is sent whole; a longer one is not sent to any agent, and each agent's filter `failure-mode` decides (see below). With `0`, every body that is not empty is a longer one. The response-body byte count kept for `inspect-response-body` is capped by it too; it is only traced, and never refuses or changes a response |
-| `content-types` | `[string]` | *form/json/xml* | Content types to inspect |
+| `content-types` | `[string]` | *form/json/xml* | Content types to inspect. An entry matches as a case-insensitive prefix, and `type/subtype` also matches `type/<name>+subtype` (see [below](#which-request-bodies-are-inspected-content-types)). A request with a body and no `Content-Type` is inspected whatever the list says, unless `inspect-untyped-bodies` is `#false`. A `Content-Type` with a byte outside visible ASCII is inspected whatever the list says |
+| `inspect-untyped-bodies` | `bool` | `true` | Inspect the body of a request that has no `Content-Type` (absent or blank) whatever `content-types` lists. `#false` leaves such a request to the list, where it is matched as the empty string; a `Content-Type` with a byte outside visible ASCII is not "none" and is inspected either way (see [below](#which-request-bodies-are-inspected-content-types)) |
 | `decompress` | `bool` | `true` | Decode a request body in a supported `Content-Encoding` (`gzip`, `x-gzip`, `deflate`, `br`) for the agents, within `max-decompression-ratio` and `max-inspection-bytes`. With `#false`, such a body is not decoded and follows the agents' `failure-mode` (see below) |
 | `max-decompression-ratio` | `f32` | `100.0` | The largest ratio of decoded to received size |
 
@@ -670,11 +671,13 @@ passed on without being inspected, and the agent's `failure-mode` was never
 applied to it. Only bodies that are inspected are affected: those of agents
 that subscribe to `request_body` (and whose filter does not set
 `inspect-body #false`), unless `inspect-request-body` is `#false`, and only
-of a content type that `content-types` allows. With a `waf` block that is
-`content-types`, by default `application/x-www-form-urlencoded`,
-`multipart/form-data`, `application/json`, `application/xml` and `text/xml`;
-without a `waf` block it is every content type. On such a route, by default
-a body over 1 MiB is now refused with 413.
+of a content type that `content-types` allows, or of none (see
+[below](#which-request-bodies-are-inspected-content-types)). With a `waf`
+block that is `content-types`, by default
+`application/x-www-form-urlencoded`, `multipart/form-data`,
+`application/json`, `application/xml` and `text/xml`; without a `waf` block
+it is every content type. On such a route, by default a body over 1 MiB is
+now refused with 413.
 
 A body in a `Content-Encoding` that is decoded for the agents (see
 [Content-coded request bodies](#content-coded-request-bodies)) is over the
@@ -794,6 +797,67 @@ where before it was sent to the agents compressed. Where decoding fails, an
 it. A body that decodes to more than `max-inspection-bytes` was decoded up
 to ten times that, with `decompress #true` set, and was refused with 400 past
 it; it is now over the inspection limit, as above.
+
+#### Which request bodies are inspected (`content-types`)
+
+An entry of `content-types` is compared without regard to ASCII case
+(RFC 9110 section 8.3.1), ignoring leading whitespace and the parameters
+(`; charset=utf-8`) of the request's `Content-Type`. It matches as a prefix,
+so `application/json` covers `application/json; charset=utf-8`. An entry
+`type/subtype` also matches the structured-syntax media types (RFC 6839) of
+the same top-level type that end in `+subtype`, `type/<name>+subtype`, with
+or without parameters:
+
+| Entry | Also matches |
+|-------|--------------|
+| `application/json` | `application/vnd.api+json`, `application/problem+json`, `application/merge-patch+json` |
+| `application/xml` | `application/soap+xml`, `application/atom+xml` |
+| `text/xml` | `text/foo+xml` |
+
+The top-level type has to be the same as the entry's. `text/vnd.api+json` is
+not covered by `application/json`, and `image/svg+xml` is not covered by
+`application/xml`: such a type is often handled as something else (an image,
+for `image/svg+xml`), and one that is to be inspected can be written as an
+entry of its own. A list without an `application/json` entry does not cover
+the `+json` types either. The rule reads an entry without its own
+parameters, and a request with several `Content-Type` headers is inspected
+when any one of them matches.
+
+A request that has a body and no `Content-Type` (absent or blank) is
+inspected whatever `content-types` lists, as the proxy cannot tell how the
+upstream will read that body. With `inspect-untyped-bodies #false` such a
+request is matched as the empty string instead, so it is inspected only if
+the list has an empty entry (`""`), which matches every request. A request
+without a body is matched that way too. Whether a request has a body is
+Pingora's decision: for HTTP/1 from the framing (a `Content-Length` other
+than 0, or a `Transfer-Encoding`), for HTTP/2 from the stream.
+
+`Content-Type` values are compared as bytes. A byte outside visible ASCII in a
+parameter (`application/json; x=\xff`) does not hide the media type, so the
+entry and the `+subtype` rule still match it; and a value with such a byte that
+matches no entry is inspected anyway, whatever the list and
+`inspect-untyped-bodies` say, as the proxy cannot tell which media type the
+upstream will read from it.
+
+All of this is the matching of the `waf` block's `content-types`. Without a
+`waf` block there is no list and every request body is inspected already, so
+nothing changes.
+
+This is a change where a `waf` block's list applies (see above for which
+bodies are inspected): before, the default list did not match a body of a
+structured-syntax media type such as `application/vnd.api+json`, and a body
+without a `Content-Type` was matched as the empty string, so the agents
+were sent neither. They are now sent both, by default. The agents see more
+requests, with the load and the latency that adds. These bodies are held to
+`max-inspection-bytes` and to the agents' `failure-mode`: on a route whose
+agent fails `closed`, an upload with no `Content-Type` that is over the
+limit, such as one sent with `curl -T`, is now refused with 413 where it
+went through before, and a `Content-Encoding` is decoded or refused as
+described above. To leave bodies with no `Content-Type` to the list
+again, set `inspect-untyped-bodies #false`; listing the types in
+`content-types` does not do it. To keep bodies from the agents
+altogether, use `inspect-body #false` on the agent's filter
+for one agent, or `inspect-request-body #false` for all of them.
 
 ---
 
