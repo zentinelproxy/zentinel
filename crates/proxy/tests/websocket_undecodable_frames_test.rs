@@ -16,6 +16,18 @@
 //!   never arrive, and the route's agents see the frames;
 //! - `websocket-max-frame-size` raises the limit;
 //! - a route without inspection is left alone.
+//!
+//! The connections the tests use are checked first: Pingora's proxy loop can
+//! end an upgraded connection right after the 101, on any route, when the
+//! backend's answer is already readable the first time the loop looks
+//! (`proxy_handle_upstream` in `proxy_h1.rs`: the request's empty body is
+//! queued before the response is read, and a body that ends after an
+//! upgrade ends the connection). The client then reads the end of the
+//! connection, which is what these tests expect after a frame the proxy
+//! cannot decode. So each connection first sends a ping, which the backend
+//! answers. A connection that the proxy ends after the 101 and before the
+//! pong is replaced: a test tries up to `UPGRADE_ATTEMPTS` times, and each
+//! failed try is reported. Any other answer, or none, fails the test at once.
 
 #![cfg(unix)]
 
@@ -30,9 +42,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::protocol::Role;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use zentinel_agent_protocol::v2::server::AgentHandlerV2;
 use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
@@ -43,6 +56,10 @@ const MIB: usize = 1024 * 1024;
 
 /// How long to wait for something that should happen.
 const WAIT: Duration = Duration::from_secs(5);
+
+/// How many times in a row a test tries to upgrade a connection that the
+/// proxy then keeps, when the proxy ends one right after the 101.
+const UPGRADE_ATTEMPTS: usize = 5;
 
 /// The ports a proxy of this file listens on.
 ///
@@ -124,7 +141,10 @@ fn extension_lines(head: &str) -> Vec<String> {
         .collect()
 }
 
-/// Accepts WebSocket upgrades and acts by the last segment of the path:
+/// Accepts WebSocket upgrades. The first thing a client sends is a ping (see
+/// `RawClient::connect`), which is answered with a pong before anything else;
+/// a connection that ends before the ping is not recorded. After that, the
+/// backend acts by the last segment of the path:
 ///
 /// - `echo`: echoes text and binary messages;
 /// - `silent`: counts what the client sends;
@@ -135,9 +155,8 @@ fn extension_lines(head: &str) -> Vec<String> {
 ///   the proxy closes the connection;
 /// - `big`: first sends the header of a frame larger than the default limit
 ///   and a few bytes of its payload, then counts;
-/// - `ready`: answers the first thing the client sends with a pong. It is
-///   not recorded, so a test can tell that the proxy upgrades and stays
-///   connected before it starts.
+/// - `ready`: does nothing more, and is not recorded: a test uses it to tell
+///   that the proxy upgrades and stays connected before it starts.
 fn spawn_backend(listener: StdTcpListener) -> Arc<Backend> {
     let backend = Arc::new(Backend::default());
     listener.set_nonblocking(true).unwrap();
@@ -180,11 +199,6 @@ async fn serve(mut stream: TcpStream, backend: Arc<Backend>) {
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
-    let ready = target.ends_with("/ready");
-    if !ready {
-        backend.heads.lock().unwrap().push(head);
-    }
-
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
          connection: Upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
@@ -194,15 +208,21 @@ async fn serve(mut stream: TcpStream, backend: Arc<Backend>) {
         return;
     }
 
-    match target.rsplit('/').next().unwrap_or("") {
-        "ready" => {
-            if let Ok(n) = stream.read(&mut chunk).await {
-                if n > 0 {
-                    let _ = stream.write_all(&[0x8A, 0]).await;
-                }
-            }
-            return;
-        }
+    // The client's ping. A connection the proxy did not keep ends here.
+    let mut ping = [0u8; 6];
+    if stream.read_exact(&mut ping).await.is_err()
+        || ping[0] != PING
+        || stream.write_all(&[PONG, 0]).await.is_err()
+    {
+        return;
+    }
+    let mode = target.rsplit('/').next().unwrap_or("");
+    if mode != "ready" {
+        backend.heads.lock().unwrap().push(head);
+    }
+
+    match mode {
+        "ready" => return,
         "echo" => {
             let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
             while let Some(Ok(message)) = ws.next().await {
@@ -286,6 +306,11 @@ impl AgentHandlerV2 for Counter {
 
     async fn on_websocket_frame(&self, event: WebSocketFrameEvent) -> AgentResponse {
         use base64::Engine;
+        // The pings that check a connection, and their pongs, are not what
+        // the tests count.
+        if event.opcode == "ping" || event.opcode == "pong" {
+            return AgentResponse::websocket_allow();
+        }
         self.frames.fetch_add(1, Ordering::SeqCst);
         let size = base64::engine::general_purpose::STANDARD
             .decode(&event.data)
@@ -453,19 +478,15 @@ observability {{
 /// accept connections, answer an upgrade with 101, and still answer a ping on
 /// the upgraded connection. A proxy that is still starting up can accept the
 /// connection and still reset it, or end an upgraded connection at once, so
-/// listening on the port is not enough.
+/// listening on the port is not enough. This is the only place that waits
+/// for the proxy to start.
 async fn wait_until_upgrades_hold(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let failure = match RawClient::try_connect(port, "/plain/ready", &[]).await {
+        let failure = match RawClient::try_hold(port, "/plain/ready", &[]).await {
+            Ok(Hold::Held(_)) => return,
+            Ok(Hold::Ended) => "the connection ended after the upgrade".to_string(),
             Err(e) => e,
-            Ok(mut client) => {
-                client.send(&client_frame(0x89, b"")).await;
-                match client.read_frame(Duration::from_secs(2)).await {
-                    Read::Frame(0x8A, _) => return,
-                    other => format!("no pong after the upgrade: {other:?}"),
-                }
-            }
         };
         assert!(
             Instant::now() < deadline,
@@ -495,14 +516,48 @@ enum Read {
     Nothing,
 }
 
+/// What `RawClient::try_hold` found.
+enum Hold {
+    /// The proxy answered the ping.
+    Held(RawClient),
+    /// The proxy ended the connection after the 101 and before the pong.
+    Ended,
+}
+
 const CLOSE: u8 = 0x88;
+const PING: u8 = 0x89;
+const PONG: u8 = 0x8A;
 
 impl RawClient {
-    /// Upgrade `path`, with `extra` request headers, and check for a 101.
+    /// Upgrade `path`, with `extra` request headers, and check with a ping
+    /// that the proxy keeps the connection. One that the proxy ends right
+    /// after the 101, before it answers the ping, is dropped and replaced: this
+    /// tries up to `UPGRADE_ATTEMPTS` times. Anything else fails the test.
     async fn connect(port: u16, path: &str, extra: &[(&str, &str)]) -> RawClient {
-        Self::try_connect(port, path, extra)
-            .await
-            .unwrap_or_else(|e| panic!("could not upgrade {path}: {e}"))
+        for attempt in 1..=UPGRADE_ATTEMPTS {
+            match Self::try_hold(port, path, extra).await {
+                Ok(Hold::Held(client)) => return client,
+                Ok(Hold::Ended) => eprintln!(
+                    "the proxy ended an upgraded connection to {path} before it answered \
+                     a ping (attempt {attempt} of {UPGRADE_ATTEMPTS})"
+                ),
+                Err(e) => panic!("could not upgrade {path} and keep the connection: {e}"),
+            }
+        }
+        panic!("the proxy ended {UPGRADE_ATTEMPTS} upgraded connections to {path} in a row");
+    }
+
+    /// One attempt to upgrade `path` and check the connection with a ping.
+    /// `Err` is anything but the proxy ending the connection after the 101:
+    /// no 101, a frame that is not a pong, or no answer in time.
+    async fn try_hold(port: u16, path: &str, extra: &[(&str, &str)]) -> Result<Hold, String> {
+        let mut client = Self::try_connect(port, path, extra).await?;
+        client.send_until_closed(&client_frame(PING, b"")).await;
+        match client.read_frame(WAIT).await {
+            Read::Frame(PONG, _) => Ok(Hold::Held(client)),
+            Read::Eof => Ok(Hold::Ended),
+            other => Err(format!("no pong after the upgrade: {other:?}")),
+        }
     }
 
     /// Upgrade `path`, with `extra` request headers: the client, or what went
@@ -615,6 +670,60 @@ impl RawClient {
     }
 }
 
+/// The upgrade request for `path`, as a WebSocket client library sends it.
+fn ws_request(port: u16, path: &str) -> Request<()> {
+    format!("ws://127.0.0.1:{port}{path}")
+        .into_client_request()
+        .unwrap()
+}
+
+/// Upgrade with a WebSocket client library, and check with a ping that the
+/// proxy keeps the connection, as `RawClient::connect` does: a connection
+/// that the proxy ends after the 101 is replaced, trying up to
+/// `UPGRADE_ATTEMPTS` times, and anything else fails the test.
+async fn connect_ws(request: Request<()>) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let uri = request.uri().to_string();
+    for attempt in 1..=UPGRADE_ATTEMPTS {
+        let (mut ws, _) = tokio_tungstenite::connect_async(request.clone())
+            .await
+            .unwrap_or_else(|e| panic!("could not upgrade {uri}: {e}"));
+        match ws.send(Message::Ping(Bytes::new())).await {
+            Err(e) if connection_ended(&e) => {}
+            Err(e) => panic!("could not ping {uri}: {e}"),
+            Ok(()) => match tokio::time::timeout(WAIT, ws.next()).await {
+                Ok(Some(Ok(Message::Pong(_)))) => return ws,
+                Ok(None) => {}
+                Ok(Some(Err(e))) if connection_ended(&e) => {}
+                other => panic!("no pong from {uri} after the upgrade: {other:?}"),
+            },
+        }
+        eprintln!(
+            "the proxy ended an upgraded connection to {uri} before it answered \
+             a ping (attempt {attempt} of {UPGRADE_ATTEMPTS})"
+        );
+    }
+    panic!("the proxy ended {UPGRADE_ATTEMPTS} upgraded connections to {uri} in a row");
+}
+
+/// Whether the client library reports that the peer ended the connection
+/// without a closing handshake.
+fn connection_ended(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+    use tokio_tungstenite::tungstenite::Error;
+    match e {
+        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        Error::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
 /// A masked client frame with a payload of up to 125 bytes.
 fn client_frame(first: u8, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() <= 125);
@@ -679,7 +788,10 @@ async fn a_client_frame_with_an_rsv_bit_closes_with_1002_and_is_not_forwarded() 
     let setup = setup().await;
     let mut client = RawClient::connect(setup.port, "/inspected/silent", &[]).await;
 
-    // A text frame with RSV1 set: what a compressed frame looks like.
+    // A text frame with RSV1 set: what a compressed frame looks like. The
+    // proxy has read all of it, and it writes and flushes the close frame
+    // before it ends the connection: the client reads the close frame, and
+    // the end of the connection after it.
     client.send(&client_frame(0xC1, b"hello")).await;
 
     assert_eq!(client.close_code().await, 1002);
@@ -689,7 +801,8 @@ async fn a_client_frame_with_an_rsv_bit_closes_with_1002_and_is_not_forwarded() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_frame_with_an_rsv_bit_closes_with_1002_and_is_not_forwarded() {
     let setup = setup().await;
-    // The backend sends a text frame with RSV1 set as soon as it upgrades.
+    // The backend sends a text frame with RSV1 set as soon as it has
+    // answered the client's ping.
     let mut client = RawClient::connect(setup.port, "/inspected/rsv1", &[]).await;
 
     assert_eq!(client.close_code().await, 1002);
@@ -714,6 +827,14 @@ async fn a_client_frame_before_an_undecodable_one_in_the_same_read_is_forwarded_
     client.send(&data).await;
 
     assert_eq!(client.close_code().await, 1002);
+    // The valid frame goes on to the backend while the proxy waits for the
+    // client's answer, and the answer ends the connection: a frame that has
+    // not been written to the backend by then is not delivered. So the
+    // answer is sent once the backend has the frame.
+    eventually("the backend to receive the valid frame", || {
+        setup.backend.received.load(Ordering::SeqCst) >= good.len()
+    })
+    .await;
     client
         .send_until_closed(&client_frame(CLOSE, &1002u16.to_be_bytes()))
         .await;
@@ -755,10 +876,7 @@ async fn a_frame_too_large_for_the_agent_transport_follows_the_failure_mode() {
     // an agent carries once it is base64-encoded (16 MiB). The call to the
     // agent fails; under `failure-mode "open"` the frame goes on.
     let message = vec![b'x'; 13 * MIB];
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/huge/echo", setup.port))
-            .await
-            .unwrap();
+    let mut ws = connect_ws(ws_request(setup.port, "/huge/echo")).await;
     ws.send(Message::binary(message.clone())).await.unwrap();
     let echoed = tokio::time::timeout(WAIT, ws.next())
         .await
@@ -848,7 +966,8 @@ async fn a_client_that_sends_the_whole_oversized_frame_is_not_forwarded_either()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_frame_over_the_limit_closes_with_1009() {
     let setup = setup().await;
-    // The backend sends the header of a 2 MiB frame as soon as it upgrades.
+    // The backend sends the header of a 2 MiB frame as soon as it has
+    // answered the client's ping.
     let mut client = RawClient::connect(setup.port, "/inspected/big", &[]).await;
 
     assert_eq!(client.close_code().await, 1009);
@@ -870,15 +989,13 @@ async fn an_inspected_route_negotiates_no_extension_and_still_inspects_frames() 
         &["Permessage-Deflate", "x-webkit-deflate-frame"],
     ];
     for (n, lines) in offers.iter().enumerate() {
-        let mut request = format!("ws://127.0.0.1:{}/inspected/echo", setup.port)
-            .into_client_request()
-            .unwrap();
+        let mut request = ws_request(setup.port, "/inspected/echo");
         for line in *lines {
             request
                 .headers_mut()
                 .append("Sec-WebSocket-Extensions", line.parse().unwrap());
         }
-        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut ws = connect_ws(request).await;
 
         let frames_before = setup.frames.load(Ordering::SeqCst);
         ws.send(Message::text("hello")).await.unwrap();
@@ -909,14 +1026,12 @@ async fn an_inspected_route_negotiates_no_extension_and_still_inspects_frames() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_without_inspection_passes_the_extension_offer_on() {
     let setup = setup().await;
-    let mut request = format!("ws://127.0.0.1:{}/plain/echo", setup.port)
-        .into_client_request()
-        .unwrap();
+    let mut request = ws_request(setup.port, "/plain/echo");
     request.headers_mut().append(
         "Sec-WebSocket-Extensions",
         "permessage-deflate".parse().unwrap(),
     );
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut ws = connect_ws(request).await;
     ws.send(Message::text("hello")).await.unwrap();
     let echoed = tokio::time::timeout(WAIT, ws.next())
         .await
@@ -957,10 +1072,7 @@ async fn a_route_without_inspection_forwards_frames_as_before() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn websocket_max_frame_size_raises_the_limit() {
     let setup = setup().await;
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/wide/echo", setup.port))
-            .await
-            .unwrap();
+    let mut ws = connect_ws(ws_request(setup.port, "/wide/echo")).await;
 
     // 1.5 MiB: over the default limit, under this route's 4MB.
     let message = vec![b'x'; MIB + MIB / 2];
