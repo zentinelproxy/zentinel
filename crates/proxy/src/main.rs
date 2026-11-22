@@ -842,11 +842,18 @@ fn manual_cert_files(
 /// `https` and `h2` are built the same way. `h3` is not: configuration
 /// validation and startup both reject it, so no TLS listener is ever built for
 /// one and nothing is issued for it.
+///
+/// Every protocol is listed, with no wildcard arm, so that a new protocol does
+/// not compile until it is decided here. The match on the protocol in
+/// `run_server` is exhaustive in the same way, and its TLS arm covers the same
+/// protocols as this function.
 fn serves_tls(protocol: zentinel_config::ListenerProtocol) -> bool {
-    matches!(
-        protocol,
-        zentinel_config::ListenerProtocol::Https | zentinel_config::ListenerProtocol::Http2
-    )
+    use zentinel_config::ListenerProtocol;
+
+    match protocol {
+        ListenerProtocol::Https | ListenerProtocol::Http2 => true,
+        ListenerProtocol::Http | ListenerProtocol::H2c | ListenerProtocol::Http3 => false,
+    }
 }
 
 /// Whether ACME initialization issues this listener's default certificate.
@@ -1445,6 +1452,9 @@ fn run_server(
             // They used to differ only in that `h2` fell through to a catch-all
             // and bound nothing at all (#377).
             zentinel_config::ListenerProtocol::Https | zentinel_config::ListenerProtocol::Http2 => {
+                // The protocols of this arm are the ones `serves_tls` accepts,
+                // and those are the listeners built above.
+                debug_assert!(serves_tls(listener.protocol));
                 let Some(built) = tls_listeners.remove(listener.id.as_str()) else {
                     anyhow::bail!("TLS listener '{}' was not built", listener.id);
                 };
