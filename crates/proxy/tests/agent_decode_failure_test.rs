@@ -11,6 +11,10 @@
 //! agent, except that it replaces the payload of a request-headers event for
 //! a path containing `garbled` with one that is not an event. That is what
 //! the agent sees when the two sides disagree about the shape of an event.
+//!
+//! A second test garbles every `RequestComplete` instead. The proxy never
+//! reads the reply to that event, and the connection it travels on carries the
+//! calls of other requests, so the agent must not close it.
 
 #![cfg(unix)]
 
@@ -115,8 +119,24 @@ fn garbled(payload: &[u8]) -> Option<Vec<u8>> {
     Some(serde_json::to_vec(&serde_json::json!({ "correlation_id": correlation_id })).unwrap())
 }
 
+/// Which events the relay replaces with a payload that is not an event.
+#[derive(Clone, Copy, PartialEq)]
+enum Garbling {
+    /// The request headers of a path containing `garbled`.
+    RequestHeaders,
+    /// Those, and every `RequestComplete`.
+    RequestHeadersAndRequestComplete,
+}
+
+/// `payload` of a `RequestComplete`, reduced to its correlation id.
+fn garbled_request_complete(payload: &[u8]) -> Option<Vec<u8>> {
+    let event: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let correlation_id = event["correlation_id"].as_str()?;
+    Some(serde_json::to_vec(&serde_json::json!({ "correlation_id": correlation_id })).unwrap())
+}
+
 /// What the relay forwards to the agent in place of `payload`.
-fn rewrite(msg_type: MessageType, payload: Vec<u8>) -> Vec<u8> {
+fn rewrite(msg_type: MessageType, payload: Vec<u8>, garbling: Garbling) -> Vec<u8> {
     match msg_type {
         // Offer JSON only, so that the relay can read what it forwards
         // whatever encodings the proxy was built to speak.
@@ -130,12 +150,15 @@ fn rewrite(msg_type: MessageType, payload: Vec<u8>) -> Vec<u8> {
             serde_json::to_vec(&handshake).unwrap()
         }
         MessageType::RequestHeaders => garbled(&payload).unwrap_or(payload),
+        MessageType::RequestComplete if garbling == Garbling::RequestHeadersAndRequestComplete => {
+            garbled_request_complete(&payload).unwrap_or(payload)
+        }
         _ => payload,
     }
 }
 
 /// Carry one proxy connection to the agent and back until either side ends.
-async fn relay_connection(proxy: UnixStream, agent_socket: PathBuf) {
+async fn relay_connection(proxy: UnixStream, agent_socket: PathBuf, garbling: Garbling) {
     let Ok(agent) = UnixStream::connect(&agent_socket).await else {
         return;
     };
@@ -144,7 +167,7 @@ async fn relay_connection(proxy: UnixStream, agent_socket: PathBuf) {
 
     let to_agent = async {
         while let Ok((msg_type, payload)) = read_message(&mut proxy_read).await {
-            let payload = rewrite(msg_type, payload);
+            let payload = rewrite(msg_type, payload, garbling);
             if write_message(&mut agent_write, msg_type, &payload)
                 .await
                 .is_err()
@@ -173,7 +196,7 @@ struct AgentProcess {
 }
 
 impl AgentProcess {
-    fn start(name: &'static str, dir: &Path) -> Self {
+    fn start(name: &'static str, dir: &Path, garbling: Garbling) -> Self {
         let events = Arc::new(AtomicUsize::new(0));
         let agent_socket = dir.join(format!("{name}.agent.sock"));
         let relay_socket = dir.join(format!("{name}.sock"));
@@ -208,7 +231,7 @@ impl AgentProcess {
         let upstream = agent_socket.clone();
         rt.spawn(async move {
             while let Ok((proxy, _)) = listener.accept().await {
-                tokio::spawn(relay_connection(proxy, upstream.clone()));
+                tokio::spawn(relay_connection(proxy, upstream.clone(), garbling));
             }
         });
 
@@ -316,53 +339,81 @@ fn wait_served(port: u16, path: &str) {
     }
 }
 
+/// The proxy, its backend, and the two agents behind their relays.
+struct Rig {
+    // Fields drop in this order: the proxy is killed first, then the agents
+    // stop, and the directory with their sockets goes last.
+    _proxy: Proxy,
+    closed: AgentProcess,
+    open: AgentProcess,
+    backend_hits: Arc<AtomicUsize>,
+    port: u16,
+    _dir: tempfile::TempDir,
+}
+
+impl Rig {
+    fn start(garbling: Garbling) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = AgentProcess::start("closed-agent", dir.path(), garbling);
+        let open = AgentProcess::start("open-agent", dir.path(), garbling);
+
+        let backend_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let backend = backend_listener.local_addr().unwrap().port();
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        spawn_backend(backend_listener, Arc::clone(&backend_hits));
+
+        // The proxy binds its own listener, so the port is found and released.
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let kdl = dir.path().join("zentinel.kdl");
+        std::fs::write(
+            &kdl,
+            config(port, backend, &closed.relay_socket, &open.relay_socket),
+        )
+        .unwrap();
+        let proxy = Proxy(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(&kdl)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the proxy never listened");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        Self {
+            _proxy: proxy,
+            closed,
+            open,
+            backend_hits,
+            port,
+            _dir: dir,
+        }
+    }
+}
+
 #[test]
 fn an_event_the_agent_cannot_decode_follows_the_failure_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    let closed = AgentProcess::start("closed-agent", dir.path());
-    let open = AgentProcess::start("open-agent", dir.path());
-
-    let backend_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend = backend_listener.local_addr().unwrap().port();
-    let backend_hits = Arc::new(AtomicUsize::new(0));
-    spawn_backend(backend_listener, Arc::clone(&backend_hits));
-
-    // The proxy binds its own listener, so the port is found and released.
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let kdl = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &kdl,
-        config(port, backend, &closed.relay_socket, &open.relay_socket),
-    )
-    .unwrap();
-    let _proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&kdl)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let rig = Rig::start(Garbling::RequestHeaders);
+    let port = rig.port;
 
     // Through the relay, events the agents can read are served.
     wait_served(port, "/closed/a");
     wait_served(port, "/open/a");
-    assert!(closed.events.load(Ordering::SeqCst) >= 1);
-    assert!(open.events.load(Ordering::SeqCst) >= 1);
+    assert!(rig.closed.events.load(Ordering::SeqCst) >= 1);
+    assert!(rig.open.events.load(Ordering::SeqCst) >= 1);
 
     // An event the `closed` agent cannot decode is a failure of the agent: the
     // request is stopped, and never reaches the backend.
-    let hits_before = backend_hits.load(Ordering::SeqCst);
+    let hits_before = rig.backend_hits.load(Ordering::SeqCst);
     let (status, body) = get(port, "/closed/garbled");
     assert_eq!(
         status, 503,
@@ -370,7 +421,7 @@ fn an_event_the_agent_cannot_decode_follows_the_failure_mode() {
     );
     assert_ne!(body, BACKEND_BODY);
     assert_eq!(
-        backend_hits.load(Ordering::SeqCst),
+        rig.backend_hits.load(Ordering::SeqCst),
         hits_before,
         "a request the agent could not read reached the backend"
     );
@@ -388,4 +439,29 @@ fn an_event_the_agent_cannot_decode_follows_the_failure_mode() {
     // requests.
     wait_served(port, "/closed/b");
     wait_served(port, "/open/b");
+}
+
+/// A `RequestComplete` the agent cannot decode is not a failure of the agent
+/// as far as the proxy is concerned: it never reads the reply. The connection
+/// it travelled on carries other requests' calls, and a `closed` agent turns
+/// every one of them that fails into a 503.
+#[test]
+fn an_undecodable_request_complete_does_not_fail_other_requests() {
+    let rig = Rig::start(Garbling::RequestHeadersAndRequestComplete);
+    wait_served(rig.port, "/closed/first");
+
+    // Every one of these ends with a `RequestComplete` the agent cannot read.
+    let mut failed = Vec::new();
+    for n in 0..40 {
+        let path = format!("/closed/{n}");
+        let (status, body) = get(rig.port, &path);
+        if (status, body.as_str()) != (200, BACKEND_BODY) {
+            failed.push(format!("{path}: {status} {body:?}"));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "requests failed because of another request's `RequestComplete`: {failed:?}"
+    );
+    assert!(rig.closed.events.load(Ordering::SeqCst) >= 40);
 }
