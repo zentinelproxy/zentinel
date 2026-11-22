@@ -10,7 +10,7 @@ use pingora::prelude::*;
 use pingora::protocols::Digest;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::Peer;
-use pingora_cache::key::HashBinary;
+use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::{
     CacheKey, CacheMeta, ForcedFreshness, HitHandler, NoCacheReason, RespCacheable,
 };
@@ -24,7 +24,8 @@ use crate::cache::{get_cache_eviction, get_cache_lock, get_cache_storage};
 use crate::disk_cache::DiskHitHandler;
 use crate::hybrid_cache::HybridHitHandler;
 use crate::inference::{
-    extract_inference_content, is_sse_response, PromptInjectionResult, StreamingTokenCounter,
+    extract_inference_content, is_sse_response, BlockCause, PromptInjectionResult,
+    StreamingTokenCounter,
 };
 use crate::logging::{AccessLogEntry, AuditEventType, AuditLogEntry};
 use crate::rate_limit::HeaderAccessor;
@@ -1157,6 +1158,9 @@ impl ProxyHttp for ZentinelProxy {
         {
             pool.release_half_open_slot(ticket).await;
         }
+        // The mark `error_while_proxy` sets belongs to one attempt: clear it
+        // for the attempt that starts here.
+        ctx.attempt_failure_reported = false;
 
         // Delay before this attempt at the *request*, from the route's policy.
         // upstream_peer is re-entered by Pingora's retry loop, so this is where
@@ -1734,119 +1738,6 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
-        // Prompt injection guardrail (for inference routes)
-        if let Some(ref route_config) = ctx.route_config {
-            if let Some(ref inference) = route_config.inference {
-                if let Some(ref guardrails) = inference.guardrails {
-                    if let Some(ref pi_config) = guardrails.prompt_injection {
-                        if pi_config.enabled && !ctx.body_buffer.is_empty() {
-                            ctx.guardrails_enabled = true;
-
-                            // Extract content from request body
-                            if let Some(content) = extract_inference_content(&ctx.body_buffer) {
-                                let result = self
-                                    .guardrail_processor
-                                    .check_prompt_injection(
-                                        pi_config,
-                                        &content,
-                                        ctx.inference_model.as_deref(),
-                                        ctx.route_id.as_deref(),
-                                        ctx.agent_correlation_id(),
-                                    )
-                                    .await;
-
-                                match result {
-                                    PromptInjectionResult::Blocked {
-                                        status,
-                                        message,
-                                        detections,
-                                    } => {
-                                        warn!(
-                                            correlation_id = %ctx.trace_id,
-                                            agent_correlation_id = %ctx.agent_correlation_id(),
-                                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                                            detection_count = detections.len(),
-                                            "Prompt injection detected, blocking request"
-                                        );
-
-                                        self.metrics.record_blocked_request("prompt_injection");
-
-                                        // Store detection categories for logging
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-
-                                        // Audit log the block
-                                        let audit_entry = AuditLogEntry::new(
-                                            &ctx.trace_id,
-                                            AuditEventType::Blocked,
-                                            &ctx.method,
-                                            &ctx.path,
-                                            &ctx.client_ip,
-                                        )
-                                        .with_route_id(ctx.route_id.as_deref().unwrap_or("unknown"))
-                                        .with_status_code(status)
-                                        .with_reason("Prompt injection detected".to_string());
-                                        self.log_manager.log_audit(&audit_entry);
-
-                                        // Send error response
-                                        // Same JSON as `write_json_error`
-                                        // without a page for the status.
-                                        let refusal = handlers::ProxyError {
-                                            status,
-                                            message: Some(&message),
-                                            default_body: bytes::Bytes::from(format!(
-                                                r#"{{"error":"prompt_injection_blocked","message":"{}"}}"#,
-                                                message
-                                            )),
-                                            default_content_type: "application/json",
-                                            headers: Vec::new(),
-                                        };
-                                        self.write_proxy_error(session, ctx, refusal).await?;
-                                        return Ok(true);
-                                    }
-                                    PromptInjectionResult::Detected { detections } => {
-                                        // Log but allow
-                                        warn!(
-                                            correlation_id = %ctx.trace_id,
-                                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                                            detection_count = detections.len(),
-                                            "Prompt injection detected (logged only)"
-                                        );
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-                                    }
-                                    PromptInjectionResult::Warning { detections } => {
-                                        // Set flag for response header
-                                        ctx.guardrail_warning = true;
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-                                        debug!(
-                                            correlation_id = %ctx.trace_id,
-                                            "Prompt injection warning set"
-                                        );
-                                    }
-                                    PromptInjectionResult::Clean => {
-                                        trace!(
-                                            correlation_id = %ctx.trace_id,
-                                            "No prompt injection detected"
-                                        );
-                                    }
-                                    PromptInjectionResult::Error { message } => {
-                                        // Already logged in processor, just trace here
-                                        trace!(
-                                            correlation_id = %ctx.trace_id,
-                                            error = %message,
-                                            "Prompt injection check error (failure mode applied)"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // Geo filtering
         if let Some(route_id) = ctx.route_id.as_deref() {
             if let Some(ref route_config) = ctx.route_config {
@@ -2050,6 +1941,13 @@ impl ProxyHttp for ZentinelProxy {
                 };
                 return self.handle_builtin_route(session, ctx, &route_match).await;
             }
+        }
+
+        // Prompt check of an inference route. It needs the request body, so
+        // it runs once the checks that can refuse a request without reading
+        // one are done.
+        if self.check_prompt_guardrail(session, ctx).await? {
+            return Ok(true);
         }
 
         // API validation for API routes
@@ -2915,11 +2813,6 @@ impl ProxyHttp for ZentinelProxy {
                 .record_outcome(upstream, success, error_msg.as_deref())
                 .await;
 
-            // Report to upstream pool
-            if let Some(pool) = self.upstream_pools.get(upstream).await {
-                pool.report_result(upstream, success).await;
-            }
-
             if !success {
                 warn!(
                     correlation_id = %ctx.trace_id,
@@ -3704,27 +3597,44 @@ impl ProxyHttp for ZentinelProxy {
 
     /// Generate the cache key for this request.
     ///
-    /// The cache key uniquely identifies the cached response. It typically
-    /// includes the method, host, path, and potentially query parameters.
+    /// The cache key uniquely identifies the cached response. It is made of
+    /// the route, the method, the normalized host, the path and the query
+    /// (see `response_cache_key` in the `cache` module).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no route has been matched for the request. Pingora
+    /// then disables caching for that request and logs a warning.
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
+        // The cache is only enabled once a route has matched
+        // (`request_cache_filter`), so this is not expected to fail.
+        let Some(route_id) = ctx.route_id.as_deref() else {
+            return Err(Error::explain(
+                ErrorType::InternalError,
+                "response cache key requested before a route was matched",
+            ));
+        };
+
         let req_header = session.req_header();
         let method = req_header.method.as_str();
         let path = req_header.uri.path();
-        let host = ctx.host.as_deref().unwrap_or("unknown");
+        let host = ctx.host.as_deref().unwrap_or("");
         let query = req_header.uri.query();
 
-        // Generate cache key using our cache manager
-        let key_string = crate::cache::CacheManager::generate_cache_key(method, host, path, query);
+        let cache_key = crate::cache::response_cache_key(route_id, method, host, path, query);
 
         trace!(
             correlation_id = %ctx.trace_id,
-            cache_key = %key_string,
+            cache_key = %cache_key.primary(),
+            route_id = %route_id,
+            method = %method,
+            host = %crate::routing::normalize_host(host),
+            path = %path,
+            query = query.unwrap_or(""),
             "Generated cache key"
         );
 
-        // Generate cache key from request URI (namespace empty, user_tag empty)
-        // CacheKey::default() was removed in Pingora 0.8.0
-        Ok(CacheKey::new(format!("{}", req_header.uri), ""))
+        Ok(cache_key)
     }
 
     /// Called when a cache miss occurs.
@@ -3951,8 +3861,8 @@ impl ProxyHttp for ZentinelProxy {
         let cache_meta = CacheMeta::new(
             fresh_until,
             now,
-            config.stale_while_revalidate_secs as u32,
-            config.stale_if_error_secs as u32,
+            crate::cache::grace_period_secs(config.stale_while_revalidate_secs),
+            crate::cache::grace_period_secs(config.stale_if_error_secs),
             header,
         );
 
@@ -4323,6 +4233,8 @@ impl ProxyHttp for ZentinelProxy {
         // its body: the upstream request is abandoned because of the
         // refusal, not because the peer failed (#610).
         if is_upstream_error(&e) && !ctx.response_blocked && !ctx.request_refused_by_agent {
+            // Counted here, once for this attempt; `logging` leaves it out.
+            ctx.attempt_failure_reported = true;
             let peer_address = peer.address().to_string();
             let upstream_pools = self.upstream_pools.clone();
             let upstream_id_owned = upstream_id.to_string();
@@ -4455,31 +4367,36 @@ impl ProxyHttp for ZentinelProxy {
             let success = outcome == TargetOutcome::Success;
 
             if let Some(pool) = self.upstream_pools.get(upstream_id).await {
-                match outcome {
-                    TargetOutcome::Success | TargetOutcome::Failure => {
-                        pool.report_result_with_latency(peer_addr, success, Some(duration))
-                            .await;
-                    }
-                    // Neither a success, which would also reset the
-                    // breaker's run of real failures, nor a failure. If the
-                    // request was a half-open trial, it gives its slot back:
-                    // nothing else will.
-                    TargetOutcome::NoResult => {
-                        if let Some(ticket) = ctx.half_open_trial.take() {
-                            pool.release_half_open_slot(ticket).await;
+                // `error_while_proxy` reports an upstream error when it
+                // happens. That attempt is already counted: reporting it
+                // here too would count one failure twice.
+                if !ctx.attempt_failure_reported {
+                    match outcome {
+                        TargetOutcome::Success | TargetOutcome::Failure => {
+                            pool.report_result_with_latency(peer_addr, success, Some(duration))
+                                .await;
+                        }
+                        // Neither a success, which would also reset the
+                        // breaker's run of real failures, nor a failure. If
+                        // the request was a half-open trial, it gives its
+                        // slot back: nothing else will.
+                        TargetOutcome::NoResult => {
+                            if let Some(ticket) = ctx.half_open_trial.take() {
+                                pool.release_half_open_slot(ticket).await;
+                            }
                         }
                     }
+                    trace!(
+                        correlation_id = %ctx.trace_id,
+                        upstream = %upstream_id,
+                        peer_address = %peer_addr,
+                        outcome = ?outcome,
+                        duration_ms = duration.as_millis(),
+                        status = status,
+                        "Reported result to adaptive load balancer"
+                    );
                 }
                 pool.decrement_active();
-                trace!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %upstream_id,
-                    peer_address = %peer_addr,
-                    outcome = ?outcome,
-                    duration_ms = duration.as_millis(),
-                    status = status,
-                    "Reported result to adaptive load balancer"
-                );
             }
 
             // Track warmth for inference routes (cold model detection)
@@ -4861,6 +4778,23 @@ fn body_too_large() -> Box<Error> {
     .into_down()
 }
 
+/// Whether a request declares a `Content-Encoding` other than `identity`.
+fn has_content_encoding(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .map(|v| {
+                    v.split(',').map(str::trim).any(|coding| {
+                        !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+                    })
+                })
+                .unwrap_or(true)
+        })
+}
+
 /// The JSON body `fail_to_proxy` answers with: `{"error":"<code> <reason>",
 /// "trace_id":"..."}`.
 ///
@@ -4894,17 +4828,21 @@ fn client_session(session: &Session) -> Option<String> {
 ///
 /// Compared exactly rather than by prefix, because `application/jsonl` and
 /// `application/json-rpc` both start with `application/json` and are not it.
+///
+/// Read from the header's bytes: a parameter with a byte outside visible
+/// ASCII must not make the media type unreadable, or a listing would be
+/// forwarded unfiltered.
 fn response_mime(resp: &ResponseHeader) -> Option<String> {
     resp.headers
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
+        .map(|v| media_type_essence(v.as_bytes()))
+}
+
+/// The media type of a `Content-Type` value: before any `;`, trimmed and
+/// lowercased.
+fn media_type_essence(value: &[u8]) -> String {
+    let essence = value.split(|&b| b == b';').next().unwrap_or_default();
+    String::from_utf8_lossy(essence.trim_ascii()).to_ascii_lowercase()
 }
 
 impl ZentinelProxy {
@@ -5931,6 +5869,255 @@ impl ZentinelProxy {
         Ok(())
     }
 
+    /// Read the whole request body in `request_filter`, bounded by the
+    /// route's body-size limit (413 above it).
+    ///
+    /// Retry buffering keeps Pingora's body loop running after the body is
+    /// consumed here, so `request_body_filter` can hand it back (see
+    /// `validate_api_request`). `what` names the reader in the log.
+    async fn read_whole_request_body(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        what: &'static str,
+    ) -> Result<Bytes, Box<Error>> {
+        let global_limit = ctx
+            .config
+            .get_or_insert_with(|| self.config_manager.current())
+            .limits
+            .max_body_size_bytes;
+        let limit = ctx.max_body_size(global_limit);
+        session.enable_retry_buffering_with_limit(limit);
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await.map_err(|e| {
+            Error::explain(
+                ErrorType::InternalError,
+                format!("Failed to read body: {e}"),
+            )
+        })? {
+            if body.len() + chunk.len() > limit {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    limit = limit,
+                    "Request body size limit exceeded ({what})"
+                );
+                self.metrics.record_blocked_request("body_size_exceeded");
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(413),
+                    "Request body exceeds the configured limit",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(body))
+    }
+
+    /// The prompt check of an inference route: the `guardrails` block's
+    /// `prompt-injection` entry.
+    ///
+    /// The check is made on the request body, so the whole body is read
+    /// here, before an upstream is chosen, bounded by the route's body-size
+    /// limit (413 above it). It is kept in `validated_request_body`, which
+    /// is how `request_body_filter` hands it back to Pingora, and how API
+    /// schema validation and `request-body-mode "inspect-first"` get the
+    /// body they read next.
+    ///
+    /// A request without a body is not checked, nor is a WebSocket upgrade
+    /// or a proxied MCP tool call. A body the check cannot read content
+    /// from (not JSON, no message text, or a `Content-Encoding`, which is
+    /// not undone here) and a check that fails follow the guardrail's
+    /// `failure-mode`: `open` forwards the request, `closed` refuses it.
+    ///
+    /// Returns `Ok(true)` when the response has been written and the
+    /// request must not be forwarded.
+    async fn check_prompt_guardrail(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        use zentinel_config::GuardrailFailureMode;
+
+        let Some(route_config) = ctx.route_config.clone() else {
+            return Ok(false);
+        };
+        let Some(pi_config) = route_config
+            .inference
+            .as_ref()
+            .and_then(|inference| inference.guardrails.as_ref())
+            .and_then(|guardrails| guardrails.prompt_injection.as_ref())
+            .filter(|pi_config| pi_config.enabled)
+        else {
+            return Ok(false);
+        };
+        // A WebSocket upgrade has no request body to check, and the body of
+        // a proxied MCP tool call has been read already.
+        if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
+            return Ok(false);
+        }
+
+        let body = match &ctx.validated_request_body {
+            Some(body) => body.clone(),
+            None => {
+                self.read_whole_request_body(session, ctx, "prompt check")
+                    .await?
+            }
+        };
+        if body.is_empty() {
+            return Ok(false);
+        }
+        ctx.validated_request_body = Some(body.clone());
+        ctx.guardrails_enabled = true;
+
+        // A body with a `Content-Encoding` is not decompressed here, so it has
+        // no text to check.
+        let content = if has_content_encoding(&session.req_header().headers) {
+            None
+        } else {
+            extract_inference_content(&body)
+        };
+        let result = match content {
+            Some(content) => {
+                self.guardrail_processor
+                    .check_prompt_injection(
+                        pi_config,
+                        &content,
+                        ctx.inference_model.as_deref(),
+                        ctx.route_id.as_deref(),
+                        ctx.agent_correlation_id(),
+                    )
+                    .await
+            }
+            None => {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    failure_mode = ?pi_config.failure_mode,
+                    "No message content to check in the request body"
+                );
+                match pi_config.failure_mode {
+                    GuardrailFailureMode::Open => PromptInjectionResult::Clean,
+                    GuardrailFailureMode::Closed => PromptInjectionResult::Blocked {
+                        status: pi_config.block_status,
+                        message: "Request blocked: its content could not be read for the check"
+                            .to_string(),
+                        detections: vec![],
+                        cause: BlockCause::CheckFailed,
+                    },
+                }
+            }
+        };
+
+        match result {
+            PromptInjectionResult::Blocked {
+                status,
+                message,
+                detections,
+                cause,
+            } => {
+                // Told apart by the cause the check gave, not by what it
+                // listed: an agent may report a detection without listing any.
+                let check_failed = cause == BlockCause::CheckFailed;
+                if check_failed {
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        status = status,
+                        "Prompt check did not complete, blocking request"
+                    );
+                    self.metrics.record_blocked_request("prompt_check_failed");
+                } else {
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        detection_count = detections.len(),
+                        "Prompt injection detected, blocking request"
+                    );
+                    self.metrics.record_blocked_request("prompt_injection");
+                }
+
+                // Store detection categories for logging
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+
+                // Audit log the block
+                let audit_entry = AuditLogEntry::new(
+                    &ctx.trace_id,
+                    AuditEventType::Blocked,
+                    &ctx.method,
+                    &ctx.path,
+                    &ctx.client_ip,
+                )
+                .with_route_id(ctx.route_id.as_deref().unwrap_or("unknown"))
+                .with_status_code(status)
+                .with_reason(
+                    if check_failed {
+                        "Prompt check did not complete"
+                    } else {
+                        "Prompt injection detected"
+                    }
+                    .to_string(),
+                );
+                self.log_manager.log_audit(&audit_entry);
+
+                // Send error response
+                // Same JSON as `write_json_error`
+                // without a page for the status.
+                let refusal = handlers::ProxyError {
+                    status,
+                    message: Some(&message),
+                    default_body: bytes::Bytes::from(
+                        serde_json::json!({
+                            "error": "prompt_injection_blocked",
+                            "message": message,
+                        })
+                        .to_string(),
+                    ),
+                    default_content_type: "application/json",
+                    headers: Vec::new(),
+                };
+                self.write_proxy_error(session, ctx, refusal).await?;
+                return Ok(true);
+            }
+            PromptInjectionResult::Detected { detections } => {
+                // Log but allow
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    detection_count = detections.len(),
+                    "Prompt injection detected (logged only)"
+                );
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+            }
+            PromptInjectionResult::Warning { detections } => {
+                // Set flag for response header
+                ctx.guardrail_warning = true;
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    "Prompt injection warning set"
+                );
+            }
+            PromptInjectionResult::Clean => {
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    "No prompt injection detected"
+                );
+            }
+            PromptInjectionResult::Error { message } => {
+                // Already logged in processor, just trace here
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    error = %message,
+                    "Prompt injection check error (failure mode applied)"
+                );
+            }
+        }
+        Ok(false)
+    }
+
     /// Send buffered body to agents (buffer mode).
     /// `request-body-mode "inspect-first"` (#608): read the whole request
     /// body in `request_filter` and have the body agents decide on it
@@ -5956,42 +6143,13 @@ impl ZentinelProxy {
             return Ok(());
         }
 
-        // Already read whole for API schema validation, or read now.
+        // Already read whole for the prompt check or API schema validation,
+        // or read now.
         let body = match ctx.validated_request_body.take() {
             Some(body) => body,
             None => {
-                let global_limit = ctx
-                    .config
-                    .get_or_insert_with(|| self.config_manager.current())
-                    .limits
-                    .max_body_size_bytes;
-                let limit = ctx.max_body_size(global_limit);
-                // Retry buffering keeps Pingora's body loop running after the
-                // body is consumed here, so `request_body_filter` can hand it
-                // back (see `validate_api_request`, #531).
-                session.enable_retry_buffering_with_limit(limit);
-                let mut body = Vec::new();
-                while let Some(chunk) = session.read_request_body().await.map_err(|e| {
-                    Error::explain(
-                        ErrorType::InternalError,
-                        format!("Failed to read body: {e}"),
-                    )
-                })? {
-                    if body.len() + chunk.len() > limit {
-                        warn!(
-                            correlation_id = %ctx.trace_id,
-                            limit = limit,
-                            "Request body size limit exceeded (inspect-first)"
-                        );
-                        self.metrics.record_blocked_request("body_size_exceeded");
-                        return Err(Error::explain(
-                            ErrorType::HTTPStatus(413),
-                            "Request body exceeds the configured limit",
-                        ));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Bytes::from(body)
+                self.read_whole_request_body(session, ctx, "inspect-first")
+                    .await?
             }
         };
 
@@ -6492,5 +6650,36 @@ mod selection_context_tests {
         );
         assert_eq!(sel.headers.get("x-tenant").map(String::as_str), Some("t1"));
         assert_eq!(sel.path, "/x");
+    }
+}
+
+#[cfg(test)]
+mod media_type_essence_tests {
+    use super::media_type_essence;
+
+    #[test]
+    fn readable_values_are_read_as_before() {
+        for (value, essence) in [
+            ("application/json", "application/json"),
+            ("Application/JSON; charset=utf-8", "application/json"),
+            (" text/event-stream ;x=y", "text/event-stream"),
+            ("", ""),
+        ] {
+            let before = value.split(';').next().unwrap().trim().to_ascii_lowercase();
+            assert_eq!(before, essence);
+            assert_eq!(media_type_essence(value.as_bytes()), essence, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_parameter_does_not_hide_the_media_type() {
+        assert_eq!(
+            media_type_essence(b"application/json; x=\xff"),
+            "application/json"
+        );
+        assert_eq!(
+            media_type_essence(b"TEXT/EVENT-STREAM;charset=caf\xc3\xa9"),
+            "text/event-stream"
+        );
     }
 }

@@ -312,6 +312,9 @@ pub struct RequestContext {
     /// the request ends without a result, and so does a retry for the attempt
     /// before it.
     pub(crate) half_open_trial: Option<crate::upstream::TrialTicket>,
+    /// `error_while_proxy` has counted the current attempt's failure against
+    /// the target, so `logging` must not count it again.
+    pub(crate) attempt_failure_reported: bool,
     /// Number of upstream attempts
     pub(crate) upstream_attempts: u32,
     /// Times the request itself has been sent upstream.
@@ -455,8 +458,11 @@ pub struct RequestContext {
     /// to forward.
     pub(crate) mcp_proxied_call: Option<crate::agentic::multiplex::ProxiedCall>,
 
-    /// A request body read whole in `request_filter` for API schema
-    /// validation, waiting to be handed back to pingora.
+    /// A request body read whole in `request_filter`, waiting to be handed
+    /// back to pingora. It is read there by an inference route's prompt
+    /// check, by API schema validation, or by `request-body-mode
+    /// "inspect-first"`; whichever comes first reads it, and the others
+    /// use it.
     ///
     /// Reading the body there consumes it. Without this, a request that passed
     /// validation reached the upstream with headers promising a body that never
@@ -674,6 +680,7 @@ impl RequestContext {
             selected_upstream_address: None,
             selected_pool: None,
             half_open_trial: None,
+            attempt_failure_reported: false,
             upstream_attempts: 0,
             request_attempts: 0,
             namespace: None,
