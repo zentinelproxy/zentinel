@@ -10,7 +10,7 @@ use pingora::prelude::*;
 use pingora::protocols::Digest;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::Peer;
-use pingora_cache::key::HashBinary;
+use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::{
     CacheKey, CacheMeta, ForcedFreshness, HitHandler, NoCacheReason, RespCacheable,
 };
@@ -1164,6 +1164,9 @@ impl ProxyHttp for ZentinelProxy {
         {
             pool.release_half_open_slot(ticket).await;
         }
+        // The mark `error_while_proxy` sets belongs to one attempt: clear it
+        // for the attempt that starts here.
+        ctx.attempt_failure_reported = false;
 
         // Delay before this attempt at the *request*, from the route's policy.
         // upstream_peer is re-entered by Pingora's retry loop, so this is where
@@ -2816,11 +2819,6 @@ impl ProxyHttp for ZentinelProxy {
                 .record_outcome(upstream, success, error_msg.as_deref())
                 .await;
 
-            // Report to upstream pool
-            if let Some(pool) = self.upstream_pools.get(upstream).await {
-                pool.report_result(upstream, success).await;
-            }
-
             if !success {
                 warn!(
                     correlation_id = %ctx.trace_id,
@@ -3605,27 +3603,44 @@ impl ProxyHttp for ZentinelProxy {
 
     /// Generate the cache key for this request.
     ///
-    /// The cache key uniquely identifies the cached response. It typically
-    /// includes the method, host, path, and potentially query parameters.
+    /// The cache key uniquely identifies the cached response. It is made of
+    /// the route, the method, the normalized host, the path and the query
+    /// (see `response_cache_key` in the `cache` module).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no route has been matched for the request. Pingora
+    /// then disables caching for that request and logs a warning.
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
+        // The cache is only enabled once a route has matched
+        // (`request_cache_filter`), so this is not expected to fail.
+        let Some(route_id) = ctx.route_id.as_deref() else {
+            return Err(Error::explain(
+                ErrorType::InternalError,
+                "response cache key requested before a route was matched",
+            ));
+        };
+
         let req_header = session.req_header();
         let method = req_header.method.as_str();
         let path = req_header.uri.path();
-        let host = ctx.host.as_deref().unwrap_or("unknown");
+        let host = ctx.host.as_deref().unwrap_or("");
         let query = req_header.uri.query();
 
-        // Generate cache key using our cache manager
-        let key_string = crate::cache::CacheManager::generate_cache_key(method, host, path, query);
+        let cache_key = crate::cache::response_cache_key(route_id, method, host, path, query);
 
         trace!(
             correlation_id = %ctx.trace_id,
-            cache_key = %key_string,
+            cache_key = %cache_key.primary(),
+            route_id = %route_id,
+            method = %method,
+            host = %crate::routing::normalize_host(host),
+            path = %path,
+            query = query.unwrap_or(""),
             "Generated cache key"
         );
 
-        // Generate cache key from request URI (namespace empty, user_tag empty)
-        // CacheKey::default() was removed in Pingora 0.8.0
-        Ok(CacheKey::new(format!("{}", req_header.uri), ""))
+        Ok(cache_key)
     }
 
     /// Called when a cache miss occurs.
@@ -3852,8 +3867,8 @@ impl ProxyHttp for ZentinelProxy {
         let cache_meta = CacheMeta::new(
             fresh_until,
             now,
-            config.stale_while_revalidate_secs as u32,
-            config.stale_if_error_secs as u32,
+            crate::cache::grace_period_secs(config.stale_while_revalidate_secs),
+            crate::cache::grace_period_secs(config.stale_if_error_secs),
             header,
         );
 
@@ -4224,6 +4239,8 @@ impl ProxyHttp for ZentinelProxy {
         // its body: the upstream request is abandoned because of the
         // refusal, not because the peer failed (#610).
         if is_upstream_error(&e) && !ctx.response_blocked && !ctx.request_refused_by_agent {
+            // Counted here, once for this attempt; `logging` leaves it out.
+            ctx.attempt_failure_reported = true;
             let peer_address = peer.address().to_string();
             let upstream_pools = self.upstream_pools.clone();
             let upstream_id_owned = upstream_id.to_string();
@@ -4356,31 +4373,36 @@ impl ProxyHttp for ZentinelProxy {
             let success = outcome == TargetOutcome::Success;
 
             if let Some(pool) = self.upstream_pools.get(upstream_id).await {
-                match outcome {
-                    TargetOutcome::Success | TargetOutcome::Failure => {
-                        pool.report_result_with_latency(peer_addr, success, Some(duration))
-                            .await;
-                    }
-                    // Neither a success, which would also reset the
-                    // breaker's run of real failures, nor a failure. If the
-                    // request was a half-open trial, it gives its slot back:
-                    // nothing else will.
-                    TargetOutcome::NoResult => {
-                        if let Some(ticket) = ctx.half_open_trial.take() {
-                            pool.release_half_open_slot(ticket).await;
+                // `error_while_proxy` reports an upstream error when it
+                // happens. That attempt is already counted: reporting it
+                // here too would count one failure twice.
+                if !ctx.attempt_failure_reported {
+                    match outcome {
+                        TargetOutcome::Success | TargetOutcome::Failure => {
+                            pool.report_result_with_latency(peer_addr, success, Some(duration))
+                                .await;
+                        }
+                        // Neither a success, which would also reset the
+                        // breaker's run of real failures, nor a failure. If
+                        // the request was a half-open trial, it gives its
+                        // slot back: nothing else will.
+                        TargetOutcome::NoResult => {
+                            if let Some(ticket) = ctx.half_open_trial.take() {
+                                pool.release_half_open_slot(ticket).await;
+                            }
                         }
                     }
+                    trace!(
+                        correlation_id = %ctx.trace_id,
+                        upstream = %upstream_id,
+                        peer_address = %peer_addr,
+                        outcome = ?outcome,
+                        duration_ms = duration.as_millis(),
+                        status = status,
+                        "Reported result to adaptive load balancer"
+                    );
                 }
                 pool.decrement_active();
-                trace!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %upstream_id,
-                    peer_address = %peer_addr,
-                    outcome = ?outcome,
-                    duration_ms = duration.as_millis(),
-                    status = status,
-                    "Reported result to adaptive load balancer"
-                );
             }
 
             // Track warmth for inference routes (cold model detection)
@@ -4811,17 +4833,21 @@ fn client_session(session: &Session) -> Option<String> {
 ///
 /// Compared exactly rather than by prefix, because `application/jsonl` and
 /// `application/json-rpc` both start with `application/json` and are not it.
+///
+/// Read from the header's bytes: a parameter with a byte outside visible
+/// ASCII must not make the media type unreadable, or a listing would be
+/// forwarded unfiltered.
 fn response_mime(resp: &ResponseHeader) -> Option<String> {
     resp.headers
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
+        .map(|v| media_type_essence(v.as_bytes()))
+}
+
+/// The media type of a `Content-Type` value: before any `;`, trimmed and
+/// lowercased.
+fn media_type_essence(value: &[u8]) -> String {
+    let essence = value.split(|&b| b == b';').next().unwrap_or_default();
+    String::from_utf8_lossy(essence.trim_ascii()).to_ascii_lowercase()
 }
 
 impl ZentinelProxy {
@@ -6629,5 +6655,36 @@ mod selection_context_tests {
         );
         assert_eq!(sel.headers.get("x-tenant").map(String::as_str), Some("t1"));
         assert_eq!(sel.path, "/x");
+    }
+}
+
+#[cfg(test)]
+mod media_type_essence_tests {
+    use super::media_type_essence;
+
+    #[test]
+    fn readable_values_are_read_as_before() {
+        for (value, essence) in [
+            ("application/json", "application/json"),
+            ("Application/JSON; charset=utf-8", "application/json"),
+            (" text/event-stream ;x=y", "text/event-stream"),
+            ("", ""),
+        ] {
+            let before = value.split(';').next().unwrap().trim().to_ascii_lowercase();
+            assert_eq!(before, essence);
+            assert_eq!(media_type_essence(value.as_bytes()), essence, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_parameter_does_not_hide_the_media_type() {
+        assert_eq!(
+            media_type_essence(b"application/json; x=\xff"),
+            "application/json"
+        );
+        assert_eq!(
+            media_type_essence(b"TEXT/EVENT-STREAM;charset=caf\xc3\xa9"),
+            "text/event-stream"
+        );
     }
 }
