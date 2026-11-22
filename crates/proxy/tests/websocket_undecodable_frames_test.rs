@@ -22,7 +22,7 @@
 use std::net::TcpListener as StdTcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -44,13 +44,46 @@ const MIB: usize = 1024 * 1024;
 /// How long to wait for something that should happen.
 const WAIT: Duration = Duration::from_secs(5);
 
-/// A port nothing listens on yet.
-fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The ports a proxy of this file listens on.
+///
+/// The OS hands out the ports of `:0` binds and of outgoing connections from
+/// its ephemeral range (32768-60999 on Linux, 49152-65535 on macOS), and every
+/// test here binds its backend that way while the others run. A port taken
+/// from that range and released again can be bound by another test's backend
+/// before the proxy binds it. The proxy then cannot listen, the wait for it
+/// to upgrade a connection is answered by that backend instead, and the test
+/// talks to that backend until its own test ends. This range is below both
+/// ephemeral ranges and is not used by another test.
+const PROXY_PORTS: std::ops::Range<u16> = 28000..28200;
+
+/// The next port of `PROXY_PORTS` to try.
+static NEXT_PROXY_PORT: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while a port is probed and while a proxy is spawned, so that no child
+/// is spawned while a probe's listener is open. A child spawned then can
+/// inherit that listener (macOS sets close-on-exec after it creates a socket,
+/// not with it) and would keep the port in use after the probe returned.
+static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
+
+fn probe_or_spawn() -> MutexGuard<'static, ()> {
+    PROBE_OR_SPAWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A port of `PROXY_PORTS` that nothing listens on. The ports are taken in
+/// turn, so two proxies that are still starting do not get the same one.
+fn free_proxy_port() -> u16 {
+    let len = PROXY_PORTS.len();
+    for _ in 0..len {
+        let next = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
+        let port = PROXY_PORTS.start + (next % len) as u16;
+        let _probing = probe_or_spawn();
+        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in {PROXY_PORTS:?}");
 }
 
 /// Poll `condition` until it holds or `WAIT` has passed.
@@ -311,7 +344,7 @@ async fn setup() -> Setup {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let backend_port = listener.local_addr().unwrap().port();
     let backend = spawn_backend(listener);
-    let port = free_port();
+    let port = free_proxy_port();
 
     let config = format!(
         r#"
@@ -393,15 +426,18 @@ observability {{
     );
     let path = dir.path().join("zentinel.kdl");
     std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let proxy = {
+        let _spawning = probe_or_spawn();
+        Proxy(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
     wait_until_upgrades_hold(port).await;
     Setup {
         port,
