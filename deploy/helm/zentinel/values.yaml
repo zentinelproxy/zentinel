@@ -99,6 +99,13 @@ proxy:
 
       schema-version "1.0"
 
+      system {
+          worker-threads 0  // one per CPU
+          // Below the pod's default terminationGracePeriodSeconds (30 s), so
+          // open connections drain before the kubelet kills the container.
+          graceful-shutdown-timeout-secs 25
+      }
+
       listeners {
           listener "http" {
               address "0.0.0.0:8080"
