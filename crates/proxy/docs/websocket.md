@@ -89,14 +89,19 @@ arrives. No agent is shown such a frame.
 The bytes of a frame that cannot be decoded are **not forwarded**, in either
 direction, and neither is anything that follows: with the frame unread, the
 position of the next one in the stream is not known. Frames that arrived in
-the same read before it, and that the agents allowed, are forwarded first. The
-proxy then closes the connection:
+the same read before it, and that the agents allowed, are forwarded first (for
+a frame from the client, see the caveat below). The proxy then closes the
+connection:
 
 - **A frame from the client.** The client is sent a close frame with the
   status above, and the connection to the upstream is closed. The upstream
   receives none of the frame. If frames before it were forwarded, the
   connection to the upstream is closed when the client answers the close
-  frame, or sends more data.
+  frame or sends more data, or when the upstream sends data. Those frames
+  are handed to the upstream when the close frame is sent, so if the
+  client's answer, or other data from it or from the upstream, is read
+  before they have been written to the upstream, the connection ends first
+  and they do not reach it.
 - **A frame from the upstream.** The client is sent a close frame with the
   status above after any frames that came before it, and nothing more from
   the upstream is forwarded. The connection ends when the client answers the

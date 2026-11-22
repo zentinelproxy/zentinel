@@ -2295,7 +2295,11 @@ impl ProxyHttp for ZentinelProxy {
                         // The frames that came before it in the same data
                         // were allowed, and go to the upstream first. The
                         // connection ends with the client's answer to the
-                        // close frame, or its next data.
+                        // close frame, or its next data, or the next data
+                        // from the upstream: if one of them is read before
+                        // those frames have been written to the upstream,
+                        // it ends the connection first and they are not
+                        // delivered.
                         *body = Some(forward);
                     }
                 }
