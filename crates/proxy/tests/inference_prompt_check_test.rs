@@ -337,7 +337,15 @@ fn prompt_check(failure_mode: &str) -> String {
 const PROXY_PORTS: std::ops::Range<u16> = 47200..47400;
 static NEXT_PROXY_PORT: AtomicU16 = AtomicU16::new(PROXY_PORTS.start);
 
+/// Held while a port is probed and while a proxy is started. A child process
+/// started while another thread has a probe listener open can inherit it
+/// (sockets are not created close-on-exec in one step on every platform, macOS
+/// among them), and the proxy that inherits it keeps that port in use until it
+/// exits, so the proxy that is meant to listen there never gets it.
+static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
+
 fn free_proxy_port() -> u16 {
+    let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let port = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
         assert!(
@@ -499,15 +507,18 @@ observability {{
     );
     let path = dir.path().join("zentinel.kdl");
     std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let proxy = {
+        let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        Proxy(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -606,12 +617,16 @@ fn send_with(
     for (name, value) in headers {
         length.push_str(&format!("{name}: {value}\r\n"));
     }
-    write!(
-        stream,
+    // The head goes out in one write. The metrics listener answers from the
+    // first read it gets, so a head sent in pieces (as `write!` does on a
+    // socket without a buffer, one write per formatted piece) can be answered
+    // before it is complete, and the pieces still to come then find the
+    // connection closed.
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: application/json\r\n{length}\r\n"
-    )
-    .unwrap();
+    );
+    stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(body.unwrap_or_default()).unwrap();
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
@@ -653,6 +668,9 @@ fn post(setup: &Setup, path: &str, body: &str) -> (u16, String) {
 fn blocked_count(setup: &Setup, reason: &str) -> u64 {
     let (status, body) = send(setup.metrics_port, "GET", "/metrics", None);
     assert_eq!(status, 200, "{body}");
+    // A series that is not listed counts as 0 below, so a body that is not
+    // the metrics (the listener's landing page, say) is refused here.
+    assert!(body.contains("zentinel_up 1"), "not the metrics: {body}");
     let series = format!("zentinel_blocked_requests_total{{reason=\"{reason}\"}} ");
     body.lines()
         .find_map(|line| line.strip_prefix(series.as_str()))
