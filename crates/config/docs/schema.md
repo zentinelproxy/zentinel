@@ -55,8 +55,8 @@ Port binding configuration.
 |----------|------|---------|-------------|
 | `id` | `string` | **required** | Unique listener identifier |
 | `address` | `string` | **required** | Socket address (e.g., `0.0.0.0:8080`) |
-| `protocol` | `string` | **required** | Protocol: `http`, `https`, `h2`, `h3`, `h2c` |
-| `tls` | `TlsConfig` | - | TLS configuration (required for https) |
+| `protocol` | `string` | `"http"` | Protocol: `http`, `https`, `h2`, `h3`, `h2c` |
+| `tls` | `TlsConfig` | - | TLS configuration: required for `https` and `h2`, and an error for `http` (the default) and `h2c` |
 | `default-route` | `string` | - | Default route if no match |
 | `request-timeout-secs` | `u64` | `60` | Request timeout |
 | `keepalive-timeout-secs` | `u64` | `75` | Keep-alive timeout |
@@ -69,20 +69,39 @@ Port binding configuration.
 | `cert-file` | `string` | **required** | Certificate file path |
 | `key-file` | `string` | **required** | Private key file path |
 | `ca-file` | `string` | - | CA certificate for client verification |
-| `min-version` | `string` | `"tls1.2"` | Minimum TLS version |
-| `max-version` | `string` | - | Maximum TLS version |
+| `min-version` | `string` | `"tls1.2"` | Lowest TLS version to accept: `1.2` or `1.3` (see below) |
+| `max-version` | `string` | - | Highest TLS version to accept, written like `min-version`; TLS 1.3 when not set |
 | `cipher-suite` | `string` (repeatable) | `[]` | Cipher suite, one node per suite (empty = defaults) |
 | `client-auth` | `bool` | `false` | Require client certificates (mTLS) |
 | `ocsp-stapling` | `bool` | `true` | Staple OCSP responses fetched from each certificate's AIA responder; `cert-file` must include the issuer |
-| `session-resumption` | `bool` | `true` | Enable session resumption |
+| `session-resumption` | `bool` | `true` | Let clients resume earlier sessions; `#false` makes every connection a full handshake (see below) |
 | `sni` | `SniCertificate` (repeatable) | `[]` | Additional certs for SNI, one block per cert |
 | `acme` | `AcmeConfig` | - | ACME automatic certificate management |
 
-> **Note:** `min-version`, `max-version`, `cipher-suite`, `client-auth`, and
-> per-SNI certificate serving are parsed but not yet applied to the listener
-> (issue #303); the listener currently uses the built-in intermediate TLS
-> profile and serves the primary certificate to all clients. Unknown nodes
-> inside `tls` and `sni` blocks are rejected at parse time.
+Unknown nodes inside `tls` and `sni` blocks are rejected at parse time.
+
+**`min-version` and `max-version`.** Only TLS 1.2 and TLS 1.3 are supported.
+Each is written as `1.2`, `tls1.2` or `tlsv1.2` (likewise `1.3`), in any letter
+case, and the listener accepts the versions from `min-version` up to
+`max-version`. Any other value, such as `"TLS 1.3"`, `"tls13"`, `"1.4"` or
+`"1.0"`, is a load error that names the listener, the value and the accepted
+values; TLS 1.0 and 1.1 are not supported. A `min-version` above `max-version`
+(for example `min-version "1.3"` with `max-version "1.2"`) leaves no version to
+serve and is an error: at load for KDL, in `validate` for a config built from
+JSON, TOML or code. The same value for both pins one version.
+
+**`session-resumption`.** With `true`, each listener keeps rustls's default
+session cache in process memory: up to 256 sessions, dropping the oldest first
+when it is full, with no time-based expiry on the server and nothing kept
+across a restart. Clients that kept their session state can then skip the full
+handshake: over TLS 1.2 by session ID, over TLS 1.3 by ticket. Every TLS 1.3
+handshake, a resumed one included, sends two tickets (none when the client does
+not offer `psk_dhe_ke`); each takes one cache entry, is good for one
+resumption, and is advertised to the client as valid for 24 hours. TLS 1.2
+session tickets are not used. A session resumes only for the same server name
+and cipher suite. Write
+`session-resumption #false` to turn this off: no session is stored, no ticket
+is issued, and every connection does a full handshake.
 
 ### AcmeConfig
 
@@ -262,11 +281,11 @@ Per-route cache configuration, nested under `policies.cache`.
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching for this route |
 | `default-ttl-secs` | `u64` | `300` | Default TTL in seconds |
-| `max-size-bytes` | `u64` | - | Max cached response size |
+| `max-size-bytes` | `usize` | - | Max cached response size |
 | `cacheable-methods` | `[string]` | `["GET", "HEAD"]` | HTTP methods to cache |
-| `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache |
-| `stale-while-revalidate-secs` | `u64` | - | Serve stale while refreshing |
-| `stale-if-error-secs` | `u64` | - | Serve stale on upstream error |
+| `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache (each 100 to 599) |
+| `stale-while-revalidate-secs` | `u32` | - | Serve stale while refreshing (at most `4294967295`) |
+| `stale-if-error-secs` | `u32` | - | Serve stale on upstream error (at most `4294967295`) |
 | `vary-headers` | `[string]` | `[]` | Not read by the proxy at present. The response's `Vary` decides which request headers keep entries apart |
 | `ignore-query-params` | `[string]` | `[]` | Query params to exclude from cache key |
 | `exclude-extensions` | `[string]` | `[]` | File extensions to exclude from caching (without dot, e.g., `"php"`, `"html"`) |
@@ -316,6 +335,29 @@ Responses to requests with `Authorization` (unless `Cache-Control` has `public`,
 |----------|------|-------------|
 | `prompt-injection` | `PromptInjectionConfig` | Prompt injection detection |
 | `pii-detection` | `PiiDetectionConfig` | PII detection |
+
+### PromptInjectionConfig
+
+Checked on the request body. On a route with it enabled, the whole request
+body is read before an upstream is chosen, up to the route's body-size limit
+(`413` above it). See [Prompt check](../../proxy/docs/inference.md#prompt-check).
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enabled` | `bool` | `#false` | Run the check |
+| `agent` | `string` | **required** | Guardrail agent to ask (over a Unix socket) |
+| `action` | `string` | `"log"` | When the agent flags the content: `block`, `warn` or `log` |
+| `block-status` | `int` | `400` | Status of the refusal when `action "block"` and the agent flags the content (also of a refusal for a body with no text to check, under `failure-mode "closed"`) |
+| `block-message` | `string` | - | Message of the refusal when `action "block"` and the agent flags the content |
+| `timeout-ms` | `int` | `500` | How long to wait for the agent |
+| `failure-mode` | `string` | `"open"` | When the check cannot be made (agent timeout or failure, no text to check in the body): `open` forwards the request, `closed` refuses it. Not for the body-size limit: a body over it gets `413` either way |
+
+The text checked is taken from the request body as described in
+[Prompt check](../../proxy/docs/inference.md#prompt-check): `messages[].content`
+(a string, or the `text` of its parts), `prompt`, or `input` (a string or an
+array of strings), `text`, `query`, `question`. A body of another shape, or
+with a `Content-Encoding` other than `identity`, has no text to check. A
+WebSocket upgrade and a proxied MCP tool call are not checked.
 
 ### FallbackConfig
 
@@ -451,7 +493,7 @@ Reusable filter definitions.
 | `burst` | `u32` | `10` | Burst size |
 | `key` | `string` | `"client-ip"` | Rate limit key |
 | `on-limit` | `string` | `"reject"` | Action: `reject`, `delay`, `log-only` |
-| `status-code` | `u16` | `429` | Response status when limited |
+| `status-code` | `u16` | `429` | Response status when limited (100 to 599) |
 | `backend` | `string` | `"local"` | Storage: `local`, `redis`, `memcached` |
 | `max-keys` | `usize` | `100000` | Max distinct keys tracked in memory; idle keys are evicted at the cap (see `zentinel_rate_limit_keys` / `zentinel_rate_limit_key_evictions_total` metrics) |
 
@@ -493,7 +535,7 @@ Reusable filter definitions.
 | `action` | `string` | `"block"` | Action: `block`, `allow`, `log-only` |
 | `countries` | `[string]` | `[]` | ISO country codes |
 | `on-failure` | `string` | `"open"` | Failure mode: `open`, `closed` |
-| `status-code` | `u16` | `403` | Block status code |
+| `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
 #### agent
@@ -698,7 +740,60 @@ stops startup, so a deployment never runs without the audit trail it asked for.
 | `file` | `string` | `/var/log/zentinel/access.log` | Log file path |
 | `format` | `string` | `"json"` | Log format |
 | `sample-rate` | `f64` | `1.0` | Sampling rate (0.0-1.0) |
-| `include-trace-id` | `bool` | `true` | Include trace ID |
+| `include-trace-id` | `bool` | `true` | Include trace ID (the same setting as `fields { trace-id }`) |
+| `fields` | block | every field `#true` | Which fields an entry has |
+
+Each entry records the request's method, path and query string (when the
+request has one), as the request arrived:
+
+- `json` format: the query string is the `query` field (absent when the request
+  has none). A field set to `#false` in `fields` is left out of the entry. The
+  entry has no field for the HTTP version.
+- `combined` format: the request line is `METHOD path?query PROTOCOL`, for
+  example `GET /search?q=a HTTP/2.0`. `PROTOCOL` is `HTTP/1.0`, `HTTP/1.1` or
+  `HTTP/2.0`, the version the request came in on. This format has fixed columns,
+  so of `fields` it applies only `query`: with `query #false` the request line
+  has no `?query`.
+
+The query string is written as the client sent it, percent-encoding included,
+and `query` is on by default. To keep it out of the log:
+
+```kdl
+access-log {
+    fields {
+        query #false
+    }
+}
+```
+
+`fields` takes one `#true` or `#false` setting per field. A field that is not
+written stays on.
+
+| Key | `json` entry field |
+|-----|--------------------|
+| `timestamp` | `timestamp` |
+| `trace-id` | `trace_id` |
+| `method` | `method` |
+| `path` | `path` |
+| `query` | `query` |
+| `status` | `status` |
+| `latency-ms` | `duration_ms` |
+| `body-bytes-sent` | `body_bytes_sent` |
+| `upstream-addr` | `upstream_addr` |
+| `connection-reused` | `connection_reused` |
+| `rate-limit-hit` | `rate_limit_hit` |
+| `geo-country` | `geo_country` |
+| `user-agent` | `user_agent` |
+| `referer` | `referer` |
+| `client-ip` | `client_ip` |
+
+`fields` is a block, and each key takes its value as an argument (`query #false`).
+Anything else is a config error: a `fields` without a block, a value that is not
+`#true` or `#false`, a value written as a property, or a key (or `fields`
+itself) written twice. A key that is not in the table is reported by
+`zentinel test` as ignored. `include-trace-id` and `fields { trace-id }` set the
+same field, so when both are written they must agree; different values are a
+config error.
 
 ### TracingConfig
 
@@ -743,9 +838,9 @@ HTTP response caching configuration.
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching |
 | `backend` | `string` | `"memory"` | Backend: `memory`, `disk`, `hybrid` |
-| `max-size` | `u64` | `104857600` | Max cache size in bytes (100MB); `max-size-bytes` is accepted as well |
-| `eviction-limit` | `u64` | - | Eviction trigger threshold in bytes |
+| `max-size` | `usize` | `104857600` | Max cache size in bytes (100MB); `max-size-bytes` is accepted as well |
+| `eviction-limit` | `usize` | - | Eviction trigger threshold in bytes |
 | `lock-timeout` | `u64` | `10` | Cache lock timeout in seconds; `lock-timeout-secs` is accepted as well |
 | `disk-path` | `string` | - | Disk cache path |
 | `disk-shards` | `u32` | `16` | Number of disk shards |
-| `disk-max-size` | `u64` | - | Disk tier max size (hybrid only) |
+| `disk-max-size` | `usize` | - | Disk tier max size (hybrid only) |

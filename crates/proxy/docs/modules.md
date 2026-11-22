@@ -273,6 +273,7 @@ impl CacheManager {
 - TTL calculation with defaults
 - Stale-while-revalidate support
 - Stale-if-error support
+- Cache entries are keyed by route, method, host, path and query. Two routes that match the same host, path and query keep separate entries. The host is normalized the same way as for route matching (port and trailing dot removed, lowercased), so requests for different hosts never share an entry. `HEAD` shares the entry of `GET`; any other cacheable method has its own. The key components are length-prefixed, so no two different requests encode to the same key.
 - Path and extension-based cache exclusions (`exclude-extensions`, `exclude-paths`)
 
 ### `cache_policy`
@@ -535,6 +536,24 @@ fails a handshake. Metrics: `zentinel_tls_ocsp_fetch_total{listener,result}`
 (`success`, `failure`, `invalid`, `revoked`, `no_issuer`) and
 `zentinel_tls_ocsp_stapled_certificates{listener}`.
 
+**Protocol versions** (`min-version`, `max-version`): the listener accepts the
+TLS versions from `min-version` (default TLS 1.2) up to `max-version` (default
+TLS 1.3). Only TLS 1.2 and 1.3 exist; any other value is a config error, and so
+is a `min-version` above `max-version`, for a listener in any scope. On a
+reload the error keeps the running config. `build_server_config` also returns
+an error naming the listener for such a range when the `TlsConfig` was built in
+code, instead of enabling both versions.
+
+**Session resumption** (`session-resumption`, default on): the `ServerConfig`
+of each listener keeps rustls's default in-process session cache, 256 sessions,
+oldest dropped first, with no server-side expiry and nothing kept across a
+restart. TLS 1.2 clients resume by session ID and TLS 1.3 clients by ticket.
+Every TLS 1.3 handshake, a resumed one included, sends two single-use tickets
+(none when the client does not offer `psk_dhe_ke`), each taking one cache entry
+and advertised as valid for 24 hours.
+With `session-resumption #false` the cache is replaced by one that stores
+nothing, so no ticket is issued and every connection is a full handshake.
+
 **Key Structs:**
 
 ```rust
@@ -551,6 +570,7 @@ pub struct HotReloadableSniResolver {
 
 ```kdl
 listener "https" {
+    protocol "https"
     tls {
         cert-file "/etc/certs/default.crt"
         key-file "/etc/certs/default.key"
@@ -650,6 +670,14 @@ Structured logging for access, errors, and audit.
 **Log Formats:**
 - `Json` - Structured JSON
 - `Combined` - Apache/nginx combined format
+
+An access log entry records the request as it arrived. In the `Combined` format
+the request line is the method, the path, the query string when there is one, and
+the HTTP version (`HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`): `GET /search?q=a HTTP/2.0`.
+In the `Json` format the query string is the `query` field, left out when the
+request has none, and the entry has no field for the HTTP version. The
+`access-log` setting `fields { query #false }` leaves the query string out of
+both formats. See `AccessLogConfig` in `crates/config/docs/schema.md`.
 
 Each log file is opened independently: an access or error log that cannot be
 opened is reported and left off without affecting the others, while a

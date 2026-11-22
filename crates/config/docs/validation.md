@@ -28,6 +28,11 @@ Minimum supported: `1.0`
 
 ## Validation Rules
 
+The type of every value is checked when the file is parsed, before the rules
+below: a string where an integer is expected, a number where a string is
+expected, and so on, is an error and not the setting's default. See
+[Value Types](kdl-format.md#value-types).
+
 ### Server
 
 | Property | Validation |
@@ -44,8 +49,9 @@ Minimum supported: `1.0`
 |----------|------------|
 | `id` | Non-empty, unique |
 | `address` | Valid socket address (host:port) |
-| `protocol` | Must be `http`, `https`, `h2`, `h3` or `h2c`; `https` and `h2` need a `tls` block, `h2c` must not have one |
-| `tls` | Required when protocol is `https` |
+| `protocol` | Must be `http`, `https`, `h2`, `h3` or `h2c`; `http` is the protocol when none is written. `https` and `h2` need a `tls` block; `http` and `h2c` must not have one |
+| `tls` | Required when protocol is `https` or `h2`; an error on `http` (including no `protocol`) and `h2c` |
+| `tls.min-version`, `tls.max-version` | `1.2`, `tls1.2`, `tlsv1.2`, `1.3`, `tls1.3` or `tlsv1.3` (any letter case); any other value is an error. `min-version` must not be above `max-version`; this holds for a listener in a namespace or a service too |
 | `request-timeout-secs` | `> 0` |
 
 **At least one listener is required.**
@@ -126,6 +132,57 @@ Minimum supported: `1.0`
 | `max-header-count` | `> 0` |
 | `max-body-size` | `> 0` |
 
+## Integer Ranges
+
+An integer is also checked against the range of the type the setting is stored
+in, when the file is parsed. A value outside the range is an error, and not the
+value its low bits make:
+
+| Stored as | Range | Settings, for example |
+|-----------|-------|-----------------------|
+| `u8` | 0 to 255 | `paranoia-level`, `min-version`, `max-version` |
+| `u16` | 0 to 65535 | `port` on a `redirect` filter |
+| `u32` | 0 to 4294967295 | `max-rps`, `burst`, `weight`, `healthy-threshold`, `max-concurrent-streams`, `renew-before-days`, `memcached-ttl-secs`, `stale-while-revalidate-secs`, `stale-if-error-secs` |
+| `u64` | 0 to 18446744073709551615 | most `*-secs` and `*-ms` durations (`default-ttl-secs`, `timeout-secs`, `request-timeout-secs`, `timeout-ms`), `limit` and `tokens-per-minute` of an inference budget |
+| `usize` | 0 to the pointer width of the platform (18446744073709551615 on a 64-bit one) | `max-connections`, `worker-threads`, `max-header-size`, `max-size-bytes`, `buffer-size` |
+| `i32` | -2147483648 to 2147483647 | `priority` on a route |
+
+A setting that holds an HTTP status code (`status-code` on the `rate-limit`,
+`geo` and `redirect` filters, `block-status` of a guardrail,
+`cacheable-status-codes`, `on-error-codes` of a fallback, and `expected-status`
+of an HTTP health check) takes 100 to 599. `retryable-status-codes` of a retry
+policy takes the same range. A narrower range that a setting has, such as the
+1 to 4 of `paranoia-level`, is checked after this one.
+
+The error names the setting, the value that was written, the range, and where:
+
+```
+Value out of range for 'default-ttl-secs' in routes > route "api" > cache: -1 is
+not between 0 and 18446744073709551615.
+```
+
+A value that fits is read as written. The range is that of the type, except for two
+groups of settings, which take less:
+
+- A setting that holds an HTTP status code takes 100 to 599, so `status-code 0`,
+  `status-code 700` and `expected-status 700`, which used to load, are errors.
+- `stale-while-revalidate-secs` and `stale-if-error-secs` take at most 4294967295,
+  so a value from 4294967296 up, which used to load, is an error.
+
+For every other setting, a value that was accepted and fits is still accepted,
+including `0`. What `0` means is up to the setting, as before.
+
+A duration written as a string (`cookie-ttl "1h"`, the `reload-interval` of an
+`sni-certs` block, a retry policy's `backoff`, `max-backoff` and
+`per-attempt-timeout`) must not be negative, and must not be too long to count in a
+`u64` of seconds or milliseconds. `cookie-ttl "-1h"` used to read as `0`, and a
+duration too long to count used to read as the largest value; each is an error now.
+
+Values outside these ranges used to be accepted, and stored as their low bits:
+`default-ttl-secs -1` as `18446744073709551615`, `port 70000` as `4464`, and
+`status-code 70000` as `4464`. A configuration that carries one now fails to load;
+write the value that was meant.
+
 ## Reference Integrity
 
 The validator ensures all cross-references are valid:
@@ -133,6 +190,10 @@ The validator ensures all cross-references are valid:
 ```
 Route → Upstream      ✓ Upstream must exist
 Route → Filter        ✓ Filter must exist
+Route → Shadow, fallback, MCP and model-routing upstreams
+                      ✓ Upstream must exist
+Route → Guardrail agent (enabled guardrails)
+                      ✓ Agent must exist
 Filter → Agent        ✓ Agent must exist
 Listener → Route      ✓ Default route must exist
 ```
@@ -142,6 +203,25 @@ Invalid references produce clear error messages:
 ```
 Configuration validation failed:
   Route 'api' references non-existent upstream 'backend'
+```
+
+Inside a namespace or service, these references may also be qualified
+(`ns:name`, `ns:svc:name`). A qualified reference must name a resource of the
+kind the field expects, defined in that scope, exported or not. An agent filter
+of a namespace or service is checked like an agent filter at the top level. The
+id of a resource of another kind (for example a filter, an agent or a route
+named as an upstream) is reported as a reference that cannot be resolved:
+
+```
+Configuration validation failed:
+  Route 'main' in namespace 'api' references upstream 'api:check' which cannot be resolved.
+  Available upstreams: 'backend', 'edge', 'pool'
+
+  Route 'main' in namespace 'api' references shadow upstream 'missing' which cannot be resolved.
+  Available upstreams: 'backend', 'edge', 'pool'
+
+  Filter 'probe' in namespace 'api' references agent 'api:backend' which cannot be resolved.
+  Available agents: 'auth', 'guard', 'scanner'
 ```
 
 ## Default Values
@@ -338,6 +418,33 @@ or remove the extra ones.
 
 ```
 Duplicate upstream ID 'backend' found. Each upstream ID must be unique.
+```
+
+```
+Wrong value type for 'max-connections-per-client' in limits: expected an integer
+(without quotes), found a string.
+```
+
+```
+Value out of range for 'status-code' in filters > filter "limit": 1000 is not
+between 100 and 599.
+```
+
+```
+Listener 'web': has a 'tls' block, but protocol "http" (the protocol when none is
+written) serves plain HTTP/1.1, so the block would not be used. Add protocol
+"https" to serve TLS, or remove the 'tls' block.
+```
+
+```
+Invalid min-version "TLS 1.3" in the tls block of listener 'web'. Accepted values are
+"1.2", "tls1.2", "tlsv1.2", "1.3", "tls1.3" and "tlsv1.3" (letter case does not
+matter). Only TLS 1.2 and 1.3 are supported; TLS 1.0 and 1.1 are not supported.
+```
+
+```
+Invalid TLS version range for listener 'web': min-version TLS1.3 is above max-version
+TLS1.2, so no TLS version is enabled. Raise max-version or lower min-version.
 ```
 
 ```
