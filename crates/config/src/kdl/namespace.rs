@@ -9,7 +9,7 @@ use tracing::trace;
 use crate::namespace::{ExportConfig, NamespaceConfig, ServiceConfig};
 use crate::ListenerConfig;
 
-use super::helpers::{get_first_arg_string, reject_repeated};
+use super::helpers::{get_first_arg_string, reject_repeated, string_args};
 use super::{parse_filter_definitions, parse_listeners, parse_routes, parse_upstreams};
 
 // ============================================================================
@@ -218,7 +218,7 @@ pub(crate) const RECOGNIZED_SERVICE_LISTENER_KEYS: &[&str] = &[
 /// }
 /// ```
 fn parse_single_listener(node: &kdl::KdlNode) -> Result<ListenerConfig> {
-    use super::helpers::{get_int_entry, get_string_entry, get_unique_child};
+    use super::helpers::{get_string_entry, get_u32_entry, get_u64_entry, get_unique_child};
     use crate::server::ListenerProtocol;
 
     // Get ID from first argument or from 'id' property in node
@@ -264,16 +264,10 @@ fn parse_single_listener(node: &kdl::KdlNode) -> Result<ListenerConfig> {
         tls,
         default_route: get_string_entry(node, "default-route")?,
         namespace: get_string_entry(node, "namespace")?,
-        request_timeout_secs: get_int_entry(node, "request-timeout-secs")?
-            .map(|v| v as u64)
-            .unwrap_or(60),
-        keepalive_timeout_secs: get_int_entry(node, "keepalive-timeout-secs")?
-            .map(|v| v as u64)
-            .unwrap_or(75),
-        max_concurrent_streams: get_int_entry(node, "max-concurrent-streams")?
-            .map(|v| v as u32)
-            .unwrap_or(100),
-        keepalive_max_requests: get_int_entry(node, "keepalive-max-requests")?.map(|v| v as u32),
+        request_timeout_secs: get_u64_entry(node, "request-timeout-secs")?.unwrap_or(60),
+        keepalive_timeout_secs: get_u64_entry(node, "keepalive-timeout-secs")?.unwrap_or(75),
+        max_concurrent_streams: get_u32_entry(node, "max-concurrent-streams")?.unwrap_or(100),
+        keepalive_max_requests: get_u32_entry(node, "keepalive-max-requests")?,
         trusted_proxies,
     })
 }
@@ -307,13 +301,13 @@ fn parse_exports(node: &kdl::KdlNode) -> Result<ExportConfig> {
 
         match child_name {
             "upstreams" => {
-                exports.upstreams = parse_string_list(child);
+                exports.upstreams = parse_string_list(child)?;
             }
             "agents" => {
-                exports.agents = parse_string_list(child);
+                exports.agents = parse_string_list(child)?;
             }
             "filters" => {
-                exports.filters = parse_string_list(child);
+                exports.filters = parse_string_list(child)?;
             }
             other => {
                 return Err(anyhow::anyhow!(
@@ -335,18 +329,13 @@ fn parse_exports(node: &kdl::KdlNode) -> Result<ExportConfig> {
 /// ```kdl
 /// upstreams "shared-auth" "shared-cache" "another"
 /// ```
-fn parse_string_list(node: &kdl::KdlNode) -> Vec<String> {
-    node.entries()
-        .iter()
-        .filter_map(|entry| {
-            if entry.name().is_none() {
-                // It's a positional argument
-                entry.value().as_string().map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
+///
+/// # Errors
+///
+/// A [`WrongValueType`](super::helpers::WrongValueType) for an argument that is
+/// not a string.
+fn parse_string_list(node: &kdl::KdlNode) -> Result<Vec<String>> {
+    string_args(node)
 }
 
 // ============================================================================
@@ -443,7 +432,7 @@ mod tests {
     fn test_parse_string_list() {
         let kdl = r#"items "a" "b" "c""#;
         let node = parse_kdl_node(kdl);
-        let list = parse_string_list(&node);
+        let list = parse_string_list(&node).unwrap();
         assert_eq!(list, vec!["a", "b", "c"]);
     }
 
