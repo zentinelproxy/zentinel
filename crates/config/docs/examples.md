@@ -259,9 +259,6 @@ listeners {
             key-file "/etc/ssl/private/default.key"
 
             // Additional certificates for SNI, one `sni` block per certificate.
-            // NOTE: `sni` blocks are parsed and used for ACME issuance, but
-            // per-SNI certificate *serving* is not wired in yet (issue #303);
-            // clients currently receive the default certificate.
 
             // Explicit hostnames: only these are registered, SAN is ignored
             sni {
@@ -738,15 +735,11 @@ observability {
             format "json"
             sample-rate 1.0
             include-trace-id #true
+            // Every field is written unless it is set to #false here.
             fields {
-                timestamp #true
-                trace-id #true
-                method #true
-                path #true
-                status #true
-                latency-ms #true
-                client-ip #true
-                user-agent #true
+                query #false
+                referer #false
+                user-agent #false
             }
         }
 
