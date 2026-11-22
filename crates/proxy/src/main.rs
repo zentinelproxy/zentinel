@@ -45,7 +45,9 @@ const VERSION: &str = concat!(
 #[command(author, version = VERSION, about, long_about = None)]
 #[command(propagate_version = true)]
 struct Cli {
-    /// Configuration file, or a directory of KDL files read as one configuration
+    /// Configuration file, or a directory of KDL files read as one
+    /// configuration. Zentinel stops if the path cannot be read; with no path
+    /// it uses the embedded default configuration
     #[arg(short = 'c', long = "config", env = "ZENTINEL_CONFIG")]
     config: Option<String>,
 
@@ -463,9 +465,14 @@ struct AcmeState {
 ///
 /// For HTTP-01 challenges during initial issuance, a temporary HTTP server is
 /// spawned to serve challenge responses (since Pingora isn't running yet).
+///
+/// `cert_reloader` is the registry the listeners add their certificate
+/// resolvers to once they are built, which happens after this function
+/// returns. Each renewal scheduler keeps a handle on it so that a renewed
+/// certificate reaches the listeners that serve it.
 async fn initialize_acme(
     config: &Config,
-    sni_resolver: Option<Arc<HotReloadableSniResolver>>,
+    cert_reloader: &Arc<CertificateReloader>,
 ) -> Result<Option<AcmeState>, AcmeError> {
     // Collect all ACME configurations from listeners and SNI blocks
     let mut acme_configs: Vec<(String, AcmeConfig)> = Vec::new();
@@ -524,7 +531,7 @@ async fn initialize_acme(
         let mut scheduler = RenewalScheduler::new(
             Arc::clone(&acme_client),
             Arc::clone(&challenge_manager),
-            sni_resolver.clone(),
+            Some(Arc::clone(cert_reloader)),
         );
 
         // If DNS-01, set up DNS challenge manager
@@ -841,25 +848,21 @@ fn run_server(
     // Get config path with priority: CLI arg > env var > None (embedded default)
     let effective_config_path = config_path.or_else(|| std::env::var("ZENTINEL_CONFIG").ok());
 
-    // Handle config file creation/loading
+    // A path that was given names a configuration the operator wrote. When
+    // nothing can be found there, stop: starting on a default the operator
+    // never wrote, or writing one to that path, hides a mistyped path. The
+    // check comes before logging is set up and before the daemon forks, so the
+    // error stops the process in the foreground and reaches whoever started it.
     let effective_config_path = match effective_config_path {
         Some(path) => {
-            let config_path = std::path::Path::new(&path);
-            if config_path.exists() {
-                startup_log.info(format!("Loading configuration from: {path}"));
-                Some(path)
-            } else {
-                // Config file doesn't exist - create it with default content
-                startup_log.info(format!("Configuration file not found: {path}"));
-                if let Err(e) = create_default_config_file(config_path) {
-                    startup_log.warn(format!("Failed to create default config file: {e}"));
-                    startup_log.info("Using embedded default configuration instead".to_string());
-                    None
-                } else {
-                    startup_log.info(format!("Created default configuration at: {path}"));
-                    Some(path)
-                }
-            }
+            std::fs::metadata(&path).with_context(|| {
+                format!(
+                    "Cannot load configuration file '{path}', given with --config or \
+                     ZENTINEL_CONFIG"
+                )
+            })?;
+            startup_log.info(format!("Loading configuration from: {path}"));
+            Some(path)
         }
         None => {
             startup_log.info(
@@ -942,9 +945,17 @@ fn run_server(
         config.server.graceful_shutdown_timeout_secs,
     );
 
+    // Tracks the certificate resolver of every TLS listener, so SIGHUP can
+    // refresh certificates from disk without restarting the process, and so
+    // an ACME renewal can apply its new certificate to the listeners serving
+    // it. It exists before ACME is initialized because the renewal schedulers
+    // are created there, while the listeners' resolvers are only built (and
+    // registered here) afterwards.
+    let cert_reloader = Arc::new(CertificateReloader::new());
+
     // Initialize ACME if any listener has it configured
     let acme_state = runtime
-        .block_on(async { initialize_acme(&config, None).await })
+        .block_on(async { initialize_acme(&config, &cert_reloader).await })
         .context("ACME initialization failed")?;
 
     // Wire ACME components into the proxy
@@ -1090,7 +1101,8 @@ fn run_server(
             )
         },
     )
-    .with_handshakes(Arc::clone(&handshakes));
+    .with_handshakes(Arc::clone(&handshakes))
+    .with_client_ipv6_prefix(config.server.client_ipv6_prefix_length);
     // h2c listeners get a service of their own. Pingora's h2c switch is per
     // app, and once on it makes every cleartext connection of that app peek
     // for the HTTP/2 preface and fall back to HTTP/1.1 without it: plain
@@ -1130,10 +1142,6 @@ fn run_server(
         listeners,
         connection_app,
     );
-
-    // Tracks the certificate resolver of every TLS listener, so SIGHUP can
-    // refresh certificates from disk without restarting the process.
-    let cert_reloader = Arc::new(CertificateReloader::new());
 
     // Configure listening addresses from config
     for listener in &config.listeners {
@@ -1542,28 +1550,6 @@ fn spawn_shutdown_watchdog(graceful_shutdown_timeout_secs: u64) {
         );
         std::process::exit(1);
     });
-}
-
-/// Create a default configuration file at the specified path
-///
-/// Creates parent directories if needed and writes the embedded default config.
-fn create_default_config_file(path: &std::path::Path) -> Result<()> {
-    use std::fs;
-    use zentinel_config::DEFAULT_CONFIG_KDL;
-
-    // Create parent directories if they don't exist
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create config directory: {:?}", parent))?;
-        }
-    }
-
-    // Write the default config
-    fs::write(path, DEFAULT_CONFIG_KDL.trim_start())
-        .with_context(|| format!("Failed to write default config to: {:?}", path))?;
-
-    Ok(())
 }
 
 /// Start a reload task for each certificate folder that asks for one.

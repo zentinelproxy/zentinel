@@ -151,6 +151,7 @@ server {
     group "zentinel"
     trace-id-format "tinyflake"  // or "uuid"
     auto-reload #true
+    client-ipv6-prefix-length 64  // 1-128; 128 = count each IPv6 address on its own
 }
 ```
 
@@ -261,8 +262,68 @@ The routes served on one listener are matched together, by priority and then
 specificity, as if they were one `routes` block. Inside a namespace or service,
 a route's `upstream`, `filters` and agent references resolve in the scope
 first, then the namespace, then other namespaces' exports, then the top level;
-`ns:name` and `ns:svc:name` name a resource directly. Scoped routes appear in
-logs and metrics under their qualified id (`api:main`, `api:users:list`).
+`ns:name` and `ns:svc:name` name a resource directly; in a route's `filters`
+such a qualified name must be a filter, and a configuration where it is an
+agent, an upstream or a route is rejected. Scoped routes appear in logs and metrics under
+their qualified id (`api:main`, `api:users:list`).
+
+#### Builtin routes and listeners
+
+A route is served on a listener according to the rules above, and a builtin
+route is no different: a `builtin-handler` route in the top-level `routes` block
+answers on **every** listener without a `namespace`, whichever listener it was
+written for.
+
+The `metrics`, `config`, `upstreams`, `cache-stats` and `cache-purge` handlers
+report or change the state of the whole proxy, so they belong on a listener of
+their own. Declare them in a namespace that has a listener bound to a loopback
+address (or to an interface only your operators can reach). The embedded
+default configuration is laid out this way:
+
+```kdl
+listeners {
+    listener "default-http" {
+        address "0.0.0.0:8080"
+        protocol "http"
+    }
+}
+
+routes {
+    // Served on the main listener only
+    route "status" {
+        priority "low"
+        matches { path-prefix "/" }
+        service-type "builtin"
+        builtin-handler "status"
+    }
+}
+
+namespace "admin" {
+    listeners {
+        listener "http" {
+            address "127.0.0.1:9090"
+            protocol "http"
+        }
+    }
+
+    routes {
+        // Served on 127.0.0.1:9090 only
+        route "metrics" {
+            priority "high"
+            matches { path "/metrics" }
+            service-type "builtin"
+            builtin-handler "metrics"
+        }
+    }
+}
+```
+
+The conditions in a `matches` block must all hold (only several `host`
+conditions are alternatives), so a route that lists two `path` conditions that
+cannot both hold, such as two different exact paths or two prefixes that do not
+contain one another, matches no request. To answer several paths with one
+route, use one `path-regex`, as the embedded default does for its health
+probes: `path-regex "^/(health|healthz|ready)$"`.
 
 ### Routes Block
 
@@ -592,6 +653,11 @@ entry (`content-types "" "application/json"`); an empty list inspects every body
 
 ### Observability Block
 
+The metrics server binds `127.0.0.1:9090` unless `address` says otherwise. The
+example below sets `0.0.0.0:9090`, which every network interface of the host
+can reach; use it when the scraper runs on another host or in another
+container.
+
 ```kdl
 observability {
     metrics {
@@ -680,7 +746,7 @@ route "api" {
         cache {
             enabled #true
             default-ttl-secs 300
-            vary-headers "Accept" "Accept-Encoding"
+            vary-headers "Accept" "Accept-Encoding"  // not read at present; the response's Vary decides
             stale-while-revalidate-secs 60
 
             // Exclude specific file extensions from caching
@@ -694,6 +760,27 @@ route "api" {
 ```
 
 The `exclude-extensions` and `exclude-paths` options are useful when a broad route pattern (e.g., `path-prefix "/"`) should cache most content but skip certain dynamic paths or file types.
+
+#### What the Response Cache Stores
+
+The response cache is shared by every client of a route, so it follows the shared-cache rules of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) sections 3.5 and 4.1. In addition to those rules, Zentinel does not store a response with `Set-Cookie`. All of this applies on top of the route's `cacheable-methods` and `cacheable-status-codes` and the response's own `Cache-Control` (`no-store`, `no-cache` and `private` are read by directive name on every `Cache-Control` line):
+
+| Request or response | Stored? |
+|---------------------|---------|
+| Response to a request with `Authorization` | Only if the response's `Cache-Control` has `public`, `s-maxage` or `must-revalidate` |
+| Response with `Set-Cookie` | No |
+| Response with `Vary: *` | No |
+| Response with any other `Vary` | Yes, once per value of the request headers it names. It answers only requests with the same values |
+
+`Authorization` is judged as the client sent it, even if an agent removes it before the request goes upstream.
+
+Each `Vary` variant is a separate entry, bounded by the cache's size and eviction limits like any other. Header values are compared as sent, after joining repeated lines with `, `: `Accept-Encoding: gzip, br` and `Accept-Encoding: br, gzip` are different variants. A request without a named header shares a variant only with requests that send it empty.
+
+To have a response to a request with `Authorization` stored, the upstream returns `Cache-Control: public` (or `s-maxage`). To have a response that sets a cookie stored, it must not send `Set-Cookie` on that response. A request with a `Cookie` header is cached like any other: if the response depends on the cookie, the upstream returns `Vary: Cookie`, or the route excludes the path with `exclude-paths`. To avoid per-value entries on a path, the upstream can stop sending `Vary` on it, but only if the response does not depend on that header.
+
+Entries that an earlier version wrote to a `disk` or `hybrid` cache are still served until they expire. To stop that, stop Zentinel and empty `disk-path`.
+
+Responses refused under these rules are counted in `zentinel_cache_not_stored_total{route, reason}`; see [Observability](../../common/docs/observability.md).
 
 ## Property Naming
 
@@ -728,6 +815,54 @@ matches {
 // Array of numbers
 ports 8080 8081 8082
 ```
+
+## One Node, One Value
+
+A block reads each of its settings once, so a node that is written twice in the
+same block is a load error rather than a choice between the two. The error names
+the node and where it is:
+
+```
+Duplicate node 'filters' in routes > route "api": it is written 2 times, but only
+one of them would take effect. Combine them into a single 'filters' node, or
+remove the extra ones.
+```
+
+```kdl
+route "api" {
+    // One node lists every filter
+    filters "auth" "rate-limit"
+
+    // Error: 'filters' is written twice in this route
+    // filters "auth"
+    // filters "rate-limit"
+}
+```
+
+The same holds for a block (`matches`, `policies`, `timeouts`, `tls`, ...), for a
+header named twice inside `set`, `add` or `rename` (header names are compared
+without regard to case, so `X-A` and `x-a` are the same header), and for a
+`route`, `listener`, `upstream`, `filter` or `agent` whose id is already taken.
+
+To fix a configuration that now fails, merge the copies into one node, or remove
+the one that was not in effect. Which copy was in effect depended on the block:
+the first for most settings, the last for blocks that are read by walking their
+children (an agent's settings, `logging`, a namespace's blocks) and for ids and
+header names. Check the behavior you rely on before choosing which to keep.
+
+Inside a `namespace` or a `service`, `limits`, `listeners`, `upstreams`, `routes`,
+`agents` and `filters` are each one block, so a second `routes` block there is an
+error too. At the top level, `routes` blocks add up.
+
+Nodes that make a list by repeating are the exception, and each repetition adds
+to the list: `route`, `listener`, `upstream`, `filter` and `agent` (each with its
+own id), `target`, the conditions inside `matches`, an agent's `events`, a
+listener's `trusted-proxies`, and the `routes`, `upstreams`, `listeners`,
+`filters` and `agents` blocks at the top level.
+
+The top-level `system`, `limits`, `observability`, `rate-limits`, `cache` and
+`waf` blocks may also be written again, in another file or in an environment
+override; the later one replaces the earlier one.
 
 ## Multi-Line Strings
 

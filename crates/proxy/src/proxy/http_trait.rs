@@ -10,6 +10,7 @@ use pingora::prelude::*;
 use pingora::protocols::Digest;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::Peer;
+use pingora_cache::key::HashBinary;
 use pingora_cache::{
     CacheKey, CacheMeta, ForcedFreshness, HitHandler, NoCacheReason, RespCacheable,
 };
@@ -189,6 +190,19 @@ impl ZentinelProxy {
         Ok(true)
     }
 
+    /// Record the route a request matched, and the configuration it is served
+    /// under: the current one, taken now that the matcher has been read, and
+    /// checked against the route's filters (see
+    /// [`super::filters::decide_route`]). Both places that match a route call
+    /// this, so a request never has a route without that snapshot.
+    fn decide_route(
+        &self,
+        ctx: &mut RequestContext,
+        route_match: &crate::routing::RouteMatch,
+    ) -> Result<(), Box<Error>> {
+        super::filters::decide_route(ctx, route_match, self.config_manager.current())
+    }
+
     /// Record the namespace and service of the route a request matched, from
     /// the (lowered) configuration: their `limits` apply to the request, and
     /// the access log reports them. A global route leaves both unset.
@@ -259,6 +273,82 @@ impl ZentinelProxy {
             trusted,
         );
         ctx.client_ip = client.to_string();
+    }
+
+    /// The client as agents see it: the same address rate limiting and the
+    /// upstream's X-Forwarded-For use. This was the raw peer formatted as
+    /// "ip:port", and the port was always sent as 0. The port is now the
+    /// peer's when the peer is the client, and 0 when the client address
+    /// came from a trusted proxy's X-Forwarded-For (its port is unknown).
+    fn agent_client(session: &Session, ctx: &RequestContext) -> (String, u16) {
+        let peer = session.client_addr().and_then(to_socket_addr);
+        let client_addr = if ctx.client_ip.is_empty() {
+            "unknown".to_string()
+        } else {
+            ctx.client_ip.clone()
+        };
+        let client_port = peer
+            .filter(|p| super::listener_addr::canonical_ip(p.ip()).to_string() == client_addr)
+            .map(|p| p.port())
+            .unwrap_or(0);
+        (client_addr, client_port)
+    }
+
+    /// Answer a request an agent filter stopped, with an error from
+    /// [`Self::process_agents`] (or the body decision that follows it).
+    ///
+    /// An `HTTPStatus` error -- an agent's block, redirect or challenge, or a
+    /// fail-closed filter -- is written to the client as a response, and
+    /// `Ok(true)` tells `request_filter` the request is complete. Any other
+    /// error is returned as it is.
+    async fn answer_agent_refusal(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        e: Box<Error>,
+    ) -> Result<bool, Box<Error>> {
+        // Check if this is an HTTPStatus error (e.g., agent block or fail-closed)
+        // In that case, we need to send a proper HTTP response instead of just closing the connection
+        if let ErrorType::HTTPStatus(status) = e.etype() {
+            // Extract the message from the error (the context part after "HTTPStatus context:")
+            let error_msg = e.to_string();
+            let body = error_msg
+                .split("context:")
+                .nth(1)
+                .map(|s| s.trim())
+                .unwrap_or("Request blocked");
+            // An agent's own body is sent as it is: the agent chose what
+            // to tell the client. A block without one gets the route's
+            // error page for the status, when it has one (#557).
+            let default = handlers::ProxyError::text(*status, body);
+            match ctx.agent_block.take().filter(|b| b.status == *status) {
+                Some(block) => {
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        status = status,
+                        "Sending the agent's block response"
+                    );
+                    let (header, body) = self.agent_block_response(ctx, &block, default).await?;
+                    session.set_keepalive(None);
+                    session
+                        .write_response_header(Box::new(header), false)
+                        .await?;
+                    session.write_response_body(Some(body), true).await?;
+                }
+                None => {
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        status = status,
+                        body = %body,
+                        "Sending HTTP error response for agent block"
+                    );
+                    self.write_proxy_error(session, ctx, default).await?;
+                }
+            }
+            return Ok(true); // Request complete, don't continue to upstream
+        }
+        // For other errors, propagate them
+        Err(e)
     }
 }
 
@@ -495,8 +585,12 @@ impl ProxyHttp for ZentinelProxy {
         // (isolated); every other listener uses the global matcher.
         let listener_matcher = self.listener_matcher_for(session);
 
-        // Match route to determine service type
+        // Match route to determine service type. The route chosen here is the
+        // one `upstream_peer` uses, so this match sees the same headers and
+        // query parameters that one would: a route with a query-parameter
+        // condition is otherwise passed over in favour of a later one.
         let route_match = {
+            let query = req_header.uri.query().unwrap_or("");
             let mut request_info = RequestInfo::new(method, path, host);
             let matched = if let Some(ref matcher) = listener_matcher {
                 // Include headers for header-based route matching (Gateway API)
@@ -504,12 +598,20 @@ impl ProxyHttp for ZentinelProxy {
                     request_info = request_info
                         .with_headers(RequestInfo::build_headers(req_header.headers.iter()));
                 }
+                if matcher.needs_query_params() {
+                    request_info =
+                        request_info.with_query_params(RequestInfo::parse_query_string(query));
+                }
                 matcher.match_request(&request_info)
             } else {
                 let route_matcher = self.route_matcher.read();
                 if route_matcher.needs_headers() {
                     request_info = request_info
                         .with_headers(RequestInfo::build_headers(req_header.headers.iter()));
+                }
+                if route_matcher.needs_query_params() {
+                    request_info =
+                        request_info.with_query_params(RequestInfo::parse_query_string(query));
                 }
                 route_matcher.match_request(&request_info)
             };
@@ -520,8 +622,7 @@ impl ProxyHttp for ZentinelProxy {
             }
         };
 
-        ctx.route_id = Some(route_match.route_id.to_string());
-        ctx.route_config = Some(route_match.config.clone());
+        self.decide_route(ctx, &route_match)?;
         // The route's namespace and service: their `limits` apply to the
         // request (#542, #548), and the access log reports them.
         self.set_route_scope(ctx);
@@ -665,6 +766,10 @@ impl ProxyHttp for ZentinelProxy {
             let (match_result, route_duration) = {
                 let host = ctx.host.as_deref().unwrap_or("");
 
+                // `ctx.path` carries no query string; it is the request's
+                // query that holds the parameters.
+                let query = req_header.uri.query().unwrap_or("");
+
                 // Build request info (zero-copy for common case)
                 let mut request_info = RequestInfo::new(&ctx.method, &ctx.path, host);
 
@@ -675,8 +780,8 @@ impl ProxyHttp for ZentinelProxy {
                             .with_headers(RequestInfo::build_headers(req_header.headers.iter()));
                     }
                     if matcher.needs_query_params() {
-                        request_info = request_info
-                            .with_query_params(RequestInfo::parse_query_params(&ctx.path));
+                        request_info =
+                            request_info.with_query_params(RequestInfo::parse_query_string(query));
                     }
                     matcher.match_request(&request_info)
                 } else {
@@ -688,8 +793,8 @@ impl ProxyHttp for ZentinelProxy {
                     }
                     // Only parse query params if any route needs query param matching
                     if route_matcher.needs_query_params() {
-                        request_info = request_info
-                            .with_query_params(RequestInfo::parse_query_params(&ctx.path));
+                        request_info =
+                            request_info.with_query_params(RequestInfo::parse_query_string(query));
                     }
                     route_matcher.match_request(&request_info)
                 };
@@ -720,8 +825,7 @@ impl ProxyHttp for ZentinelProxy {
                 (route_match, route_duration)
             };
 
-            ctx.route_id = Some(match_result.route_id.to_string());
-            ctx.route_config = Some(match_result.config.clone());
+            self.decide_route(ctx, &match_result)?;
             self.set_route_scope(ctx);
 
             // Set trace_id if not already set by early_request_filter
@@ -730,8 +834,9 @@ impl ProxyHttp for ZentinelProxy {
             }
 
             // early_request_filter parses the trace context and starts the
-            // span only for requests it matched; this one it did not (a
-            // query-parameter route, say), so neither has happened yet.
+            // span only for requests it matched; this one it did not (the
+            // route set may have been reloaded since), so neither has
+            // happened yet.
             if ctx.otel_span.is_none() && ctx.trace_context.is_none() {
                 // Parse incoming W3C trace context if present
                 if let Some(traceparent) = req_header.headers.get(crate::otel::TRACEPARENT_HEADER) {
@@ -1049,6 +1154,16 @@ impl ProxyHttp for ZentinelProxy {
         const PEER_SELECTION_ATTEMPTS: u32 = 2;
         let max_retries = PEER_SELECTION_ATTEMPTS;
 
+        // A call that finds an earlier attempt's target is a retry: that
+        // attempt is over, and the selection below replaces its target. If it
+        // was a half-open trial that reported nothing, give its slot back
+        // first. (Where it did report a failure the breaker has moved on, and
+        // the slot is no longer there to give back.)
+        if let (Some(pool), Some(ticket)) = (ctx.selected_pool.clone(), ctx.half_open_trial.take())
+        {
+            pool.release_half_open_slot(ticket).await;
+        }
+
         // Delay before this attempt at the *request*, from the route's policy.
         // upstream_peer is re-entered by Pingora's retry loop, so this is where
         // the backoff belongs.
@@ -1098,7 +1213,7 @@ impl ProxyHttp for ZentinelProxy {
             );
 
             match pool.select_peer_with_metadata(Some(&selection_ctx)).await {
-                Ok((mut peer, metadata)) => {
+                Ok((mut peer, metadata, trial)) => {
                     let selection_duration = selection_start.elapsed();
                     // Track active request for drain lifecycle. Once per
                     // request: Pingora re-enters upstream_peer on a retry, and
@@ -1110,6 +1225,7 @@ impl ProxyHttp for ZentinelProxy {
                     let peer_addr = peer.address().to_string();
                     ctx.selected_upstream_address = Some(peer_addr.clone());
                     ctx.selected_pool = Some(pool.clone());
+                    ctx.half_open_trial = trial;
 
                     // Copy sticky session metadata to context for response_filter
                     if metadata.contains_key("sticky_session_new") {
@@ -1244,6 +1360,12 @@ impl ProxyHttp for ZentinelProxy {
             route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
             "Starting request filter phase"
         );
+
+        // Note whether the client sent `Authorization` before anything can
+        // change the request's headers: the response cache decides on what
+        // the client sent, not on what an agent left of it.
+        ctx.client_authorization =
+            crate::cache_policy::RequestAuthorization::of(&session.req_header().headers);
 
         // Apply per-listener timeouts from config. Resolved against the local
         // address the same way namespace matchers are, so these reach
@@ -1434,8 +1556,11 @@ impl ProxyHttp for ZentinelProxy {
                     // Try to get buffered body, or use empty (will estimate from headers only)
                     let body = ctx.body_buffer.as_slice();
 
-                    // Use client IP as the rate limit key (could be enhanced to use API key header)
-                    let rate_limit_key = &ctx.client_ip;
+                    // Use the client as the rate limit key (could be enhanced to use API key
+                    // header). An IPv6 client is keyed by its network, like every other
+                    // per-client limit.
+                    let client_key = self.rate_limit_manager.client_key(&ctx.client_ip);
+                    let rate_limit_key: &str = &client_key;
 
                     if let Some(check_result) = self.inference_rate_limit_manager.check(
                         route_id,
@@ -1632,7 +1757,7 @@ impl ProxyHttp for ZentinelProxy {
                                         &content,
                                         ctx.inference_model.as_deref(),
                                         ctx.route_id.as_deref(),
-                                        &ctx.trace_id,
+                                        ctx.agent_correlation_id(),
                                     )
                                     .await;
 
@@ -1644,6 +1769,7 @@ impl ProxyHttp for ZentinelProxy {
                                     } => {
                                         warn!(
                                             correlation_id = %ctx.trace_id,
+                                            agent_correlation_id = %ctx.agent_correlation_id(),
                                             route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                                             detection_count = detections.len(),
                                             "Prompt injection detected, blocking request"
@@ -1897,6 +2023,19 @@ impl ProxyHttp for ZentinelProxy {
                     route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                     "Handling static file route"
                 );
+                // The route's agent filters decide before the file is served,
+                // as they do before a request is proxied. Only request headers
+                // are sent: the route serves GET and HEAD, and its body is
+                // never read. A route without filters pays nothing.
+                if !route_config.filters.is_empty() {
+                    let (client_addr, client_port) = Self::agent_client(session, ctx);
+                    if let Err(e) = self
+                        .process_agents(session, ctx, &client_addr, client_port)
+                        .await
+                    {
+                        return self.answer_agent_refusal(session, ctx, e).await;
+                    }
+                }
                 // Create a minimal RouteMatch for the handler
                 let route_match = crate::routing::RouteMatch {
                     route_id: zentinel_common::RouteId::new(ctx.route_id.as_deref().unwrap_or("")),
@@ -1942,21 +2081,7 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
-        // The client as agents see it: the same address rate limiting and the
-        // upstream's X-Forwarded-For use. This was the raw peer formatted as
-        // "ip:port", and the port was always sent as 0. The port is now the
-        // peer's when the peer is the client, and 0 when the client address
-        // came from a trusted proxy's X-Forwarded-For (its port is unknown).
-        let peer = session.client_addr().and_then(to_socket_addr);
-        let client_addr = if ctx.client_ip.is_empty() {
-            "unknown".to_string()
-        } else {
-            ctx.client_ip.clone()
-        };
-        let client_port = peer
-            .filter(|p| super::listener_addr::canonical_ip(p.ip()).to_string() == client_addr)
-            .map(|p| p.port())
-            .unwrap_or(0);
+        let (client_addr, client_port) = Self::agent_client(session, ctx);
 
         let req_header = session.req_header_mut();
 
@@ -2034,49 +2159,7 @@ impl ProxyHttp for ZentinelProxy {
             Err(e) => Err(e),
         };
         if let Err(e) = agents {
-            // Check if this is an HTTPStatus error (e.g., agent block or fail-closed)
-            // In that case, we need to send a proper HTTP response instead of just closing the connection
-            if let ErrorType::HTTPStatus(status) = e.etype() {
-                // Extract the message from the error (the context part after "HTTPStatus context:")
-                let error_msg = e.to_string();
-                let body = error_msg
-                    .split("context:")
-                    .nth(1)
-                    .map(|s| s.trim())
-                    .unwrap_or("Request blocked");
-                // An agent's own body is sent as it is: the agent chose what
-                // to tell the client. A block without one gets the route's
-                // error page for the status, when it has one (#557).
-                let default = handlers::ProxyError::text(*status, body);
-                match ctx.agent_block.take().filter(|b| b.status == *status) {
-                    Some(block) => {
-                        debug!(
-                            correlation_id = %ctx.trace_id,
-                            status = status,
-                            "Sending the agent's block response"
-                        );
-                        let (header, body) =
-                            self.agent_block_response(ctx, &block, default).await?;
-                        session.set_keepalive(None);
-                        session
-                            .write_response_header(Box::new(header), false)
-                            .await?;
-                        session.write_response_body(Some(body), true).await?;
-                    }
-                    None => {
-                        debug!(
-                            correlation_id = %ctx.trace_id,
-                            status = status,
-                            body = %body,
-                            "Sending HTTP error response for agent block"
-                        );
-                        self.write_proxy_error(session, ctx, default).await?;
-                    }
-                }
-                return Ok(true); // Request complete, don't continue to upstream
-            }
-            // For other errors, propagate them
-            return Err(e);
+            return self.answer_agent_refusal(session, ctx, e).await;
         }
 
         trace!(
@@ -2091,7 +2174,9 @@ impl ProxyHttp for ZentinelProxy {
     /// Used for body size enforcement and WAF/agent inspection.
     ///
     /// Supports two modes:
-    /// - **Buffer mode** (default): Buffer chunks until end of stream or limit, then send to agents
+    /// - **Buffer mode** (default): Buffer chunks until end of stream, then send to agents.
+    ///   A body longer than `max-inspection-bytes` is not sent; each agent's
+    ///   `failure-mode` decides (see `request_body_over_inspection_limit`)
     /// - **Stream mode**: Send each chunk immediately to agents as it arrives
     async fn request_body_filter(
         &self,
@@ -2156,6 +2241,7 @@ impl ProxyHttp for ZentinelProxy {
                     crate::websocket::ProcessResult::Close(reason) => {
                         warn!(
                             correlation_id = %ctx.trace_id,
+                            agent_correlation_id = %ctx.agent_correlation_id(),
                             code = reason.code,
                             reason = %reason.reason,
                             "WebSocket connection closed by agent (client->server)"
@@ -2325,10 +2411,20 @@ impl ProxyHttp for ZentinelProxy {
                         }
                     }
 
-                    // Send when complete or limit reached
-                    let should_send =
-                        end_of_stream || ctx.body_bytes_inspected >= max_inspection_bytes;
-                    if should_send && !ctx.body_buffer.is_empty() {
+                    // Send when complete, or once the body is known to be
+                    // longer than the limit. A body of exactly the limit is
+                    // not over it until more follows, so it is held until
+                    // the next call brings that or the end.
+                    let over_limit = undecided && ctx.request_body_bytes > max_inspection_bytes;
+                    let should_send = end_of_stream || over_limit;
+                    if over_limit {
+                        // Only the start of the body is buffered, and an
+                        // agent must not decide on it as if it were the
+                        // body: the agents' failure modes apply instead.
+                        ctx.body_buffer.clear();
+                        self.request_body_over_inspection_limit(ctx, max_inspection_bytes)
+                            .await?;
+                    } else if should_send && !ctx.body_buffer.is_empty() {
                         self.send_buffered_body_to_agents(end_of_stream, ctx)
                             .await?;
                         ctx.body_buffer.clear();
@@ -2396,7 +2492,7 @@ impl ProxyHttp for ZentinelProxy {
                     ctx.route_id
                         .clone()
                         .unwrap_or_else(|| "unknown".to_string()),
-                    ctx.trace_id.clone(),
+                    ctx.agent_correlation_id().to_string(),
                     ctx.client_ip.clone(),
                     ctx.route_agents.clone(),
                     Some(self.metrics.clone()),
@@ -2411,6 +2507,7 @@ impl ProxyHttp for ZentinelProxy {
 
                 info!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                     agent_count = ctx.websocket_inspection_agents.len(),
                     "WebSocket upgrade successful, frame inspection enabled"
@@ -2496,34 +2593,10 @@ impl ProxyHttp for ZentinelProxy {
 
         // Apply route-specific response header modifications (policies)
         if let Some(ref route_config) = ctx.route_config {
-            let mods = &route_config.policies.response_headers;
-            // Rename runs before set/add/remove
-            for (old_name, new_name) in &mods.rename {
-                if let Some(value) = upstream_response
-                    .headers
-                    .get(old_name)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    let owned = value.to_string();
-                    upstream_response
-                        .insert_header(new_name.clone(), &owned)
-                        .ok();
-                    upstream_response.remove_header(old_name);
-                }
-            }
-            for (name, value) in &mods.set {
-                upstream_response
-                    .insert_header(name.clone(), value.as_str())
-                    .ok();
-            }
-            for (name, value) in &mods.add {
-                upstream_response
-                    .append_header(name.clone(), value.as_str())
-                    .ok();
-            }
-            for name in &mods.remove {
-                upstream_response.remove_header(name);
-            }
+            super::filters::apply_response_header_policy(
+                upstream_response,
+                &route_config.policies.response_headers,
+            );
         }
 
         // Inject Cache-Status header (RFC 9211) if enabled
@@ -2666,13 +2739,15 @@ impl ProxyHttp for ZentinelProxy {
                 resp_headers_map
                     .entry(name.as_str().to_string())
                     .or_default()
-                    .push(value.to_str().unwrap_or("").to_string());
+                    .push(crate::http_helpers::header_value_to_string(value).into_owned());
             }
 
             let agent_ctx = crate::agents::AgentCallContext {
-                correlation_id: zentinel_common::CorrelationId::from_string(&ctx.trace_id),
+                correlation_id: zentinel_common::CorrelationId::from_string(
+                    ctx.agent_correlation_id(),
+                ),
                 metadata: zentinel_agent_protocol::RequestMetadata {
-                    correlation_id: ctx.trace_id.clone(),
+                    correlation_id: ctx.agent_correlation_id().to_string(),
                     request_id: uuid::Uuid::new_v4().to_string(),
                     client_ip: ctx.client_ip.clone(),
                     client_port: 0,
@@ -2771,12 +2846,14 @@ impl ProxyHttp for ZentinelProxy {
                         session.downstream_session.set_keepalive(None);
                         debug!(
                             correlation_id = %ctx.trace_id,
+                            agent_correlation_id = %ctx.agent_correlation_id(),
                             "Enabling response body agent processing (agent subscribes to ResponseBody)"
                         );
                     }
 
                     debug!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         response_headers_modified = !decision.response_headers.is_empty(),
                         needs_body = ctx.response_agent_processing_enabled,
                         "Response headers processed through agents"
@@ -2785,6 +2862,7 @@ impl ProxyHttp for ZentinelProxy {
                 Err(e) => {
                     warn!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         error = %e,
                         "Agent response header processing failed, continuing without agent"
                     );
@@ -3191,6 +3269,7 @@ impl ProxyHttp for ZentinelProxy {
                     crate::websocket::ProcessResult::Close(reason) => {
                         warn!(
                             correlation_id = %ctx.trace_id,
+                            agent_correlation_id = %ctx.agent_correlation_id(),
                             code = reason.code,
                             reason = %reason.reason,
                             "WebSocket connection closed by agent (server->client)"
@@ -3242,7 +3321,7 @@ impl ProxyHttp for ZentinelProxy {
                 let buffer = std::mem::take(&mut ctx.response_agent_body_buffer);
                 let chunk_index = 0u32;
                 let total_size = end_of_stream.then_some(buffer.len());
-                let trace_id = ctx.trace_id.clone();
+                let agent_correlation_id = ctx.agent_correlation_id().to_string();
                 let client_ip = ctx.client_ip.clone();
                 let host = ctx.host.clone();
                 let route_id = ctx.route_id.clone();
@@ -3254,9 +3333,11 @@ impl ProxyHttp for ZentinelProxy {
                 // async agent call is waited for.
                 let result = super::sync_filter::wait_for(async {
                     let agent_ctx = crate::agents::AgentCallContext {
-                        correlation_id: zentinel_common::CorrelationId::from_string(&trace_id),
+                        correlation_id: zentinel_common::CorrelationId::from_string(
+                            &agent_correlation_id,
+                        ),
                         metadata: zentinel_agent_protocol::RequestMetadata {
-                            correlation_id: trace_id.clone(),
+                            correlation_id: agent_correlation_id.clone(),
                             request_id: uuid::Uuid::new_v4().to_string(),
                             client_ip,
                             client_port: 0,
@@ -3338,6 +3419,7 @@ impl ProxyHttp for ZentinelProxy {
                                     ) {
                                         debug!(
                                             correlation_id = %ctx.trace_id,
+                                            agent_correlation_id = %agent_correlation_id,
                                             original_size = total,
                                             new_size = decoded.len(),
                                             "Agent replaced response body"
@@ -3347,6 +3429,7 @@ impl ProxyHttp for ZentinelProxy {
                                     } else {
                                         warn!(
                                             correlation_id = %ctx.trace_id,
+                                            agent_correlation_id = %agent_correlation_id,
                                             "Failed to decode agent response body mutation (invalid base64)"
                                         );
                                     }
@@ -3377,6 +3460,7 @@ impl ProxyHttp for ZentinelProxy {
                         ctx.response_blocked = true;
                         warn!(
                             correlation_id = %ctx.trace_id,
+                            agent_correlation_id = %agent_correlation_id,
                             error = %error,
                             body_bytes_sent = ctx.response_bytes,
                             body_bytes_withheld = total,
@@ -3391,6 +3475,7 @@ impl ProxyHttp for ZentinelProxy {
                     }
                     warn!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %agent_correlation_id,
                         error = %error,
                         "Agent response body processing failed, passing through original (fail-open)"
                     );
@@ -3759,7 +3844,7 @@ impl ProxyHttp for ZentinelProxy {
     /// if it should be stored in the cache.
     fn response_cache_filter(
         &self,
-        _session: &Session,
+        session: &Session,
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<RespCacheable> {
@@ -3805,6 +3890,38 @@ impl ProxyHttp for ZentinelProxy {
                     return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
                 }
             }
+        }
+
+        // The check above reads the first `Cache-Control` line, by substring.
+        // This one reads every line, by directive name.
+        if crate::cache_policy::cache_control_forbids_storing(&resp.headers) {
+            trace!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                "Response has a no-store, no-cache or private directive"
+            );
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
+        }
+
+        // Shared-cache rules: `Authorization` on the request (as the client
+        // sent it, or as it stands now), `Set-Cookie` and `Vary: *` on the
+        // response (see `cache_policy`).
+        let authorization =
+            ctx.client_authorization
+                .or(crate::cache_policy::RequestAuthorization::of(
+                    &session.req_header().headers,
+                ));
+        if let Err(reason) = crate::cache_policy::check_storable(authorization, &resp.headers) {
+            crate::cache_policy::record_not_stored(route_id, reason);
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                reason = reason.as_str(),
+                "Response not stored by the shared cache"
+            );
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
+                reason.as_str(),
+            )));
         }
 
         // Calculate TTL from Cache-Control or use default
@@ -3859,6 +3976,20 @@ impl ProxyHttp for ZentinelProxy {
         );
 
         Ok(RespCacheable::Cacheable(cache_meta))
+    }
+
+    /// Choose which stored variant of a response answers this request.
+    ///
+    /// A response with a `Vary` field is kept once per value of the request
+    /// headers it names, and answers only requests with the same values.
+    /// `None` means the response has no `Vary` field and a single variant.
+    fn cache_vary_filter(
+        &self,
+        meta: &CacheMeta,
+        _ctx: &mut Self::CTX,
+        req: &RequestHeader,
+    ) -> Option<HashBinary> {
+        crate::cache_policy::variance(meta.headers(), &req.headers)
     }
 
     /// Decide whether to serve stale content on error or during revalidation.
@@ -4187,16 +4318,17 @@ impl ProxyHttp for ZentinelProxy {
         // Record failure with circuit breaker via upstream pool
         // This is done asynchronously since we can't await in a sync fn.
         //
+        // Only for an error of the upstream itself (its connection, a
+        // timeout, a read or write error), not one raised by a filter or the
+        // proxy.
+        //
         // Not for an error the client caused -- an oversized body refused
         // mid-stream, a client that went away. The peer did nothing wrong,
         // and counting these let a client trip the circuit breaker on a
         // healthy upstream. The same goes for a request an agent refused on
         // its body: the upstream request is abandoned because of the
         // refusal, not because the peer failed (#610).
-        if *e.esource() != pingora::ErrorSource::Downstream
-            && !ctx.response_blocked
-            && !ctx.request_refused_by_agent
-        {
+        if is_upstream_error(&e) && !ctx.response_blocked && !ctx.request_refused_by_agent {
             let peer_address = peer.address().to_string();
             let upstream_pools = self.upstream_pools.clone();
             let upstream_id_owned = upstream_id.to_string();
@@ -4270,7 +4402,7 @@ impl ProxyHttp for ZentinelProxy {
                 &ctx.websocket_inspection_agents,
             );
             let event = RequestCompleteEvent {
-                correlation_id: ctx.trace_id.clone(),
+                correlation_id: ctx.agent_correlation_id().to_string(),
                 status,
                 duration_ms: duration.as_millis() as u64,
                 request_body_size: ctx.request_body_bytes.min(usize::MAX as u64) as usize,
@@ -4286,7 +4418,9 @@ impl ProxyHttp for ZentinelProxy {
 
             // Release per-request agent state (correlation affinity) after
             // agents have been notified; the pool TTL sweep is only the backstop.
-            self.agent_manager.end_request(&ctx.trace_id).await;
+            self.agent_manager
+                .end_request(ctx.agent_correlation_id())
+                .await;
         }
 
         // === Fire pending shadow request (if body buffering was enabled) ===
@@ -4319,24 +4453,35 @@ impl ProxyHttp for ZentinelProxy {
         if let (Some(ref peer_addr), Some(ref upstream_id)) =
             (&ctx.selected_upstream_address, &ctx.upstream)
         {
-            // Success = status code < 500 (client errors are not upstream failures)
-            let success = status > 0 && status < 500;
+            let outcome = target_outcome(
+                error,
+                status,
+                ctx.request_refused_by_agent || ctx.response_blocked,
+            );
+            let success = outcome == TargetOutcome::Success;
 
             if let Some(pool) = self.upstream_pools.get(upstream_id).await {
-                // A request an agent refused says nothing about the target,
-                // either way: its status is the agent's, and its latency is
-                // the agent's decision time (#610). Counting it as a success
-                // would also reset the breaker's run of real failures.
-                if !ctx.request_refused_by_agent {
-                    pool.report_result_with_latency(peer_addr, success, Some(duration))
-                        .await;
+                match outcome {
+                    TargetOutcome::Success | TargetOutcome::Failure => {
+                        pool.report_result_with_latency(peer_addr, success, Some(duration))
+                            .await;
+                    }
+                    // Neither a success, which would also reset the
+                    // breaker's run of real failures, nor a failure. If the
+                    // request was a half-open trial, it gives its slot back:
+                    // nothing else will.
+                    TargetOutcome::NoResult => {
+                        if let Some(ticket) = ctx.half_open_trial.take() {
+                            pool.release_half_open_slot(ticket).await;
+                        }
+                    }
                 }
                 pool.decrement_active();
                 trace!(
                     correlation_id = %ctx.trace_id,
                     upstream = %upstream_id,
                     peer_address = %peer_addr,
-                    success = success,
+                    outcome = ?outcome,
                     duration_ms = duration.as_millis(),
                     status = status,
                     "Reported result to adaptive load balancer"
@@ -4409,7 +4554,7 @@ impl ProxyHttp for ZentinelProxy {
                                                         pii_config,
                                                         response_content,
                                                         ctx.route_id.as_deref(),
-                                                        &ctx.trace_id,
+                                                        ctx.agent_correlation_id(),
                                                     )
                                                     .await;
 
@@ -4420,6 +4565,7 @@ impl ProxyHttp for ZentinelProxy {
                                                     } => {
                                                         warn!(
                                                             correlation_id = %ctx.trace_id,
+                                                            agent_correlation_id = %ctx.agent_correlation_id(),
                                                             route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                                                             detection_count = detections.len(),
                                                             "PII detected in inference response"
@@ -4448,6 +4594,7 @@ impl ProxyHttp for ZentinelProxy {
                                                     crate::inference::PiiCheckResult::Error { message } => {
                                                         debug!(
                                                             correlation_id = %ctx.trace_id,
+                                                            agent_correlation_id = %ctx.agent_correlation_id(),
                                                             error = %message,
                                                             "PII detection check failed"
                                                         );
@@ -4663,6 +4810,45 @@ fn rate_limit_refusal<'a>(
         default_content_type: "text/plain; charset=utf-8",
         headers,
         ..handlers::ProxyError::text(status, body)
+    }
+}
+
+/// What a finished request says about the upstream target it was sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetOutcome {
+    /// The target answered: a status below 500.
+    Success,
+    /// The target failed: its connection, a timeout, a read or write error,
+    /// or a status of 500 or more.
+    Failure,
+    /// The request ended for a reason of its own, which says nothing about
+    /// the target: the client went away or sent a body over its limit, a
+    /// filter or an agent refused the request or its response.
+    NoResult,
+}
+
+/// Whether an error is the upstream's own: its connection, a timeout, a read
+/// or write error. One from the client, or raised by the proxy or a filter,
+/// is not.
+fn is_upstream_error(error: &Error) -> bool {
+    *error.esource() == pingora::ErrorSource::Upstream
+}
+
+/// Classify a finished request for the circuit breaker of its target.
+///
+/// `refused` is set when an agent refused the request or blocked the
+/// response. `error` is the error the request ended with, if any: only one
+/// from the upstream side of the exchange counts against the target. Without
+/// an error, the status the client got decides.
+fn target_outcome(error: Option<&Error>, status: u16, refused: bool) -> TargetOutcome {
+    if refused {
+        return TargetOutcome::NoResult;
+    }
+    match error {
+        Some(e) if is_upstream_error(e) => TargetOutcome::Failure,
+        Some(_) => TargetOutcome::NoResult,
+        None if (1..500).contains(&status) => TargetOutcome::Success,
+        None => TargetOutcome::Failure,
     }
 }
 
@@ -5602,6 +5788,7 @@ impl ZentinelProxy {
 
         debug!(
             correlation_id = %ctx.trace_id,
+            agent_correlation_id = %ctx.agent_correlation_id(),
             chunk_index = chunk_index,
             chunk_size = chunk_data.len(),
             end_of_stream = end_of_stream,
@@ -5610,9 +5797,9 @@ impl ZentinelProxy {
 
         // Create agent call context
         let agent_ctx = crate::agents::AgentCallContext {
-            correlation_id: zentinel_common::CorrelationId::from_string(&ctx.trace_id),
+            correlation_id: zentinel_common::CorrelationId::from_string(ctx.agent_correlation_id()),
             metadata: zentinel_agent_protocol::RequestMetadata {
-                correlation_id: ctx.trace_id.clone(),
+                correlation_id: ctx.agent_correlation_id().to_string(),
                 request_id: ctx.trace_id.clone(),
                 client_ip: ctx.client_ip.clone(),
                 client_port: 0,
@@ -5711,6 +5898,7 @@ impl ZentinelProxy {
                 if fail_closed {
                     error!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         error = %e,
                         "Agent streaming body inspection failed, blocking (fail-closed)"
                     );
@@ -5729,6 +5917,7 @@ impl ZentinelProxy {
                 } else {
                     warn!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         error = %e,
                         "Agent streaming body inspection failed, allowing (fail-open)"
                     );
@@ -5821,6 +6010,7 @@ impl ZentinelProxy {
 
         debug!(
             correlation_id = %ctx.trace_id,
+            agent_correlation_id = %ctx.agent_correlation_id(),
             body_bytes = body.len(),
             agent_count = ctx.body_inspection_agents.len(),
             "Inspecting the whole request body before the upstream (inspect-first)"
@@ -5852,6 +6042,42 @@ impl ZentinelProxy {
         Ok(())
     }
 
+    /// A request body longer than `max_inspection_bytes` (buffer mode): the
+    /// body agents are not sent the part that was buffered. Each agent's
+    /// `failure-mode` decides, as for a body over its own limit: a `closed`
+    /// one refuses the request with 413 and an `open` one is skipped, with
+    /// a warning and a metric.
+    ///
+    /// Before, the agents were sent the buffered start of the body as if it
+    /// were the body, and the size check that applies the failure mode saw
+    /// only that part's length, so it never found the body over the limit.
+    async fn request_body_over_inspection_limit(
+        &self,
+        ctx: &mut RequestContext,
+        max_inspection_bytes: u64,
+    ) -> Result<(), Box<Error>> {
+        // No agent is called, so the request's id, for the logs, is all that
+        // is needed.
+        let correlation_id = zentinel_common::CorrelationId::from_string(&ctx.trace_id);
+        let decision = self
+            .agent_manager
+            .process_request_body_over_inspection_limit(
+                &correlation_id,
+                ctx.request_body_bytes as usize,
+                max_inspection_bytes as usize,
+                &ctx.body_inspection_agents,
+            )
+            .await;
+        // A refusal is answered by `fail_to_proxy`, as for any decision on
+        // the body.
+        self.refuse_on_agent_request_decision(
+            ctx,
+            &decision,
+            "request_body",
+            "agent_body_inspection",
+        )
+    }
+
     async fn send_buffered_body_to_agents(
         &self,
         end_of_stream: bool,
@@ -5859,6 +6085,7 @@ impl ZentinelProxy {
     ) -> Result<(), Box<Error>> {
         debug!(
             correlation_id = %ctx.trace_id,
+            agent_correlation_id = %ctx.agent_correlation_id(),
             buffer_size = ctx.body_buffer.len(),
             end_of_stream = end_of_stream,
             agent_count = ctx.body_inspection_agents.len(),
@@ -5945,9 +6172,9 @@ impl ZentinelProxy {
         };
 
         let agent_ctx = crate::agents::AgentCallContext {
-            correlation_id: zentinel_common::CorrelationId::from_string(&ctx.trace_id),
+            correlation_id: zentinel_common::CorrelationId::from_string(ctx.agent_correlation_id()),
             metadata: zentinel_agent_protocol::RequestMetadata {
-                correlation_id: ctx.trace_id.clone(),
+                correlation_id: ctx.agent_correlation_id().to_string(),
                 request_id: ctx.trace_id.clone(),
                 client_ip: ctx.client_ip.clone(),
                 client_port: 0,
@@ -5997,6 +6224,7 @@ impl ZentinelProxy {
                 if fail_closed {
                     error!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         error = %e,
                         "Agent body inspection failed, blocking (fail-closed)"
                     );
@@ -6015,6 +6243,7 @@ impl ZentinelProxy {
                 } else {
                     warn!(
                         correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
                         error = %e,
                         "Agent body inspection failed, allowing (fail-open)"
                     );
@@ -6111,6 +6340,106 @@ mod cache_status_tests {
             1,
             "insert_header replaces; this test documents why append is required"
         );
+    }
+}
+
+#[cfg(test)]
+mod target_outcome_tests {
+    use super::{is_upstream_error, target_outcome, TargetOutcome};
+    use pingora::{Error, ErrorType};
+
+    #[test]
+    fn only_an_error_from_the_upstream_side_is_the_upstreams() {
+        let upstream = Error::new(ErrorType::ReadError).into_up();
+        let downstream = Error::new(ErrorType::ReadError).into_down();
+        let internal = Error::new(ErrorType::ReadError).into_in();
+        let unset = Error::new(ErrorType::ReadError);
+        assert!(is_upstream_error(&upstream));
+        assert!(!is_upstream_error(&downstream));
+        assert!(!is_upstream_error(&internal));
+        assert!(!is_upstream_error(&unset));
+    }
+
+    #[test]
+    fn a_status_below_500_is_a_success() {
+        assert_eq!(target_outcome(None, 200, false), TargetOutcome::Success);
+        assert_eq!(target_outcome(None, 404, false), TargetOutcome::Success);
+        assert_eq!(target_outcome(None, 499, false), TargetOutcome::Success);
+    }
+
+    #[test]
+    fn a_status_of_500_or_more_is_a_failure() {
+        assert_eq!(target_outcome(None, 500, false), TargetOutcome::Failure);
+        assert_eq!(target_outcome(None, 503, false), TargetOutcome::Failure);
+    }
+
+    #[test]
+    fn errors_of_the_upstream_are_failures_whatever_the_status() {
+        for etype in [
+            ErrorType::ConnectRefused,
+            ErrorType::ConnectTimedout,
+            ErrorType::ReadTimedout,
+            ErrorType::WriteTimedout,
+            ErrorType::ReadError,
+            ErrorType::WriteError,
+            ErrorType::ConnectionClosed,
+        ] {
+            let error = Error::new(etype.clone()).into_up();
+            assert_eq!(
+                target_outcome(Some(&error), 502, false),
+                TargetOutcome::Failure,
+                "{etype:?}"
+            );
+            // The response was under way when the upstream failed.
+            assert_eq!(
+                target_outcome(Some(&error), 200, false),
+                TargetOutcome::Failure,
+                "{etype:?} after the header"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_of_the_client_are_no_result_whatever_the_status() {
+        for etype in [
+            ErrorType::ConnectionClosed,
+            ErrorType::ReadError,
+            ErrorType::WriteError,
+            ErrorType::HTTPStatus(413),
+        ] {
+            let error = Error::new(etype.clone()).into_down();
+            for status in [0, 200, 413, 502] {
+                assert_eq!(
+                    target_outcome(Some(&error), status, false),
+                    TargetOutcome::NoResult,
+                    "{etype:?} with {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn errors_raised_by_the_proxy_itself_are_no_result() {
+        for error in [
+            Error::new(ErrorType::HTTPStatus(503)),
+            Error::new(ErrorType::InternalError).into_in(),
+        ] {
+            assert_eq!(
+                target_outcome(Some(&error), 503, false),
+                TargetOutcome::NoResult
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_request_is_no_result_even_after_an_upstream_error() {
+        let error = Error::new(ErrorType::ConnectionClosed).into_up();
+        assert_eq!(
+            target_outcome(Some(&error), 403, true),
+            TargetOutcome::NoResult
+        );
+        assert_eq!(target_outcome(None, 403, true), TargetOutcome::NoResult);
+        assert_eq!(target_outcome(None, 503, true), TargetOutcome::NoResult);
     }
 }
 

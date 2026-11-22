@@ -128,6 +128,18 @@ deduplicated). This is independent of whether the agent's `events` list includes
 Failures are logged and do not affect the client response. Correlation affinity
 is released only after these notifications.
 
+### Correlation IDs
+
+The proxy generates one UUID v4 for each request and sends it as the
+`correlation_id` of every event of that request: in `metadata` for
+`RequestHeaders`, and as the event's own field for the body chunks,
+`ResponseHeaders`, `RequestComplete`, `WebSocketFrame` and `GuardrailInspect`.
+Agent responses are routed back by it, and the pool's connection affinity is
+keyed by it. It is not derived from the client's `X-Trace-Id`,
+`X-Correlation-Id` or `X-Request-Id` header, which two requests can share. The
+trace ID (the client's value, when present) is in the `X-Correlation-Id`
+header of the request headers an agent receives.
+
 ### Example Frame
 
 ```
@@ -327,6 +339,13 @@ pub struct ResponseHeadersMessage {
 }
 ```
 
+**Header values.** A header value is bytes, and the `headers` of both messages
+are strings. A value that is valid UTF-8 (`café`) is sent as that text. Any
+other value is sent with each byte as the Unicode code point of the same value
+(U+0000 to U+00FF, as if read as ISO-8859-1): the byte `0xE9` is sent as
+`é`. A value is never sent as an empty string because of its bytes. The
+upstream and the client receive the original bytes.
+
 ### ResponseBodyChunk
 
 Sent for each chunk of the response body.
@@ -396,6 +415,18 @@ An agent gets `RequestBodyChunk` events when it subscribes to them
 not set. No `waf` block is needed (one used to be, and without it no
 agent got a request body). Without a `waf` block, bodies of every content
 type are sent; with one, those in its `body-inspection { content-types }`.
+
+In `request-body-mode "buffer"` an agent is sent the whole body in one
+`RequestBodyChunk` event with `is_last` set, or none of it. A body longer
+than `body-inspection { max-inspection-bytes }` (1 MiB by default, counted
+as received, before any decompression) is not sent in part: the filter's
+`failure-mode` applies, as for a body over the agent's own
+`max-request-body-bytes` -- `closed` refuses the request with 413, `open`
+skips the agent. A body of exactly `max-inspection-bytes` is sent whole.
+With `max-inspection-bytes 0` every body that is not empty is over the limit;
+`inspect-request-body #false` keeps bodies from the agents instead. The
+upgrade note and the ways to accept larger bodies are in the config
+reference ([BodyInspectionPolicy](../../../config/docs/schema.md#bodyinspectionpolicy)).
 
 #### What the upstream sees of a request refused on its body
 

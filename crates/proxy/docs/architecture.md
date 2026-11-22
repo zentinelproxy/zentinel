@@ -223,6 +223,32 @@ one:
 | `waf`, `limits` | Reconciled: read from the current configuration per request / connection |
 | `listeners`, `system`, `observability`, `cache` | **Restart required.** A reload that changes one logs a warning naming the block |
 
+#### Requests that arrive during a reload
+
+A reload (or a rollback) stores the configuration first and swaps in the route
+matcher afterwards, once the routes' agents and components are ready. A request
+that arrives in between is matched by the previous matcher, so its route may
+list a filter id that the stored configuration no longer defines (a filter that
+was renamed or removed). Each configuration is valid on its own (validation
+rejects a route that lists an undefined filter), so the mismatch exists only in
+that interval.
+
+Where a request's route is decided, the proxy takes the configuration
+snapshot the request is served under, and checks that every filter id the
+route lists is defined in it. Every later filter lookup of the request reads
+the same snapshot. If an id is not defined, the route's `failure-mode`
+decides:
+
+| `failure-mode` | The request |
+|----------------|-------------|
+| `closed` (default) | Is answered with `503`. The log names the route and the undefined filter ids |
+| `open` | Continues with the filters that are defined. The log names the route and the undefined filter ids |
+
+Both are counted in `zentinel_route_filters_undefined_total`, labelled
+`action="refused"` or `action="continued"`. Each affected request logs a
+warning, and each refused one an error as well, so a burst of log lines is
+expected while the interval lasts.
+
 ### Agent Processing Pipeline
 
 ```
@@ -448,7 +474,33 @@ one:
   - failure_threshold: 5 (consecutive failures to open)
   - success_threshold: 2 (consecutive successes to close)
   - timeout_secs: 30 (time in open state before half-open)
+  - half_open_max_requests: 1 (trial requests let through in half-open)
 ```
+
+### What a request tells the breaker
+
+What `logging` reports to the breaker of the target a finished request was sent to:
+
+| Outcome | Reported as |
+|---------|-------------|
+| Status below 500 | Success |
+| Status of 500 or more | Failure |
+| Connection failure, upstream timeout, upstream read or write error | Failure |
+| Client went away, client body over its limit, request or response refused by an agent or filter | No result |
+
+A request with no result is neither a success nor a failure: it does not
+reset the run of failures, count towards closing the breaker, or reach the
+load balancer's health and latency accounting. When it was a half-open trial,
+it gives its trial slot back so another request can take its place; so does
+the attempt before a retry, if it reported nothing. Shadow requests are never
+half-open trials: while a target's breaker is open or half-open it receives no
+shadow traffic.
+
+If a trial is lost altogether (the request was dropped before it could report
+or give its slot back), the half-open period does not wait for it forever.
+When the period began (or last started over) at least `timeout_secs` ago and
+every slot is still taken, the next request starts it over and is let through
+as a new trial. No setting controls this; it reuses `timeout_secs`.
 
 ## Scoped Configuration
 

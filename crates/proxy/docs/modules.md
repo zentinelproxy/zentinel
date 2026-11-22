@@ -275,6 +275,22 @@ impl CacheManager {
 - Stale-if-error support
 - Path and extension-based cache exclusions (`exclude-extensions`, `exclude-paths`)
 
+### `cache_policy`
+
+Shared-cache rules for the response cache (RFC 9111). The rules work on header maps only.
+
+```rust
+pub fn check_storable(authorization: RequestAuthorization, response: &HeaderMap) -> Result<(), NotStorable>;
+pub fn cache_control_forbids_storing(response: &HeaderMap) -> bool;
+pub fn variance(response: &HeaderMap, request: &HeaderMap) -> Option<HashBinary>;
+pub fn record_not_stored(route_id: &str, reason: NotStorable);
+```
+
+- `check_storable` is called from `response_cache_filter`. A response to a request with `Authorization` is stored only if its `Cache-Control` has `public`, `s-maxage` or `must-revalidate`; a response with `Set-Cookie` or `Vary: *` is not stored. `Authorization` is judged as the client sent it: `request_filter` notes it in `ctx.client_authorization` before agents can change the headers, and the request's headers at response time are also checked.
+- A refusal is counted with `record_not_stored` (`zentinel_cache_not_stored_total{route, reason}`), logged at `debug` as `reason`, and returned to Pingora as `NoCacheReason::Custom`. The reason is one of `authorization`, `set_cookie`, `vary_any`, `vary_invalid`.
+- `cache_control_forbids_storing` finds `no-store`, `no-cache` and `private` by directive name on every `Cache-Control` line.
+- `variance` is called from `cache_vary_filter`. It hashes the values of the request headers that the response's `Vary` names, so a response is kept once per combination of values. `None` means the response has no `Vary`.
+
 ### `memory_cache`
 
 Fast in-memory caching with S3-FIFO + TinyLFU eviction.
@@ -674,6 +690,27 @@ Trace ID generation and propagation.
 3. `X-Request-Id`
 4. Auto-generate if missing
 
+The trace ID appears in logs, error pages, the `X-Correlation-Id` response
+header and the `X-Correlation-Id` header sent to agents. Two requests can
+carry the same client-supplied value, so agent calls are not matched by it.
+
+**Agent correlation ID:** every call the proxy makes to agents for a request
+(request headers, request and response body chunks, response headers,
+WebSocket frames, guardrail inspections, and the end-of-request
+notification) carries one `correlation_id`, a UUID v4 generated on the
+request's first agent call whatever `trace-id-format` is
+(`RequestContext::agent_correlation_id`). It is never taken from a request
+header, and a request that makes no agent call never gets one.
+
+The log lines where the proxy calls agents, or acts on an agent's answer
+(debug, info, warn and error), carry it as `agent_correlation_id` next to the
+trace ID. The `correlation_id` log field does not mean the same everywhere:
+in the request handling logs it is the trace ID, but in the logs of the agent
+manager, the agent clients, WebSocket frame inspection and guardrail
+inspection it is the agent correlation ID. To follow a request into those,
+take `agent_correlation_id` from a call-site line; searching them for the
+client's header value finds nothing.
+
 ---
 
 ## Error Handling
@@ -778,6 +815,14 @@ Built-in endpoints for operations.
 - `/metrics` - Prometheus metrics
 - `/upstreams` - Upstream health status
 - `/config` - Current configuration
+
+A builtin route answers on every listener that serves it, and a route written
+at the top level is served on every listener without a `namespace`. The
+embedded default configuration therefore declares `/metrics` and the
+`/health`, `/healthz` and `/ready` probes in an `admin` namespace whose
+listener is bound to `127.0.0.1:9090`, and only the status page on the main
+listener. See `crates/config/docs/kdl-format.md` (Builtin routes and
+listeners).
 
 **Key Struct:** `BuiltinHandlerState`
 

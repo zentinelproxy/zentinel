@@ -72,7 +72,10 @@ agents {
     // max-response-body-bytes (default 1 MiB each) follow the filter's
     // failure-mode — "closed" blocks the request with 413, "open" skips
     // this agent's inspection with a warning and a body_size_skips metric.
-    // Agents whose limit accommodates the body still inspect it.
+    // Agents whose limit accommodates the body still inspect it. In buffer
+    // mode the same holds for a request body longer than the waf block's
+    // body-inspection max-inspection-bytes: an agent is sent the whole body
+    // or none of it, never the buffered start of a longer one.
 
     // gRPC transport
     agent "auth-agent" {
@@ -128,6 +131,27 @@ filters {
 }
 ```
 
+### Static Routes
+
+A route with `service-type "static"` runs its agent filters before the file
+is served, as a proxied route runs them before the request is forwarded.
+The agents' decisions apply as they do on a proxied route:
+
+- `Block`, `Redirect` and `Challenge` answer the request instead of the file.
+- An `Allow` decision's response-header changes are applied to the file's
+  response.
+- A filter's `failure-mode` decides what happens when its agent cannot be
+  reached or does not answer in time.
+
+The agents get the `request-headers` event, and the request-complete
+notice when the request ends, as on any route. The route serves `GET` and
+`HEAD` and does not read the request body, so `request-body` events are not
+sent; and there is no upstream response, so `response-headers` and
+`response-body` events are not sent either. An `Allow` decision's
+request-header changes are applied to the request, but the route reads only
+its method and URI to find the file, so they do not change the file that is
+served. A static route without `filters` calls no agent.
+
 ## Event Model
 
 ### Event Types
@@ -166,6 +190,14 @@ filters {
                  │    log     │
                  └────────────┘
 ```
+
+### Header Values
+
+Header values are bytes; agents receive them as strings. A value that is valid
+UTF-8 is sent as that text. Any other value is sent with each byte as the
+Unicode code point of the same value (U+0000 to U+00FF), so no value reaches an
+agent as an empty string because of its bytes. The upstream and the client keep
+the original bytes. See the [protocol reference](../../agent-protocol/docs/v2/protocol.md).
 
 ## Decision Model
 
@@ -284,7 +316,8 @@ the audit log as an agent decision with `phase` `response_headers` or
 | `closed` | Block request if agent fails (fail-closed) |
 
 A failed call -- the agent is not loaded, unreachable, behind an open
-circuit breaker, too slow, or the body is over its inspection limit --
+circuit breaker, too slow, or the body is over its inspection limit (the
+agent's own, or `max-inspection-bytes` for a request body in buffer mode) --
 follows the **filter's** `failure-mode`, else the route's `policies
 { failure-mode }` (closed by default). This holds on every path: request
 headers and body, response headers and body. On the request side a

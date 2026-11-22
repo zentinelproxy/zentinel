@@ -494,6 +494,15 @@ impl CompiledMatcher {
 ///   Both sides are normalized, so neither a mixed-case request nor a
 ///   mixed-case config silently matches nothing.
 fn normalize_host(host: &str) -> String {
+    host_without_port_and_dot(host).to_ascii_lowercase()
+}
+
+/// `host` without its port and without a trailing dot, not yet lowercased.
+///
+/// This is the part of [`normalize_host`] that only trims, so it can borrow.
+/// The route cache key is built from it to avoid allocating on every request,
+/// which keeps the key and the host match on one rule.
+fn host_without_port_and_dot(host: &str) -> &str {
     // An IPv6 literal is bracketed and full of colons, so its port is
     // whatever follows the closing bracket. Splitting on the first colon
     // would reduce `[::1]:8080` to `[`.
@@ -506,8 +515,7 @@ fn normalize_host(host: &str) -> String {
         host.split(':').next().unwrap_or(host)
     };
 
-    let without_dot = without_port.strip_suffix('.').unwrap_or(without_port);
-    without_dot.to_ascii_lowercase()
+    without_port.strip_suffix('.').unwrap_or(without_port)
 }
 
 impl HostMatcher {
@@ -671,6 +679,20 @@ pub struct RequestInfo<'a> {
     query_params: Option<HashMap<String, String>>,
 }
 
+/// Append `value` to a route cache key as `<byte length>:<value>`.
+fn push_key_value(key: &mut String, value: &str) {
+    use std::fmt::Write;
+    let _ = write!(key, "{}:{}", value.len(), value);
+}
+
+/// Append a header or query parameter to a route cache key: the `tag` that
+/// says which it is, then the name and the value.
+fn push_key_entry(key: &mut String, tag: char, name: &str, value: &str) {
+    key.push(tag);
+    push_key_value(key, name);
+    push_key_value(key, value);
+}
+
 impl<'a> RequestInfo<'a> {
     /// Create a new RequestInfo with borrowed references (zero-copy for common case)
     #[inline]
@@ -718,6 +740,20 @@ impl<'a> RequestInfo<'a> {
 
     /// Generate a cache key for this request using a thread-local buffer
     /// to avoid per-request heap allocation.
+    ///
+    /// The key is built from the inputs a route match depends on: the method,
+    /// the host as [`normalize_host`] would compare it (so `Example.com:8080`
+    /// and `example.com` share an entry), the path, and the headers and query
+    /// parameters when they were supplied. Two requests have the same key only
+    /// if the matcher cannot tell them apart.
+    ///
+    /// Every value is written as `<byte length>:<value>`, and a header or
+    /// query parameter as a tag (`h` or `q`) followed by two such values, so
+    /// `GET` `example.com` `/x` is `3:GET11:example.com2:/x`. Lengths rather
+    /// than a separator character, because no character is safe to use as
+    /// one: the host and the path can both contain `:`, and query parameters
+    /// are percent-decoded, so their names and values can contain any
+    /// character at all.
     fn with_cache_key<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         use std::cell::RefCell;
         use std::fmt::Write;
@@ -726,17 +762,36 @@ impl<'a> RequestInfo<'a> {
             static BUF: RefCell<String> = RefCell::new(String::with_capacity(128));
         }
 
+        // Every field is named, so a field added to `RequestInfo` fails to
+        // compile here until it is either written into the key or bound to
+        // `_` with a reason.
+        let RequestInfo {
+            method,
+            path,
+            host,
+            headers,
+            query_params,
+        } = self;
+
         BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             buf.clear();
-            let _ = write!(buf, "{}:{}:{}", self.method, self.host, self.path);
+            push_key_value(&mut buf, method);
+            // The host, normalized into the buffer itself. Lowercasing does
+            // not change the length, so the length can be written first.
+            let host = host_without_port_and_dot(host);
+            let _ = write!(buf, "{}:", host.len());
+            let start = buf.len();
+            buf.push_str(host);
+            buf[start..].make_ascii_lowercase();
+            push_key_value(&mut buf, path);
             // Include headers in cache key when header-based routing is active,
             // otherwise different header combinations can poison the cache.
-            if let Some(ref headers) = self.headers {
+            if let Some(headers) = headers {
                 let mut pairs: Vec<_> = headers.iter().collect();
                 pairs.sort_by_key(|(k, _)| k.as_str());
                 for (k, v) in pairs {
-                    let _ = write!(buf, "\n{k}={v}");
+                    push_key_entry(&mut buf, 'h', k, v);
                 }
             }
             // Query parameters, for the same reason. `path` here comes from
@@ -745,46 +800,52 @@ impl<'a> RequestInfo<'a> {
             // `/api?version=v2` is cached, `/api?version=v1` is served the v2
             // route and reaches the wrong upstream.
             //
-            // The separator differs from the header one so a header and a
+            // The tag differs from the header one so a header and a
             // query parameter with the same name and value cannot produce the
             // same key.
-            if let Some(ref params) = self.query_params {
+            if let Some(params) = query_params {
                 let mut pairs: Vec<_> = params.iter().collect();
                 pairs.sort_by_key(|(k, _)| k.as_str());
                 for (k, v) in pairs {
-                    let _ = write!(buf, "\t{k}={v}");
+                    push_key_entry(&mut buf, 'q', k, v);
                 }
             }
             f(&buf)
         })
     }
 
-    /// Parse query parameters from path (only call when needed)
-    pub fn parse_query_params(path: &str) -> HashMap<String, String> {
+    /// Parse query parameters from a request target, `path?query` (only call
+    /// when needed).
+    ///
+    /// The request's `path` as the proxy holds it (`Uri::path()`) has no query
+    /// string, so pass the query itself to [`Self::parse_query_string`]
+    /// instead; this one finds the `?` in whatever it is given.
+    pub fn parse_query_params(target: &str) -> HashMap<String, String> {
+        target
+            .split_once('?')
+            .map(|(_, query)| Self::parse_query_string(query))
+            .unwrap_or_default()
+    }
+
+    /// Parse a query string, without its leading `?` (only call when needed).
+    ///
+    /// Pairs are separated by `&` and split at the first `=`; a pair with no
+    /// `=` is a parameter with an empty value, and an empty pair is skipped.
+    /// Names and values are percent-decoded, and are left as written when the
+    /// decoding is not valid UTF-8; `+` stays a `+`. When a name appears more
+    /// than once, the last value is the one that is kept.
+    pub fn parse_query_string(query: &str) -> HashMap<String, String> {
         let mut params = HashMap::new();
-        if let Some(query_start) = path.find('?') {
-            let query = &path[query_start + 1..];
-            for pair in query.split('&') {
-                if let Some(eq_pos) = pair.find('=') {
-                    let key = &pair[..eq_pos];
-                    let value = &pair[eq_pos + 1..];
-                    params.insert(
-                        urlencoding::decode(key)
-                            .unwrap_or_else(|_| key.into())
-                            .into_owned(),
-                        urlencoding::decode(value)
-                            .unwrap_or_else(|_| value.into())
-                            .into_owned(),
-                    );
-                } else {
-                    params.insert(
-                        urlencoding::decode(pair)
-                            .unwrap_or_else(|_| pair.into())
-                            .into_owned(),
-                        String::new(),
-                    );
-                }
-            }
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            params.insert(
+                urlencoding::decode(key)
+                    .unwrap_or_else(|_| key.into())
+                    .into_owned(),
+                urlencoding::decode(value)
+                    .unwrap_or_else(|_| value.into())
+                    .into_owned(),
+            );
         }
         params
     }
@@ -1068,6 +1129,149 @@ mod tests {
         assert_eq!(params.get("foo"), Some(&"bar".to_string()));
         assert_eq!(params.get("baz"), Some(&"qux".to_string()));
         assert_eq!(params.get("empty"), Some(&"".to_string()));
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_query_string_reads_a_query_without_its_question_mark() {
+        assert_eq!(
+            RequestInfo::parse_query_string("foo=bar&baz=qux&empty="),
+            params(&[("foo", "bar"), ("baz", "qux"), ("empty", "")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_string_of_an_empty_query_has_no_parameters() {
+        assert!(RequestInfo::parse_query_string("").is_empty());
+        assert!(RequestInfo::parse_query_string("&&").is_empty());
+    }
+
+    #[test]
+    fn parse_query_string_reads_a_name_without_equals_as_an_empty_value() {
+        assert_eq!(
+            RequestInfo::parse_query_string("debug&a=1&&trace"),
+            params(&[("debug", ""), ("a", "1"), ("trace", "")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_string_splits_a_pair_at_the_first_equals() {
+        assert_eq!(
+            RequestInfo::parse_query_string("expr=a=b"),
+            params(&[("expr", "a=b")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_string_keeps_the_last_value_of_a_repeated_name() {
+        assert_eq!(
+            RequestInfo::parse_query_string("v=1&v=2"),
+            params(&[("v", "2")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_string_percent_decodes_names_and_values() {
+        assert_eq!(
+            RequestInfo::parse_query_string("%76ersion=v%32&name=caf%C3%A9"),
+            params(&[("version", "v2"), ("name", "caf\u{e9}")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_string_leaves_a_plus_and_invalid_utf8_as_written() {
+        assert_eq!(
+            RequestInfo::parse_query_string("q=a+b&bad=%FF"),
+            params(&[("q", "a+b"), ("bad", "%FF")]),
+        );
+    }
+
+    #[test]
+    fn parse_query_params_reads_the_query_of_a_request_target() {
+        assert_eq!(
+            RequestInfo::parse_query_params("/path?foo=bar&flag"),
+            params(&[("foo", "bar"), ("flag", "")]),
+        );
+        // A path alone has no query, so no parameters.
+        assert!(RequestInfo::parse_query_params("/path").is_empty());
+        assert!(RequestInfo::parse_query_params("/path?").is_empty());
+    }
+
+    #[test]
+    fn query_param_condition_matches_the_parsed_query_of_a_request() {
+        let routes = vec![
+            create_test_route(
+                "versioned",
+                vec![
+                    MatchCondition::PathPrefix("/api".to_string()),
+                    MatchCondition::QueryParam {
+                        name: "version".to_string(),
+                        value: Some("v2".to_string()),
+                    },
+                ],
+            ),
+            create_test_route(
+                "catch-all",
+                vec![MatchCondition::PathPrefix("/".to_string())],
+            ),
+        ];
+        let matcher = RouteMatcher::new(routes, None).unwrap();
+        assert!(matcher.needs_query_params());
+
+        let route_for = |query: &str| {
+            let request = RequestInfo::new("GET", "/api/items", "example.com")
+                .with_query_params(RequestInfo::parse_query_string(query));
+            matcher
+                .match_request(&request)
+                .map(|m| m.route_id.to_string())
+        };
+
+        assert_eq!(route_for("version=v2").as_deref(), Some("versioned"));
+        assert_eq!(route_for("page=1&version=v2").as_deref(), Some("versioned"));
+        assert_eq!(route_for("version=v1").as_deref(), Some("catch-all"));
+        assert_eq!(route_for("").as_deref(), Some("catch-all"));
+    }
+
+    #[test]
+    fn query_params_that_decode_to_the_same_text_get_their_own_cache_entries() {
+        let routes = vec![
+            create_test_route(
+                "equals-in-value",
+                vec![
+                    MatchCondition::PathPrefix("/api".to_string()),
+                    MatchCondition::QueryParam {
+                        name: "a".to_string(),
+                        value: Some("b=c".to_string()),
+                    },
+                ],
+            ),
+            create_test_route(
+                "catch-all",
+                vec![MatchCondition::PathPrefix("/".to_string())],
+            ),
+        ];
+        let matcher = RouteMatcher::new(routes, None).unwrap();
+
+        // `a=b%3Dc` is `a` with the value `b=c`; `a%3Db=c` is `a=b` with the
+        // value `c`. Each is asked for twice, so the second answer of each
+        // comes from the cache when the two share an entry.
+        let route_for = |query: &str| {
+            let request = RequestInfo::new("GET", "/api", "example.com")
+                .with_query_params(RequestInfo::parse_query_string(query));
+            matcher
+                .match_request(&request)
+                .map(|m| m.route_id.to_string())
+        };
+        for _ in 0..2 {
+            assert_eq!(route_for("a=b%3Dc").as_deref(), Some("equals-in-value"));
+            assert_eq!(route_for("a%3Db=c").as_deref(), Some("catch-all"));
+        }
     }
 
     #[test]
@@ -1889,5 +2093,437 @@ mod route_matching_edges {
             vec![MatchCondition::PathPrefix("/api".into())],
         )]);
         assert_eq!(hit(&m, "GET", "/other", "h").as_deref(), None);
+    }
+
+    // -- Route cache key --------------------------------------------------
+
+    fn route_of(m: &RouteMatcher, req: &RequestInfo<'_>) -> Option<String> {
+        m.match_request(req).map(|r| r.route_id.to_string())
+    }
+
+    /// Whatever other requests went through the matcher first, a request is
+    /// routed exactly as it is on a matcher whose cache is empty.
+    fn assert_cache_is_transparent(
+        make_matcher: impl Fn() -> RouteMatcher,
+        requests: &[RequestInfo<'_>],
+    ) {
+        for (i, req) in requests.iter().enumerate() {
+            let cold = route_of(&make_matcher(), req);
+            for (j, earlier) in requests.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let m = make_matcher();
+                route_of(&m, earlier);
+                assert_eq!(
+                    route_of(&m, req),
+                    cold,
+                    "{req:?} was routed differently once {earlier:?} had been matched \
+                     (requests {i} and {j})"
+                );
+            }
+        }
+    }
+
+    /// Every string over `alphabet` with at most `max_len` characters.
+    fn strings_up_to(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut previous_len = vec![String::new()];
+        for _ in 0..max_len {
+            previous_len = previous_len
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                .collect();
+            all.extend(previous_len.iter().cloned());
+        }
+        all
+    }
+
+    fn cache_key(req: &RequestInfo<'_>) -> String {
+        req.with_cache_key(|key| key.to_string())
+    }
+
+    /// The host and the path are written into one key. A `:` can occur in
+    /// both (a port, an IPv6 literal, a path segment), so two different
+    /// host/path pairs must not run together into the same string.
+    #[test]
+    fn a_host_and_path_that_run_together_do_not_share_a_cache_entry() {
+        let make_matcher = || {
+            matcher(vec![
+                route("exact", vec![MatchCondition::Path("/c".into())]),
+                route("catchall", vec![MatchCondition::PathPrefix("/".into())]),
+            ])
+        };
+        // `a:/b` normalizes to `a`, so this is host `a`, path `/c`.
+        let first = RequestInfo::new("GET", "/c", "a:/b");
+        // Host `a`, path `/b:/c`.
+        let second = RequestInfo::new("GET", "/b:/c", "a");
+        assert_eq!(route_of(&make_matcher(), &first).as_deref(), Some("exact"));
+        assert_eq!(
+            route_of(&make_matcher(), &second).as_deref(),
+            Some("catchall")
+        );
+        assert_cache_is_transparent(make_matcher, &[first, second]);
+    }
+
+    /// A host that starts with `[` and has no `]` keeps its colons when
+    /// normalized, so `[x:/a` and `[x` are different hosts even after
+    /// normalization, and the path that follows must not blur them.
+    #[test]
+    fn an_unterminated_bracket_host_and_a_path_do_not_share_a_cache_entry() {
+        let make_matcher = || {
+            matcher(vec![
+                route("exact", vec![MatchCondition::Path("/b".into())]),
+                route("catchall", vec![MatchCondition::PathPrefix("/".into())]),
+            ])
+        };
+        // Host `[x:/a`, path `/b`.
+        let first = RequestInfo::new("GET", "/b", "[x:/a");
+        // Host `[x`, path `/a:/b`.
+        let second = RequestInfo::new("GET", "/a:/b", "[x");
+        assert_eq!(route_of(&make_matcher(), &first).as_deref(), Some("exact"));
+        assert_eq!(
+            route_of(&make_matcher(), &second).as_deref(),
+            Some("catchall")
+        );
+        assert_cache_is_transparent(make_matcher, &[first, second]);
+    }
+
+    /// Query parameters are percent-decoded before they reach the matcher, so
+    /// a name or value can contain any character, including whatever was
+    /// used to separate one parameter from the next.
+    #[test]
+    fn query_parameters_that_run_together_do_not_share_a_cache_entry() {
+        let make_matcher = || {
+            matcher(vec![
+                route(
+                    "has-b",
+                    vec![
+                        MatchCondition::PathPrefix("/q".into()),
+                        MatchCondition::QueryParam {
+                            name: "b".into(),
+                            value: Some("2".into()),
+                        },
+                    ],
+                ),
+                route(
+                    "a-is-b-eq-c",
+                    vec![
+                        MatchCondition::PathPrefix("/q".into()),
+                        MatchCondition::QueryParam {
+                            name: "a".into(),
+                            value: Some("b=c".into()),
+                        },
+                    ],
+                ),
+                route("catchall", vec![MatchCondition::PathPrefix("/q".into())]),
+            ])
+        };
+        let requests = [
+            // `?a=1&b=2`
+            RequestInfo::new("GET", "/q", "h").with_query_params(pairs(&[("a", "1"), ("b", "2")])),
+            // `?a=1%09b=2`: one parameter whose value contains a tab.
+            RequestInfo::new("GET", "/q", "h").with_query_params(pairs(&[("a", "1\tb=2")])),
+            // `?a=b%3Dc`: name `a`, value `b=c`.
+            RequestInfo::new("GET", "/q", "h").with_query_params(pairs(&[("a", "b=c")])),
+            // `?a%3Db=c`: name `a=b`, value `c`.
+            RequestInfo::new("GET", "/q", "h").with_query_params(pairs(&[("a=b", "c")])),
+        ];
+        assert_cache_is_transparent(make_matcher, &requests);
+    }
+
+    /// Headers and query parameters are both part of the key. A header value
+    /// may contain a tab, and a decoded query value anything, so where the
+    /// headers end and the query begins must not be a guess.
+    #[test]
+    fn headers_and_query_parameters_that_run_together_do_not_share_a_cache_entry() {
+        let make_matcher = || {
+            matcher(vec![
+                route(
+                    "header-and-query",
+                    vec![
+                        MatchCondition::PathPrefix("/x".into()),
+                        MatchCondition::Header {
+                            name: "x".into(),
+                            value: Some("1".into()),
+                        },
+                        MatchCondition::QueryParam {
+                            name: "q".into(),
+                            value: Some("2".into()),
+                        },
+                    ],
+                ),
+                route(
+                    "two-headers",
+                    vec![
+                        MatchCondition::PathPrefix("/x".into()),
+                        MatchCondition::Header {
+                            name: "a".into(),
+                            value: Some("1".into()),
+                        },
+                        MatchCondition::Header {
+                            name: "b".into(),
+                            value: Some("2".into()),
+                        },
+                    ],
+                ),
+                route("catchall", vec![MatchCondition::PathPrefix("/x".into())]),
+            ])
+        };
+        let requests = [
+            // Header `x: 1` and query `?q=2`.
+            RequestInfo::new("GET", "/x", "h")
+                .with_headers(pairs(&[("x", "1")]))
+                .with_query_params(pairs(&[("q", "2")])),
+            // A single header, `x: 1<TAB>q=2`, and no query.
+            RequestInfo::new("GET", "/x", "h").with_headers(pairs(&[("x", "1\tq=2")])),
+            // Headers `a: 1` and `b: 2`.
+            RequestInfo::new("GET", "/x", "h").with_headers(pairs(&[("a", "1"), ("b", "2")])),
+            // A single header `a: 1<TAB>b=2`.
+            RequestInfo::new("GET", "/x", "h").with_headers(pairs(&[("a", "1\tb=2")])),
+        ];
+        assert_cache_is_transparent(make_matcher, &requests);
+    }
+
+    /// Hosts that the matcher treats as the same host (case, port, trailing
+    /// dot) are one request as far as the cache is concerned.
+    #[test]
+    fn hosts_that_normalize_alike_share_one_cache_entry() {
+        let m = matcher(vec![route(
+            "h",
+            vec![MatchCondition::Host("example.com".into())],
+        )]);
+        for host in [
+            "example.com",
+            "EXAMPLE.com",
+            "example.com:8080",
+            "example.com.",
+            "Example.COM.:443",
+        ] {
+            assert_eq!(hit(&m, "GET", "/", host).as_deref(), Some("h"), "{host}");
+        }
+        assert_eq!(
+            m.cache_stats().entries,
+            1,
+            "hosts that differ only in case, port or trailing dot used separate entries"
+        );
+
+        let m = matcher(vec![route("all", vec![])]);
+        for host in ["[::1]", "[::1]:8080", "[::1]:443"] {
+            hit(&m, "GET", "/", host);
+        }
+        assert_eq!(m.cache_stats().entries, 1);
+        hit(&m, "GET", "/", "[::2]");
+        assert_eq!(
+            m.cache_stats().entries,
+            2,
+            "a different IPv6 host must not reuse the entry"
+        );
+    }
+
+    /// The key stands for the method, the normalized host and the path, and
+    /// for nothing else: two requests have the same key exactly when those
+    /// three are equal. Every host and path up to three characters over an
+    /// alphabet of the characters that matter is compared.
+    #[test]
+    fn the_cache_key_identifies_the_method_normalized_host_and_path() {
+        let strings = strings_up_to(&['a', 'A', ':', '/', '[', ']', '.', '1'], 3);
+        let mut inputs_of_key: HashMap<String, (&str, String, &str)> = HashMap::new();
+        let mut key_of_inputs: HashMap<(&str, String, &str), String> = HashMap::new();
+
+        for method in ["GET", "POST"] {
+            for host in &strings {
+                for path in &strings {
+                    let key = cache_key(&RequestInfo::new(method, path, host));
+                    let inputs = (method, normalize_host(host), path.as_str());
+
+                    if let Some(seen) = inputs_of_key.insert(key.clone(), inputs.clone()) {
+                        assert_eq!(
+                            seen, inputs,
+                            "key {key:?} stands for two different requests"
+                        );
+                    }
+                    if let Some(seen) = key_of_inputs.insert(inputs.clone(), key.clone()) {
+                        assert_eq!(
+                            seen, key,
+                            "{inputs:?} has two keys, so it would miss the cache"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Likewise for the headers and the query parameters: two requests have
+    /// the same key exactly when they have the same headers and the same
+    /// query parameters, whatever order the maps were filled in.
+    ///
+    /// The names and values are drawn from the characters the key itself is
+    /// made of, and from the ones a separator could have been. Maps of up to
+    /// two entries are crossed with maps of up to one entry, and every
+    /// single entry up to two characters long is tried on its own.
+    #[test]
+    fn the_cache_key_identifies_the_headers_and_query_parameters() {
+        use std::collections::BTreeMap;
+
+        type Entries = BTreeMap<String, String>;
+        let alphabet = ['a', '=', '\t', '\n', ':', '1', 'h', 'q'];
+
+        // Every map of up to two entries over the one-character strings. The
+        // first `ones` of them have no entry or one.
+        let short = strings_up_to(&alphabet, 1);
+        let mut maps = vec![Entries::new()];
+        for k in &short {
+            for v in &short {
+                maps.push(Entries::from([(k.clone(), v.clone())]));
+            }
+        }
+        let ones = maps.len();
+        for (i, k1) in short.iter().enumerate() {
+            for k2 in &short[i + 1..] {
+                for v1 in &short {
+                    for v2 in &short {
+                        maps.push(Entries::from([
+                            (k1.clone(), v1.clone()),
+                            (k2.clone(), v2.clone()),
+                        ]));
+                    }
+                }
+            }
+        }
+
+        // Every single entry over the strings of up to two characters.
+        let long = strings_up_to(&alphabet, 2);
+        let mut long_ones = vec![Entries::new()];
+        for k in &long {
+            for v in &long {
+                long_ones.push(Entries::from([(k.clone(), v.clone())]));
+            }
+        }
+
+        let empty = Entries::new();
+        let mut combinations: Vec<(&Entries, &Entries)> = vec![];
+        for map in &maps {
+            for one in &maps[..ones] {
+                combinations.push((map, one));
+                combinations.push((one, map));
+            }
+        }
+        for one in &long_ones {
+            combinations.push((one, &empty));
+            combinations.push((&empty, one));
+        }
+
+        // The same entries, inserted in the given order. Each map has its own
+        // hasher, so two maps with the same entries can iterate differently.
+        let build = |entries: &Entries, reversed: bool| {
+            let mut map = HashMap::new();
+            let mut insert = |(k, v): (&String, &String)| {
+                map.insert(k.clone(), v.clone());
+            };
+            if reversed {
+                entries.iter().rev().for_each(&mut insert);
+            } else {
+                entries.iter().for_each(&mut insert);
+            }
+            map
+        };
+        let key_of = |headers: &Entries, query: &Entries, reversed: bool| {
+            let mut req = RequestInfo::new("GET", "/", "h");
+            if !headers.is_empty() {
+                req = req.with_headers(build(headers, reversed));
+            }
+            if !query.is_empty() {
+                req = req.with_query_params(build(query, reversed));
+            }
+            cache_key(&req)
+        };
+
+        let mut inputs_of_key: HashMap<String, (&Entries, &Entries)> = HashMap::new();
+        for (headers, query) in combinations {
+            let key = key_of(headers, query, false);
+            assert_eq!(
+                key,
+                key_of(headers, query, true),
+                "the key of {headers:?} and {query:?} depends on insertion order"
+            );
+            if let Some(seen) = inputs_of_key.insert(key.clone(), (headers, query)) {
+                assert_eq!(
+                    seen,
+                    (headers, query),
+                    "key {key:?} stands for two different requests"
+                );
+            }
+        }
+    }
+}
+
+/// Which listener of the default configurations answers which path, with the
+/// route matchers the proxy builds for them.
+#[cfg(test)]
+mod default_configuration_routes {
+    use super::*;
+    use zentinel_common::ids::Scope;
+    use zentinel_config::Config;
+
+    fn matcher(config: &Config, scope: &Scope) -> RouteMatcher {
+        let (_, routes) = route_sets(config)
+            .into_iter()
+            .find(|(s, _)| s == scope)
+            .unwrap_or_else(|| panic!("no route set for {scope}"));
+        compile_route_set(config, scope, routes).expect("the route set compiles")
+    }
+
+    fn hit(m: &RouteMatcher, path: &str) -> Option<String> {
+        m.match_request(&RequestInfo::new("GET", path, "example.com"))
+            .map(|r| r.route_id.to_string())
+    }
+
+    /// `/metrics` is answered on the admin listener (`127.0.0.1:9090`) and
+    /// nowhere else; the main listener has the status page for every path.
+    #[test]
+    fn metrics_and_health_are_answered_on_the_admin_listener_only() {
+        let starter = include_str!("../../../deploy/zentinel.starter.kdl");
+        for (name, config) in [
+            ("embedded default", Config::default_embedded().unwrap()),
+            ("starter", Config::from_kdl(starter).unwrap()),
+        ] {
+            let config = config.lower_scopes();
+            let main = matcher(&config, &Scope::Global);
+            let admin = matcher(&config, &Scope::Namespace("admin".to_string()));
+
+            for path in [
+                "/",
+                "/metrics",
+                "/health",
+                "/ready",
+                "/config",
+                "/upstreams",
+                "/cache/stats",
+            ] {
+                assert_eq!(hit(&main, path).as_deref(), Some("status"), "{name} {path}");
+            }
+
+            assert_eq!(hit(&admin, "/metrics").as_deref(), Some("admin:metrics"));
+            for path in ["/health", "/healthz", "/ready"] {
+                assert_eq!(
+                    hit(&admin, path).as_deref(),
+                    Some("admin:health"),
+                    "{name} {path}"
+                );
+            }
+            for path in [
+                "/",
+                "/healthy",
+                "/health/x",
+                "/config",
+                "/admin/config",
+                "/upstreams",
+                "/cache/stats",
+                "/cache/purge/x",
+            ] {
+                assert_eq!(hit(&admin, path), None, "{name} {path}");
+            }
+        }
     }
 }

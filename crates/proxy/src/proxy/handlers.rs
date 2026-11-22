@@ -35,7 +35,12 @@ impl ZentinelProxy {
         route_match: &RouteMatch,
     ) -> Result<bool, Box<Error>> {
         ctx.route_id = Some(route_match.route_id.to_string());
-        ctx.trace_id = self.get_trace_id(session);
+        // The id the request got in `early_request_filter` stays: the route's
+        // agents were called under it, and a request without a trace header
+        // would otherwise get a new one here.
+        if ctx.trace_id.is_empty() {
+            ctx.trace_id = self.get_trace_id(session);
+        }
         let route_id = route_match.route_id.as_str();
 
         if let Some(static_server) = self.static_servers.get(route_id).await {
@@ -53,7 +58,7 @@ impl ZentinelProxy {
 
             match static_server.serve(&static_req, &path).await {
                 Ok(response) => {
-                    self.write_http_response(session, response).await?;
+                    self.write_http_response(session, ctx, response).await?;
 
                     info!(
                         correlation_id = %ctx.trace_id,
@@ -89,7 +94,8 @@ impl ZentinelProxy {
                             &ctx.trace_id,
                             None,
                         ) {
-                            self.write_http_response(session, error_response).await?;
+                            self.write_http_response(session, ctx, error_response)
+                                .await?;
                         }
                     }
 
@@ -152,7 +158,7 @@ impl ZentinelProxy {
                 Some(&self.cache_manager),
             );
 
-            self.write_http_response(session, response).await?;
+            self.write_http_response(session, ctx, response).await?;
 
             info!(
                 correlation_id = %ctx.trace_id,
@@ -313,7 +319,8 @@ impl ZentinelProxy {
                     &ctx.trace_id,
                     Some(error_details),
                 ) {
-                    self.write_http_response(session, error_response).await?;
+                    self.write_http_response(session, ctx, error_response)
+                        .await?;
                     self.metrics.record_blocked_request("validation_failed");
                     return Ok(Some(true)); // Skip upstream on validation failure
                 }
@@ -357,10 +364,12 @@ impl ZentinelProxy {
             return Ok(());
         };
 
-        // Use cached config (or fetch if not yet cached)
-        let config = ctx
-            .config
-            .get_or_insert_with(|| self.config_manager.current());
+        // Use cached config (or fetch if not yet cached). Cloned, so that
+        // `ctx` can be read below while it is in use.
+        let config = std::sync::Arc::clone(
+            ctx.config
+                .get_or_insert_with(|| self.config_manager.current()),
+        );
 
         // The agents of the filter chain, each with its filter's failure mode
         // and timeout. `phase` is not read: the agent's own `events` decide
@@ -422,6 +431,7 @@ impl ZentinelProxy {
 
         debug!(
             correlation_id = %ctx.trace_id,
+            agent_correlation_id = %ctx.agent_correlation_id(),
             route_id = %route_id,
             agents = ?agent_ids,
             "Processing request through agents"
@@ -547,7 +557,7 @@ impl ZentinelProxy {
             headers_map
                 .entry(name.as_str().to_string())
                 .or_default()
-                .push(value.to_str().unwrap_or("").to_string());
+                .push(crate::http_helpers::header_value_to_string(value).into_owned());
         }
 
         // Add HTTP/2 pseudo-headers for agent processing
@@ -565,9 +575,9 @@ impl ZentinelProxy {
 
         // Create agent call context
         let agent_ctx = crate::agents::AgentCallContext {
-            correlation_id: CorrelationId::from_string(&ctx.trace_id),
+            correlation_id: CorrelationId::from_string(ctx.agent_correlation_id()),
             metadata: zentinel_agent_protocol::RequestMetadata {
-                correlation_id: ctx.trace_id.clone(),
+                correlation_id: ctx.agent_correlation_id().to_string(),
                 request_id: Uuid::new_v4().to_string(),
                 client_ip: client_addr.to_string(),
                 client_port,
@@ -626,6 +636,7 @@ impl ZentinelProxy {
 
                 debug!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     "Agent processing completed, request allowed"
                 );
             }
@@ -642,6 +653,7 @@ impl ZentinelProxy {
                     .any(|agent| agent.failure_mode == zentinel_config::FailureMode::Closed);
                 error!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     error = %e,
                     fail_closed = fail_closed,
                     "Agent processing failed"
@@ -737,6 +749,7 @@ impl ZentinelProxy {
             AgentAction::Block { body, .. } => {
                 warn!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     agent_id = %agent_id,
                     phase = phase,
                     status = block.status,
@@ -752,6 +765,7 @@ impl ZentinelProxy {
             AgentAction::Redirect { url, status } => {
                 info!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     agent_id = %agent_id,
                     phase = phase,
                     url = %url,
@@ -770,6 +784,7 @@ impl ZentinelProxy {
                 param_names.sort_unstable();
                 info!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     agent_id = %agent_id,
                     phase = phase,
                     challenge_type = %challenge_type,
@@ -870,6 +885,7 @@ impl ZentinelProxy {
             .collect();
         debug!(
             correlation_id = %ctx.trace_id,
+            agent_correlation_id = %ctx.agent_correlation_id(),
             agents = ?decision.request_headers_from,
             headers = ?names,
             "Dropping request-header changes from the request-body phase"
@@ -957,6 +973,7 @@ impl ZentinelProxy {
             None => {
                 warn!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                     agent_id = %agent_id,
                     filter_id = %filter_id,
@@ -972,6 +989,7 @@ impl ZentinelProxy {
             Some((bytes_sent, bytes_withheld)) => {
                 warn!(
                     correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
                     route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                     agent_id = %agent_id,
                     filter_id = %filter_id,
@@ -1062,6 +1080,7 @@ impl ZentinelProxy {
     pub(super) async fn write_http_response(
         &self,
         session: &mut Session,
+        ctx: &mut RequestContext,
         response: http::Response<http_body_util::Full<bytes::Bytes>>,
     ) -> Result<(), Box<Error>> {
         let status = response.status().as_u16();
@@ -1083,6 +1102,25 @@ impl ZentinelProxy {
         let mut resp_header = ResponseHeader::build(status, None)?;
         for (key, value) in headers_owned {
             resp_header.insert_header(key, &value)?;
+        }
+
+        // A response written here never reaches `response_filter`, so the
+        // route's response-header policy and response filters (Headers, CORS,
+        // Log) are applied here, in the same order (#682).
+        if let Some(route_config) = ctx.route_config.clone() {
+            super::filters::apply_response_header_policy(
+                &mut resp_header,
+                &route_config.policies.response_headers,
+            );
+        }
+        if let Some(config) = ctx.config.clone() {
+            super::filters::apply_response_filters(&mut resp_header, ctx, &config);
+        }
+        // Then the response-header changes agents asked for on the request,
+        // the last word as in `response_filter`.
+        if !ctx.agent_response_headers.is_empty() {
+            let ops = std::mem::take(&mut ctx.agent_response_headers);
+            apply_agent_response_header_ops(&mut resp_header, &ops);
         }
 
         session.set_keepalive(None);

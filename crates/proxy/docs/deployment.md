@@ -29,6 +29,13 @@ The script:
 
 Pass `--skip-service` (or `--binary-only`) to install only the binary even on systemd hosts.
 
+The download is checked against the SHA256 checksum published with the release. If that checksum cannot be downloaded, or neither `sha256sum` nor `shasum` is installed, the script stops before installing anything. Pass `--skip-verify` to continue with a warning in those two cases; a checksum that is found and does not match always stops the script.
+
+```bash
+# Continue when the checksum cannot be downloaded or checked
+curl -fsSL https://get.zentinelproxy.io | sh -s -- --skip-verify
+```
+
 ## File layout
 
 | Path | Purpose | Mode | Owner |
@@ -69,6 +76,24 @@ sudo systemctl disable --now zentinel
 systemctl status zentinel
 journalctl -u zentinel -f
 ```
+
+### Restart after a failure
+
+The unit has `Restart=on-failure` and `RestartSec=5s`, and no start rate limit (`StartLimitIntervalSec=0`). When the process exits with a non-zero status or is killed by a signal such as SIGABRT or SIGKILL, systemd starts it again 5 s later, and it keeps doing so for as long as the process keeps failing. It does not give up on its own. The echo and rate limit agent units in `deploy/` use the same settings.
+
+A process that fails on every start, for example because the configuration is invalid, is therefore started every 5 s and never reaches the `failed` state. `systemctl status zentinel` shows `activating (auto-restart)` and `systemctl show zentinel --property=NRestarts` (systemd 235 and later) counts the automatic restarts, so alert on those rather than on the `failed` state. The reason for each exit is in `journalctl -u zentinel`; `zentinel test --config /etc/zentinel/zentinel.kdl` checks the configuration. Once the cause is fixed, `sudo systemctl restart zentinel` starts the proxy at once instead of waiting for the next automatic restart.
+
+Keep local changes in a drop-in (`sudo systemctl edit zentinel`) rather than in the unit file, because running the installer again replaces `/etc/systemd/system/zentinel.service`. A drop-in can lengthen the delay with `RestartSec=`, or bring a limit back:
+
+```ini
+[Unit]
+StartLimitIntervalSec=60
+StartLimitBurst=3
+```
+
+With that limit, after three failed starts within 60 s the unit stays in the `failed` state until someone starts it again, which works once 60 s have passed or after `systemctl reset-failed`. Write both keys: with only `StartLimitIntervalSec=60` the burst is systemd's default of 5, and with only `StartLimitBurst=3` there is still no limit, because the interval stays 0.
+
+A unit installed by an earlier release keeps its old start limit until the file is replaced. Run the installer again (it runs `systemctl daemon-reload` itself), or copy `deploy/zentinel.service` over `/etc/systemd/system/zentinel.service` and run `sudo systemctl daemon-reload`. A unit that has already hit the old limit and stopped also needs `sudo systemctl reset-failed zentinel` before it is started.
 
 ## Binding privileged ports (80, 443)
 
@@ -111,6 +136,18 @@ RUST_LOG=zentinel=debug,pingora=info
 ```
 
 Restart the service after editing.
+
+## Choosing the configuration file
+
+The proxy reads its configuration from the path given with `--config` (`-c`) or, when that is absent, from the `ZENTINEL_CONFIG` environment variable. The path is a file, or a directory of KDL files read as one configuration. The shipped unit passes `--config /etc/zentinel/zentinel.kdl` and sets `ZENTINEL_CONFIG` to the same path.
+
+A path that was given must exist and be readable. When it does not, the proxy exits with a non-zero status and an error that names the path and the reason (`No such file or directory`, `Permission denied`, and so on). It does not write a file at that path and does not fall back to the embedded default configuration. `zentinel test`, `zentinel validate` and `zentinel lint` report the same condition as an error.
+
+An empty value is a path too, and it is refused the same way. A Compose file's `${ZENTINEL_CONFIG:-}`, or an `env` file line with nothing after the `=`, produces one. To use the embedded default configuration, remove the variable instead of leaving it empty.
+
+When neither `--config` nor `ZENTINEL_CONFIG` is set, the proxy starts with the embedded default configuration.
+
+No command writes `zentinel.kdl` for you. (`zentinel bundle install` writes `agents.kdl` for the agents it installs, not the proxy's configuration.) To start from a file, copy `deploy/zentinel.starter.kdl`, the file the install script puts at `/etc/zentinel/zentinel.kdl`, to the path you will pass, then edit it. `config/zentinel.kdl` and `config/examples/` hold fuller examples. These files are in the repository; they are not part of the binary or the container image, so fetch them from the repository (the install script does, for the release it installs) or write your own.
 
 ## Validating the config
 

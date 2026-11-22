@@ -36,6 +36,7 @@ Global server configuration.
 | `trace-id-format` | `string` | `"tinyflake"` | Trace ID format (`tinyflake` or `uuid`) |
 | `auto-reload` | `bool` | `false` | Auto-reload config on file changes |
 | `route-cache-size` | `u32` | `1000` | Max entries in the route-match cache (per route set); must be > 0. Evictions counted in `zentinel_route_cache_evictions_total` |
+| `client-ipv6-prefix-length` | `u8` | `64` | How many leading bits of an IPv6 client address identify one client in the per-client limits: `max-connections-per-client` (global, namespace and service) and every rate limit keyed on the client's address (`client-ip`, `client-ip-and-path`, `client-ip-and-mcp-tool`, and the per-client token rate limit and token budget of inference routes). The addresses of one prefix are counted as one client. A whole number from 1 to 128; anything else is a configuration error. `128` counts each IPv6 address on its own, which suits unrelated hosts that share one `/64` (a LAN, a hosting provider's subnet). IPv4 addresses, and IPv4-mapped IPv6 addresses (which are the IPv4 client), are always counted one by one. Read at startup |
 
 > **Hot reload caveat:** routes, upstreams, filters, and agents are applied by
 > hot reload (SIGHUP / auto-reload). Listener bindings and `system` settings
@@ -189,7 +190,26 @@ Request routing configuration.
 | `host` | `"api.example.com"` | Match Host header |
 | `header` | `name="X-Api-Key"` | Match header presence/value |
 | `method` | `["GET", "POST"]` | Match HTTP methods |
-| `query-param` | `name="version"` | Match query parameter |
+| `query-param` | `"version" "v2"` | Match query parameter |
+
+`query-param "name"` matches a request whose query string has a parameter of
+that name, with any value: `?name=1`, `?name=` and `?name` all count.
+`query-param "name" "value"` also requires the parameter's value to equal
+`value`. The comparison is exact and case-sensitive, after the request's names
+and values are percent-decoded (`+` is not read as a space). A name or value
+whose decoding is not valid UTF-8 is compared as it was written. A query string
+that repeats a name is compared on its last occurrence. The query string is not
+part of the path, so `path`, `path-prefix` and `path-regex` never see it.
+
+```kdl
+route "v2-api" {
+    matches {
+        path-prefix "/api"
+        query-param "version" "v2"
+    }
+    upstream "api-v2"
+}
+```
 
 ### ServiceType
 
@@ -214,6 +234,13 @@ Request routing configuration.
 | `cache-purge` | Cache purge (admin) |
 | `cache-stats` | Cache statistics (admin) |
 
+A builtin route is served on the listeners that serve the route, like any
+other: written at the top level, it answers on every listener without a
+`namespace`. Declare `metrics` and the handlers marked "admin" in a namespace
+whose listener is bound to loopback, as the embedded default configuration does
+for `metrics` (see
+[Builtin routes and listeners](kdl-format.md#builtin-routes-and-listeners)).
+
 ### RoutePolicies
 
 | Property | Type | Default | Description |
@@ -223,7 +250,7 @@ Request routing configuration.
 | `timeout-secs` | `u64` | - | Request timeout override |
 | `max-body-size` | `string` | - | Body size limit (e.g., `"10MB"`) |
 | `rate-limit` | `RateLimitPolicy` | - | Rate limit policy |
-| `failure-mode` | `string` | `"closed"` | Failure mode: `open` or `closed` |
+| `failure-mode` | `string` | `"closed"` | Failure mode: `open` or `closed`. Also decides what a request gets when the route lists a filter the active configuration does not define, which only happens while a reload or rollback is being applied: `closed` answers 503, `open` continues with the filters that are defined |
 | `cache` | `RouteCacheConfig` | - | HTTP caching config (see [Cache](#routecacheconfig)) |
 
 ### RouteCacheConfig
@@ -239,12 +266,14 @@ Per-route cache configuration, nested under `policies.cache`.
 | `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache |
 | `stale-while-revalidate-secs` | `u64` | - | Serve stale while refreshing |
 | `stale-if-error-secs` | `u64` | - | Serve stale on upstream error |
-| `vary-headers` | `[string]` | `[]` | Headers to vary cache key by |
+| `vary-headers` | `[string]` | `[]` | Not read by the proxy at present. The response's `Vary` decides which request headers keep entries apart |
 | `ignore-query-params` | `[string]` | `[]` | Query params to exclude from cache key |
 | `exclude-extensions` | `[string]` | `[]` | File extensions to exclude from caching (without dot, e.g., `"php"`, `"html"`) |
 | `exclude-paths` | `[string]` | `[]` | Path patterns to exclude from caching (glob: `*`, `**`, `?`) |
 | `respect-cache-control` | `bool` | `true` | Honor upstream Cache-Control headers |
 | `ignore-no-cache` | `bool` | `false` | Cache even if upstream returns no-cache |
+
+Responses to requests with `Authorization` (unless `Cache-Control` has `public`, `s-maxage` or `must-revalidate`), responses with `Set-Cookie`, and responses with `Vary: *` are not stored. Any other `Vary` keeps one entry per value of the request headers it names. See [What the Response Cache Stores](kdl-format.md#what-the-response-cache-stores).
 
 ### InferenceConfig
 
@@ -473,7 +502,7 @@ Reusable filter definitions.
 | `agent` | `string` | **required** | Agent ID reference |
 | `phase` | `string` | `"request"` | Execution phase |
 | `timeout-ms` | `u64` | - | Timeout override for every call this filter's agent gets on the route (request and response headers and bodies); can only shorten the agent's `timeout-ms` |
-| `failure-mode` | `string` | - | What a failed call to the agent means on routes using the filter: `open` continues, `closed` refuses (503; on a response body, the response is aborted). Unset uses the route's `policies { failure-mode }`. Applies to every request and response path and to WebSocket frames |
+| `failure-mode` | `string` | - | What a failed call to the agent means on routes using the filter: `open` continues, `closed` refuses (503; on a response body, the response is aborted). Unset uses the route's `policies { failure-mode }`. Applies to every request and response path and to WebSocket frames. A request body longer than the agent's limit, or than `body-inspection { max-inspection-bytes }`, follows it too: `closed` refuses with 413, `open` skips the agent |
 | `inspect-body` | `bool` | - | `#false` sends this agent no request body on routes using the filter; unset or `#true` leaves it to the agent's `events` |
 | `max-body-bytes` | `u64` | - | Lowers the agent's `max-request-body-bytes` for routes using the filter; cannot raise it |
 
@@ -497,7 +526,7 @@ External processing agent configuration.
 | `circuit-breaker` | `CircuitBreakerConfig` | - | Circuit breaker |
 | `max-request-body-bytes` | `u64` | `1048576` (1 MiB) | Max request body inspected by this agent. Larger bodies follow the filter's `failure-mode`: `closed` blocks with 413, `open` skips this agent with a warning and metric |
 | `max-response-body-bytes` | `u64` | `1048576` (1 MiB) | Max response body inspected by this agent (same failure-mode semantics) |
-| `request-body-mode` | `string` | `"buffer"` | How the request body is sent: `buffer` (whole, up to `max-inspection-bytes`), `stream` (each chunk as it arrives), `hybrid` / `hybrid:<bytes>` (buffer up to the threshold, default 64 KiB, then stream), `inspect-first` (the whole body, up to the route's body-size limit, decided on before the upstream is contacted; request-header changes apply; #608). One body goes to all of a route's body agents in one mode; when they disagree, `inspect-first` wins over `buffer` over `hybrid` (largest threshold) over `stream` |
+| `request-body-mode` | `string` | `"buffer"` | How the request body is sent: `buffer` (the whole body, held back until the agents have decided; one longer than `max-inspection-bytes` is not sent, see [BodyInspectionPolicy](#bodyinspectionpolicy)), `stream` (each chunk as it arrives), `hybrid` / `hybrid:<bytes>` (buffer up to the threshold, default 64 KiB, then stream), `inspect-first` (the whole body, up to the route's body-size limit, decided on before the upstream is contacted; request-header changes apply; #608). One body goes to all of a route's body agents in one mode; when they disagree, `inspect-first` wins over `buffer` over `hybrid` (largest threshold) over `stream` |
 | `max-concurrent-calls` | `u32` | `100` | Max concurrent calls |
 
 ### AgentTransport
@@ -568,10 +597,56 @@ Web Application Firewall configuration.
 |----------|------|---------|-------------|
 | `inspect-request-body` | `bool` | `true` | Send request bodies to the route's agents that subscribe to `request_body`. `#false` keeps them from every agent. Without a `waf` block, request bodies go to those agents too, with the defaults below except `content-types` (every content type is sent) |
 | `inspect-response-body` | `bool` | `false` | Inspect response bodies |
-| `max-inspection-bytes` | `u64` | `1048576` | Max bytes to inspect |
+| `max-inspection-bytes` | `u64` | `1048576` | The most of a request body held for the agents in `request-body-mode "buffer"`, counted as received, before any decompression (`decompress`). A body of up to this many bytes is sent whole; a longer one is not sent to any agent, and each agent's filter `failure-mode` decides (see below). With `0`, every body that is not empty is a longer one. The response-body byte count kept for `inspect-response-body` is capped by it too; it is only traced, and never refuses or changes a response |
 | `content-types` | `[string]` | *form/json/xml* | Content types to inspect |
 | `decompress` | `bool` | `false` | Decompress for inspection |
 | `max-decompression-ratio` | `f32` | `100.0` | Max decompression ratio |
+
+#### Request bodies longer than `max-inspection-bytes`
+
+In `request-body-mode "buffer"` (the default) an agent is sent the whole
+body, or none of it: a fragment is not the body an agent decides on. A body
+longer than `max-inspection-bytes` is handled by each agent's filter
+`failure-mode`, as a body over the agent's own `max-request-body-bytes` is:
+
+- `closed` (the default, from the route's `policies { failure-mode }` when
+  the filter sets none): the request is refused with 413, and no part of the
+  body reaches the upstream.
+- `open`: the agent is skipped, with a warning and the agent's
+  `body_size_skips` metric, and is sent nothing. The request goes on with
+  the whole body.
+
+A body of exactly `max-inspection-bytes` is within the limit and is sent
+whole, with `is_last` set. With `max-inspection-bytes 0`, every body that is
+not empty is over the limit, so each agent's `failure-mode` decides; before,
+an agent was sent nothing and the body passed. To keep bodies from the
+agents, use `inspect-request-body #false` instead.
+
+This is a change for routes whose bodies are inspected: before, an agent was
+sent the first `max-inspection-bytes` bytes of a longer body, the rest was
+passed on without being inspected, and the agent's `failure-mode` was never
+applied to it. Only bodies that are inspected are affected: those of agents
+that subscribe to `request_body` (and whose filter does not set
+`inspect-body #false`), unless `inspect-request-body` is `#false`, and only
+of a content type that `content-types` allows. With a `waf` block that is
+`content-types`, by default `application/x-www-form-urlencoded`,
+`multipart/form-data`, `application/json`, `application/xml` and `text/xml`;
+without a `waf` block it is every content type. On such a route, by default
+a body over 1 MiB is now refused with 413.
+
+To accept larger bodies:
+
+- raise `max-inspection-bytes` (and the agent's `max-request-body-bytes`,
+  1 MiB by default). Setting it needs a `waf` block, which brings in the
+  default `content-types` allowlist: if the route's bodies are of other
+  types, list them in `content-types` too;
+- or set the filter's `failure-mode "open"`, to skip the agent for them;
+- or give the agent `request-body-mode "stream"` or `"hybrid"`, which send it
+  the body in chunks as it arrives instead of holding it to
+  `max-inspection-bytes` (the agent's own `max-request-body-bytes` still
+  applies);
+- or keep the bodies from the agents: `inspect-body #false` on the agent's
+  filter for one agent, `inspect-request-body #false` for all of them.
 
 ---
 
@@ -592,7 +667,7 @@ Metrics, logging, and tracing configuration.
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable metrics |
-| `address` | `string` | `"0.0.0.0:9090"` | Metrics endpoint address |
+| `address` | `string` | `"127.0.0.1:9090"` | Metrics endpoint address (loopback only; set e.g. `"0.0.0.0:9090"` to scrape from another host) |
 | `path` | `string` | `"/metrics"` | Metrics path |
 | `high-cardinality` | `bool` | `false` | Include high-cardinality metrics |
 
@@ -653,7 +728,7 @@ which a single-file config ignores.
 | `max-header-size` | `u64` | `8192` | Max header size |
 | `max-header-count` | `u32` | `100` | Max number of headers |
 | `max-body-size` | `u64` | `10485760` | Max request body size |
-| `max-connections-per-client` | `u32` | `100` | Max connections per client IP |
+| `max-connections-per-client` | `u32` | unlimited | Max connections per client (not set: no limit): per IPv4 address, or per IPv6 prefix (see `client-ipv6-prefix-length` in the Server block) |
 
 ---
 

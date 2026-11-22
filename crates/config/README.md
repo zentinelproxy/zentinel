@@ -192,10 +192,15 @@ let config = MultiFileLoader::new("config/").load()?;
 
 When no configuration file is provided, Zentinel uses an embedded default:
 
-- HTTP listener on `0.0.0.0:8080`
-- Admin listener on `0.0.0.0:9090`
-- Built-in status, health, and metrics endpoints
+- HTTP listener on `0.0.0.0:8080`, answering every path with a JSON status page
+- Admin listener on `127.0.0.1:9090` (the `admin` namespace), the only listener
+  that serves `/metrics` and the `/health`, `/healthz` and `/ready` probes
 - Sensible resource limits
+
+The default is used only when no path is given at all. A path given with
+`--config` or `ZENTINEL_CONFIG` that cannot be read (it does not exist, or
+permission is denied) is an error: Zentinel stops with a non-zero exit code
+and does not create the file or switch to the embedded default.
 
 ## Validation
 
