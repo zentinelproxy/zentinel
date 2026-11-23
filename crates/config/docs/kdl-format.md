@@ -182,8 +182,6 @@ listeners {
             ocsp-stapling #true
 
             // SNI certificate for an additional domain.
-            // NOTE: parsed and used for ACME issuance, but per-SNI
-            // certificate *serving* is not wired in yet (issue #303).
             sni {
                 hostnames "api.example.com"
                 cert-file "/etc/ssl/certs/api.crt"
@@ -207,6 +205,30 @@ listeners {
         address "127.0.0.1:9000"
         protocol "http"
         namespace "ops"
+    }
+}
+```
+
+#### Protocol and `tls`
+
+A listener serves TLS when its `protocol` is `https` (or `h2`), and then it needs a
+`tls` block. `protocol` is `http` when it is not written, and `http` and `h2c`
+serve cleartext, so a `tls` block on them would never be used. That is a load
+error rather than a listener that quietly serves plain HTTP:
+
+```
+Listener 'web': has a 'tls' block, but protocol "http" (the protocol when none is
+written) serves plain HTTP/1.1, so the block would not be used. Add protocol
+"https" to serve TLS, or remove the 'tls' block.
+```
+
+```kdl
+listener "web" {
+    address "0.0.0.0:443"
+    protocol "https"   // required for the tls block below
+    tls {
+        cert-file "/etc/ssl/certs/server.crt"
+        key-file "/etc/ssl/private/server.key"
     }
 }
 ```
@@ -262,9 +284,25 @@ The routes served on one listener are matched together, by priority and then
 specificity, as if they were one `routes` block. Inside a namespace or service,
 a route's `upstream`, `filters` and agent references resolve in the scope
 first, then the namespace, then other namespaces' exports, then the top level;
-`ns:name` and `ns:svc:name` name a resource directly; in a route's `filters`
-such a qualified name must be a filter, and a configuration where it is an
-agent, an upstream or a route is rejected. Scoped routes appear in logs and metrics under
+`ns:name` and `ns:svc:name` name a resource of that scope directly, whether or
+not it is exported. The resource must be of the kind the reference expects.
+These references must resolve:
+
+- every upstream a route names: `upstream`, `shadow`, each `fallback-upstream`,
+  each entry of `mcp` `upstreams`, and each upstream of `model-routing`;
+- each entry of a route's `filters`, which must be a filter;
+- the agent of each enabled `guardrails` entry (`prompt-injection`,
+  `pii-detection`), and the `agent` of an agent filter of the namespace or
+  service. A guardrail that is not enabled is not checked.
+
+A configuration where one of them does not resolve, including a qualified name
+that is the id of a resource of another kind (a filter named as an upstream, an
+upstream named as an agent, a route named as either), is rejected when it is
+loaded. The top-level routes are checked for the upstreams of `shadow`,
+`fallback-upstream`, `mcp` and `model-routing` and for the agents of
+`guardrails` too. There a reference resolves to a top-level id, to a qualified
+id, or to an id a namespace exports; a top-level route's own `upstream` accepts
+only a literal top-level id. Scoped routes appear in logs and metrics under
 their qualified id (`api:main`, `api:users:list`).
 
 #### Builtin routes and listeners
@@ -390,6 +428,20 @@ routes {
                 burst-tokens 10000
             }
         }
+    }
+
+    // WebSocket route whose frames are inspected by agents. No WebSocket
+    // extension is negotiated on it, and a frame larger than
+    // websocket-max-frame-size (default 1MB) closes the connection.
+    route "chat" {
+        matches {
+            path-prefix "/chat"
+        }
+        upstream "chat-backend"
+        websocket #true
+        websocket-inspection #true
+        websocket-max-frame-size "4MB"
+        filters "ws-filter"
     }
 
     // Route with policies
@@ -637,8 +689,9 @@ waf {
         inspect-response-body #false
         max-inspection-bytes 1048576
         content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data"
-        decompress #false
+        decompress #true
         max-decompression-ratio 100.0
+        inspect-untyped-bodies #true
     }
 }
 ```
@@ -646,10 +699,20 @@ waf {
 `body-inspection { content-types }` is an allowlist of media types, matched
 without regard to ASCII case (RFC 9110 section 8.3.1): `APPLICATION/JSON` matches
 `application/json`, and leading whitespace and parameters (`; charset=utf-8`) on
-the request's value are ignored. An entry matches as a prefix. A request that
-carries several `Content-Type` headers is inspected when **any** of them matches.
-A request with no `Content-Type` is inspected only when the list has an empty
-entry (`content-types "" "application/json"`); an empty list inspects every body.
+the request's value are ignored. An entry matches as a prefix, and an entry
+`type/subtype` also matches the structured-syntax types (RFC 6839) of the same
+top-level type with that suffix, `type/<name>+subtype`: `application/json`
+covers `application/vnd.api+json` and `application/problem+json`,
+`application/xml` covers `application/soap+xml`, and `text/xml` covers
+`text/foo+xml`. A request that carries several `Content-Type` headers is
+inspected when **any** of them matches. A request that has a body but no
+`Content-Type` (none, or only blank ones) is inspected whatever the list says,
+unless `inspect-untyped-bodies` is `#false`. A request with neither is
+inspected only when the list has an empty entry (`content-types "" "application/json"`);
+an empty list inspects every body. Values are compared as bytes, so a byte
+outside visible ASCII in a parameter (`application/json; x=\xff`) does not hide
+the media type, and a `Content-Type` with such a byte that matches no entry is
+inspected anyway, whatever `inspect-untyped-bodies` says.
 
 ### Observability Block
 
@@ -778,6 +841,8 @@ Each `Vary` variant is a separate entry, bounded by the cache's size and evictio
 
 To have a response to a request with `Authorization` stored, the upstream returns `Cache-Control: public` (or `s-maxage`). To have a response that sets a cookie stored, it must not send `Set-Cookie` on that response. A request with a `Cookie` header is cached like any other: if the response depends on the cookie, the upstream returns `Vary: Cookie`, or the route excludes the path with `exclude-paths`. To avoid per-value entries on a path, the upstream can stop sending `Vary` on it, but only if the response does not depend on that header.
 
+A response stays fresh for the `max-age` (or `s-maxage`) of its `Cache-Control`, or for `default-ttl-secs` when it has neither. A lifetime longer than 2147483648 seconds (2^31, about 68 years), including a `max-age` that is a number too large for 64 bits, is applied as 2147483648 seconds. That is the value [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) section 1.2.2 allows for a delta-seconds value a cache cannot represent; Zentinel uses it as the limit for every lifetime. A `default-ttl-secs` above it is logged at startup (`default-ttl-secs is longer than the cache applies`), with the value applied.
+
 Entries that an earlier version wrote to a `disk` or `hybrid` cache are still served until they expire. To stop that, stop Zentinel and empty `disk-path`.
 
 Responses refused under these rules are counted in `zentinel_cache_not_stored_total{route, reason}`; see [Observability](../../common/docs/observability.md).
@@ -815,6 +880,68 @@ matches {
 // Array of numbers
 ports 8080 8081 8082
 ```
+
+## Value Types
+
+A setting takes a value of one type: a string in quotes, an integer, a number,
+or `#true` / `#false`. A value of another type is a load error, at startup and on
+reload, instead of being read as if the setting were absent. The error names the
+setting, what it takes, the type that was written, and where it is. It does not
+repeat the value:
+
+```
+Wrong value type for 'max-connections-per-client' in limits: expected an integer
+(without quotes), found a string.
+```
+
+```kdl
+limits {
+    // Integer: no quotes
+    max-connections-per-client 100
+
+    // Error: a string where an integer is expected
+    // max-connections-per-client "100"
+}
+
+tls {
+    // String: in quotes
+    min-version "1.3"
+
+    // Error: a number where a string is expected
+    // min-version 1.3
+
+    // Boolean: #true or #false, no quotes
+    client-auth #true
+}
+```
+
+The same holds for each value of a list (`domains`, `cacheable-methods`,
+`filters`, `allow` and `deny`, ...), for a property such as `weight=2`, and for the
+value of a header in `set`, `add` and `rename`. A setting that is written with no
+value at all is an error too, and so is one written as `name=value` where it takes
+an argument (`failure-mode mode="closed"`, which has to be `failure-mode "closed"`),
+and an entry written as `name=value` in a list. Omit the node to get the default.
+`#null` is the one way to write "no value": the setting keeps its default.
+`tls-insecure` alone, with no value, means `#true`.
+
+A few settings take more than one type, and each of the forms below is accepted:
+
+| Setting | Accepted values |
+|---------|-----------------|
+| `policies { max-body-size }` | an integer number of bytes, or a size string such as `"10MB"` |
+| `shadow { percentage }` | a number, or a numeric string such as `"50"` |
+| `load-balancing "sticky" { cookie-ttl }` | an integer number of seconds, or a duration string such as `"1h"`, `"30m"` or `"3600"` |
+| `health-check { type "http" { expected-status } }` | an integer status code, or a string such as `"204"` |
+| `waf { body-inspection { max-decompression-ratio } }` | an integer or a number with a fraction |
+| `priority` on a route | an integer, or one of `"low"`, `"normal"`, `"high"`, `"critical"`; any other value is reported by `zentinel lint` and the route has normal priority |
+
+To fix a configuration that now fails, write the value with the type the error
+names: add the quotes around a string, or remove them from an integer or a
+boolean.
+
+An integer has to fit the setting too: `default-ttl-secs -1` and `port 70000` are
+errors, where they used to be stored as `18446744073709551615` and `4464`. See
+[Integer Ranges](validation.md#integer-ranges).
 
 ## One Node, One Value
 

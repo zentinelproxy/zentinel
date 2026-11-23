@@ -223,15 +223,36 @@ one:
 | `waf`, `limits` | Reconciled: read from the current configuration per request / connection |
 | `listeners`, `system`, `observability`, `cache` | **Restart required.** A reload that changes one logs a warning naming the block |
 
+The reload handler applies a new configuration in three steps around the swap
+of the route matchers:
+
+1. What the new routes refer to goes in first: agents are loaded and replaced,
+   route components are rebuilt, and rate limiters, active health checks and
+   upstream pools are added or replaced. Limiters and health checks whose
+   configuration did not change keep their state.
+2. The route matchers are swapped.
+3. What the new configuration no longer lists comes out last: agents, rate
+   limiters, health checks and upstream pools.
+
+A route added by a reload, or whose rate limit or upstream it changed, is
+therefore never served without its new limiter or pool, and the routes of the
+previous configuration keep theirs until the swap. The upstream pools are built
+before the swap, bounded by 10 seconds (the time service discovery lookups may
+take). If that runs out, no new pool is installed: the new routes still go
+live, the previous pools stay, and a route that names a new upstream fails with
+"Upstream pool not found" until the next reload.
+
 #### Requests that arrive during a reload
 
 A reload (or a rollback) stores the configuration first and swaps in the route
-matcher afterwards, once the routes' agents and components are ready. A request
-that arrives in between is matched by the previous matcher, so its route may
-list a filter id that the stored configuration no longer defines (a filter that
-was renamed or removed). Each configuration is valid on its own (validation
-rejects a route that lists an undefined filter), so the mismatch exists only in
-that interval.
+matcher afterwards, once what the routes refer to is ready: their agents and
+components, rate limiters, health checks and upstream pools. The upstream pools
+are built first, and an upstream that uses service discovery can make that wait
+up to 10 seconds, which the interval then includes. A request that arrives in
+between is matched by the previous matcher, so its route may list a filter id
+that the stored configuration no longer defines (a filter that was renamed or
+removed). Each configuration is valid on its own (validation rejects a route
+that lists an undefined filter), so the mismatch exists only in that interval.
 
 Where a request's route is decided, the proxy takes the configuration
 snapshot the request is served under, and checks that every filter id the
@@ -352,6 +373,120 @@ expected while the interval lasts.
                       ▼
                Send Request
 ```
+
+### Retrying After an Upstream Error
+
+An error after the connection to the upstream was established, a connection
+dropped before the response header for example, can be followed by another
+attempt at the same request. The proxy does not send the request again when
+the upstream may already have acted on it:
+
+| Request | Sent again after such an error |
+|---------|--------------------------------|
+| Method GET, HEAD, OPTIONS, TRACE, PUT or DELETE | Yes, as the error type allows |
+| Any other method, such as POST, PATCH or QUERY | No, unless the route's `retry-policy` sets `retry-non-idempotent #true` |
+| Body larger than the retry buffer | No, whatever the method: the body cannot be replayed |
+
+The methods in the first row are the idempotent methods of RFC 9110 section
+9.2.2. Method names are case-sensitive, so `get` is not one of them. The same
+rule decides whether a request is sent again on a status code listed in
+`retryable-status-codes`.
+
+When the proxy does not send the request again, the client gets the error, a
+502 for a dropped connection. The log says `Not retrying a request that may
+have been sent to the upstream`, with a `reason` of `non_idempotent_method`,
+`retry_buffer_truncated` or `max_attempts`, and
+`zentinel_upstream_retries_refused_total{reason}` counts it.
+
+The table does not cover a request that an HTTP/2 upstream says it did not
+process: it reset the stream with REFUSED_STREAM, or sent a GOAWAY whose last
+stream id is lower than the request's stream (RFC 9113 section 8.7). Pingora's
+HTTP/2 client marks both errors retryable; for a GOAWAY that is the error of a
+received GOAWAY with NO_ERROR, which the `h2` library gives only to the streams
+above the last stream id and to requests it has not sent yet. The proxy sends
+such a request again whatever its method, so a POST, a gRPC call included, is
+not answered with a 502 by a graceful shutdown of an HTTP/2 upstream. The
+method is not looked at, and neither is `retry-non-idempotent`, because the
+upstream has not acted on the request. The retry buffer still is, since the
+body must be sent again: a body larger than the buffer is not sent again, as in
+the table. So is the route's `max-attempts` (see "Attempts per request"): a
+request that has made its attempts is not sent again, whatever its method.
+
+Pingora marks HTTP_1_1_REQUIRED, with which the upstream asks for HTTP/1.1, in
+the same way, and the proxy treats it the same; section 8.7 does not cover it.
+An invalid HTTP/2 frame is different: the GOAWAY with PROTOCOL_ERROR that the
+`h2` library sends then reaches every stream of the connection, including
+ones the upstream may have processed. Pingora marks it retryable too, but the
+proxy checks the request like any other error after it may have been sent: its
+method, then the retry buffer, then `max-attempts`.
+
+Pingora's default `error_while_proxy` (since Pingora 0.9) refuses a POST in
+every one of these cases; the proxy differs from it for REFUSED_STREAM, GOAWAY
+and HTTP_1_1_REQUIRED, on purpose.
+
+The case likely to come up first is a connection the proxy kept for reuse,
+which the upstream closed while it was idle. A POST sent on it, and a gRPC
+call is a POST, used to be sent again silently on a new connection. It now
+gets a 502, and the client decides whether to send it again. To restore the
+earlier behavior for a route, set `retry-non-idempotent #true` in its
+`retry-policy`.
+
+The retry buffer holds 64 KiB of the request body by default. On a route that
+reads the whole body (API schema validation, body inspection, the prompt
+check of an inference route, MCP) it is sized to that route's limit instead:
+the route's body size limit, never above the global one, or the MCP envelope
+limit.
+
+A failure to connect happens before the request is sent, so the method and the
+body do not matter. When the target is a host name with another address, the
+request is tried on that address. The method and body rules above do not apply
+to that retry; `max-attempts` below does, so a route whose `retry-policy` sets
+`max-attempts 1` does not try it.
+
+#### Attempts per request
+
+`max-attempts` in a route's `retry-policy` is how many attempts one request may
+make, the first one included, whatever made the proxy try again: a retryable
+status code, an error after the connection was established, or a failed
+connection to one address of a host name that has another. With
+`max-attempts 3`, a GET whose connection the upstream keeps dropping is sent
+three times, and the client then gets the error. After a retryable status code
+the last attempt lets the upstream's response through instead.
+
+The limit applies to the requests that an HTTP/2 upstream did not process too,
+although the method does not matter for them: with `max-attempts 3`, a POST
+that the upstream answers with REFUSED_STREAM every time is sent to it three
+times, and the client gets a 502.
+
+When `max-attempts` stops a retry after an error, the log says `Not retrying a
+request that may have been sent to the upstream` with `reason` `max_attempts`.
+When it stops a retry on another address of a host name, the log says `Not
+retrying on another address of the target`. Both are counted by
+`zentinel_upstream_retries_refused_total{reason="max_attempts"}`, and the
+client gets the error of the last attempt.
+
+`max-attempts` is a number of attempts, counted the same way for a status
+code, an error and another address, so `max-attempts 1` asks for no retry at
+all. On such a route:
+
+- When the first address of a host name target does not accept the connection,
+  the request fails instead of moving to the next address. The failed address
+  is passed over for 30 seconds, so the following requests use the next one.
+- A request sent on a connection kept for reuse that the upstream had closed
+  while it was idle is not sent again on a new connection, whatever its
+  method, and the client gets a 502.
+
+To keep these retries, set `max-attempts` to 2 or more. A `retry-policy` that
+does not set `max-attempts` allows 3 attempts.
+
+A route without a `retry-policy` has no limit of its own: a request that fails
+after an error is sent again until the server's limit of 16 attempts per
+request is reached, or the circuit breaker of the target opens. That limit
+also applies to a route whose `max-attempts` is above 16: the request stops
+after 16 attempts.
+
+`backoff` and `max-backoff` delay each attempt after the first, whichever of
+these made the proxy try again.
 
 ## Rate Limiting Architecture
 
@@ -479,7 +614,11 @@ expected while the interval lasts.
 
 ### What a request tells the breaker
 
-What `logging` reports to the breaker of the target a finished request was sent to:
+What a request tells the breaker of the target it was sent to. An attempt is
+reported at most once. An error of the upstream after the connection was
+established is reported when it happens, which is also how an attempt that a
+retry replaces is counted. Any other outcome is reported when the request
+ends, for its last attempt:
 
 | Outcome | Reported as |
 |---------|-------------|
@@ -492,9 +631,16 @@ A request with no result is neither a success nor a failure: it does not
 reset the run of failures, count towards closing the breaker, or reach the
 load balancer's health and latency accounting. When it was a half-open trial,
 it gives its trial slot back so another request can take its place; so does
-the attempt before a retry, if it reported nothing. Shadow requests are never
-half-open trials: while a target's breaker is open or half-open it receives no
-shadow traffic.
+the attempt before a retry, if it reported nothing.
+
+`failure_threshold` counts the failures that are reported. An error of the
+upstream after the connection was established counts once per attempt, an
+attempt that a retry replaces included. Any other outcome counts once, for the
+last attempt. A connection failure that a retry replaces, and a 5xx response
+that is discarded for a retry, are not counted.
+
+Shadow requests are never half-open trials: while a target's breaker is open
+or half-open it receives no shadow traffic.
 
 If a trial is lost altogether (the request was dropped before it could report
 or give its slot back), the half-open period does not wait for it forever.
@@ -573,7 +719,8 @@ as a new trial. No setting controls this; it reuses `timeout_secs`.
   Decompression Protection:
   ┌─────────────────────────────────────────────────────────────────┐
   │  max_ratio: 100x       │  Prevents zip bombs                    │
-  │  max_output: 10MB      │  Absolute size limit                   │
+  │  max_output: 10MB      │  Absolute size limit; for a            │
+  │                        │  request body: `max-inspection-bytes`  │
   │  incremental check     │  Stop early if ratio exceeded          │
   └─────────────────────────────────────────────────────────────────┘
 ```

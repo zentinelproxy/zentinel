@@ -140,6 +140,48 @@ keyed by it. It is not derived from the client's `X-Trace-Id`,
 trace ID (the client's value, when present) is in the `X-Correlation-Id`
 header of the request headers an agent receives.
 
+### Events the agent cannot decode
+
+For most events the proxy acts on the decision in the `AgentResponse` it gets
+back, whichever one it is, so none of them can mean "this event could not be
+read". A server that cannot decode such an event therefore does not answer it
+with a decision. For every event, `UdsAgentServerV2` logs the
+failure at ERROR, with the agent id, the event, the event's `correlation_id` and
+the size of its payload. The payload is not logged, and the decoder's own
+message, which can quote a value from it, goes only to the DEBUG log. What
+happens to the connection depends on whether the proxy uses the reply.
+
+**An event the proxy acts on closes the connection.** This covers
+`RequestHeaders`, `RequestBodyChunk`, `ResponseHeaders`, `ResponseBodyChunk`,
+`WebSocketFrame` and `Configure`. The proxy sees the connection end and fails
+the calls waiting on it, and the filter's `failure-mode` applies as for any
+failed call:
+
+- **`RequestHeaders`, `RequestBodyChunk`, `ResponseHeaders`,
+  `ResponseBodyChunk`:** `closed` blocks, with a 503 (504 for a timeout);
+  `open` carries on without that agent's decision.
+- **`WebSocketFrame`:** `closed` closes the WebSocket with code 1011 and the
+  reason "Agent error"; `open` passes the frame on.
+- **`Configure`:** the connection counts as failed rather than as having
+  accepted its configuration.
+
+The proxy multiplexes the calls of many requests over each connection, so
+closing it fails the other calls in flight on it too, not only the one whose
+event could not be decoded. A closed connection keeps being chosen until the
+pool marks it unhealthy (after three consecutive failures on it, or at the next
+health check, every 10 s by default), and the calls sent to it in the meantime
+fail too. The pool's maintenance then opens a replacement. A handler that
+panics ends the connection's task and has the same effect.
+
+**`RequestComplete` keeps the connection.** The proxy does not use the reply to
+this event, and it never affects the client, so the server logs the failure at
+ERROR and carries on with the next event on the connection; calls for other
+requests are not affected. When the payload holds a `correlation_id`, the
+server replies to the call with an `Allow`. This `Allow` is not a decision: it
+only ends the call, and the proxy discards it. When the payload holds no
+`correlation_id`, no reply could be matched to the call, so there is none, and
+the call ends when the proxy stops waiting for it (300 ms per agent).
+
 ### Example Frame
 
 ```
@@ -343,8 +385,19 @@ pub struct ResponseHeadersMessage {
 are strings. A value that is valid UTF-8 (`café`) is sent as that text. Any
 other value is sent with each byte as the Unicode code point of the same value
 (U+0000 to U+00FF, as if read as ISO-8859-1): the byte `0xE9` is sent as
-`é`. A value is never sent as an empty string because of its bytes. The
-upstream and the client receive the original bytes.
+`é`. The choice is made for the value as a whole: `caf\xC3\xA9\xFF` is not
+valid UTF-8, so all its bytes are mapped one by one and it is sent as `cafÃ©ÿ`.
+A value is never sent as an empty string because of its bytes. The upstream and
+the client receive the original bytes, unless an agent changes that header.
+
+The mapping is not reversible. The values `caf\xE9` (ISO-8859-1) and
+`caf\xC3\xA9` (UTF-8) are different bytes, and both are sent as `café`. From
+the string alone, an agent cannot tell which bytes the client or the upstream
+sent, and cannot detect that a value was not valid UTF-8.
+
+A value an agent writes in a header change is a string, and is written as its
+UTF-8 bytes: an agent that writes back the `café` it received for `caf\xE9`
+makes the upstream receive `caf\xC3\xA9`.
 
 ### ResponseBodyChunk
 
@@ -414,12 +467,16 @@ An agent gets `RequestBodyChunk` events when it subscribes to them
 #false`, and `waf { body-inspection { inspect-request-body #false } }` is
 not set. No `waf` block is needed (one used to be, and without it no
 agent got a request body). Without a `waf` block, bodies of every content
-type are sent; with one, those in its `body-inspection { content-types }`.
+type are sent; with one, those in its `body-inspection { content-types }`
+(an entry also covers `type/<name>+subtype`, as `application/json` covers
+`application/vnd.api+json`), and those of a request that has a body and no
+`Content-Type` unless `inspect-untyped-bodies #false` is set there. A
+`Content-Type` with a byte outside visible ASCII is sent either way.
 
 In `request-body-mode "buffer"` an agent is sent the whole body in one
 `RequestBodyChunk` event with `is_last` set, or none of it. A body longer
 than `body-inspection { max-inspection-bytes }` (1 MiB by default, counted
-as received, before any decompression) is not sent in part: the filter's
+as received) is not sent in part: the filter's
 `failure-mode` applies, as for a body over the agent's own
 `max-request-body-bytes` -- `closed` refuses the request with 413, `open`
 skips the agent. A body of exactly `max-inspection-bytes` is sent whole.
@@ -427,6 +484,24 @@ With `max-inspection-bytes 0` every body that is not empty is over the limit;
 `inspect-request-body #false` keeps bodies from the agents instead. The
 upgrade note and the ways to accept larger bodies are in the config
 reference ([BodyInspectionPolicy](../../../config/docs/schema.md#bodyinspectionpolicy)).
+
+A request body in a `Content-Encoding` is sent to the agent decoded, when
+it is in one supported coding (`gzip`, `deflate`, `br`),
+`body-inspection { decompress }` (on by default) is on, and the body is
+held whole: not with `request-body-mode "stream"`, and, with `"hybrid"`,
+not past its threshold. The `Content-Encoding` header in the request
+headers event is as the client sent it. Any other coded body cannot be
+inspected as sent, and the filter's `failure-mode` applies -- `closed`
+refuses the request with 415, `open` skips the agent, which is sent none of
+the body, with a warning. A body that cannot be decoded (invalid data, over
+the ratio limit) is refused with 400 or skipped the same way. A body that
+decodes to more than `max-inspection-bytes` is over the limit above: 413 or
+skipped, in every mode that decodes it (`buffer`, `hybrid` within its
+threshold, `inspect-first`), though only `buffer` stops a body that is not
+coded at that size (the agent's own `max-request-body-bytes` applies in every
+mode). One that reaches `max-decompression-ratio` first fails to decode, as
+above. See
+[Content-coded request bodies](../../../config/docs/schema.md#content-coded-request-bodies).
 
 #### What the upstream sees of a request refused on its body
 

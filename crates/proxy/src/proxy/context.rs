@@ -312,6 +312,9 @@ pub struct RequestContext {
     /// the request ends without a result, and so does a retry for the attempt
     /// before it.
     pub(crate) half_open_trial: Option<crate::upstream::TrialTicket>,
+    /// `error_while_proxy` has counted the current attempt's failure against
+    /// the target, so `logging` must not count it again.
+    pub(crate) attempt_failure_reported: bool,
     /// Number of upstream attempts
     pub(crate) upstream_attempts: u32,
     /// Times the request itself has been sent upstream.
@@ -367,8 +370,13 @@ pub struct RequestContext {
     // === WebSocket Inspection ===
     /// Whether WebSocket frame inspection is enabled for this connection
     pub(crate) websocket_inspection_enabled: bool,
-    /// Whether to skip inspection (e.g., due to compression negotiation)
-    pub(crate) websocket_skip_inspection: bool,
+    /// The route's largest WebSocket frame, in bytes
+    /// (`websocket-max-frame-size`)
+    pub(crate) websocket_max_frame_size: usize,
+    /// Whether the proxy has closed the WebSocket itself, because a frame
+    /// could not be decoded: the client has been sent a close frame, and no
+    /// HTTP error response is to follow
+    pub(crate) websocket_closed_by_proxy: bool,
     /// Agent IDs for WebSocket frame inspection
     pub(crate) websocket_inspection_agents: Vec<String>,
     /// WebSocket frame handler (created after 101 upgrade)
@@ -455,8 +463,11 @@ pub struct RequestContext {
     /// to forward.
     pub(crate) mcp_proxied_call: Option<crate::agentic::multiplex::ProxiedCall>,
 
-    /// A request body read whole in `request_filter` for API schema
-    /// validation, waiting to be handed back to pingora.
+    /// A request body read whole in `request_filter`, waiting to be handed
+    /// back to pingora. It is read there by an inference route's prompt
+    /// check, by API schema validation, or by `request-body-mode
+    /// "inspect-first"`; whichever comes first reads it, and the others
+    /// use it.
     ///
     /// Reading the body there consumes it. Without this, a request that passed
     /// validation reached the upstream with headers promising a body that never
@@ -493,11 +504,20 @@ pub struct RequestContext {
     // === Body Decompression ===
     /// Whether decompression is enabled for body inspection
     pub(crate) decompression_enabled: bool,
-    /// Content-Encoding of the request body (if compressed)
-    pub(crate) body_content_encoding: Option<String>,
+    /// Content-Encoding of the request body (if compressed): `gzip`,
+    /// `deflate` or `br`
+    pub(crate) body_content_encoding: Option<&'static str>,
+    /// The request body is content-coded and is not decoded for the body
+    /// agents, so it cannot be inspected as sent: their `failure-mode`
+    /// decides, when the first of the body arrives.
+    pub(crate) body_not_decoded: Option<crate::decompression::UndecodedBody>,
+    /// That has been decided, logged and counted for this request.
+    pub(crate) body_not_decoded_applied: bool,
     /// Maximum decompression ratio allowed
     pub(crate) max_decompression_ratio: f64,
-    /// Maximum decompressed size allowed
+    /// Most that a request body may decode to: `max-inspection-bytes` of
+    /// `waf { body-inspection }`. A body over it is handled as one that is
+    /// over it as received (`request_body_over_inspection_limit`).
     pub(crate) max_decompression_bytes: usize,
     /// Whether decompression was performed
     pub(crate) body_was_decompressed: bool,
@@ -674,6 +694,7 @@ impl RequestContext {
             selected_upstream_address: None,
             selected_pool: None,
             half_open_trial: None,
+            attempt_failure_reported: false,
             upstream_attempts: 0,
             request_attempts: 0,
             namespace: None,
@@ -690,7 +711,8 @@ impl RequestContext {
             connection_reused: false,
             is_websocket_upgrade: false,
             websocket_inspection_enabled: false,
-            websocket_skip_inspection: false,
+            websocket_max_frame_size: zentinel_config::DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
+            websocket_closed_by_proxy: false,
             websocket_inspection_agents: Vec::new(),
             websocket_handler: None,
             cache_eligible: false,
@@ -720,8 +742,10 @@ impl RequestContext {
             body_phase_request_headers: Vec::new(),
             decompression_enabled: false,
             body_content_encoding: None,
+            body_not_decoded: None,
+            body_not_decoded_applied: false,
             max_decompression_ratio: 100.0,
-            max_decompression_bytes: 10 * 1024 * 1024, // 10MB
+            max_decompression_bytes: zentinel_config::waf::DEFAULT_MAX_INSPECTION_BYTES,
             body_was_decompressed: false,
             rate_limit_info: None,
             geo_country_code: None,
@@ -1108,6 +1132,22 @@ impl RequestContext {
         self.body_inspection_agents
             .iter()
             .any(|agent| agent.failure_mode == zentinel_config::FailureMode::Closed)
+    }
+
+    /// The body is sent to the agents in pieces, which cannot be decoded: a
+    /// body that was to be decoded is not decoded after all, and follows the
+    /// agents' `failure-mode` (see `body_not_decoded`).
+    pub(crate) fn body_goes_in_pieces(&mut self) {
+        if !self.decompression_enabled {
+            return;
+        }
+        self.decompression_enabled = false;
+        if let Some(encoding) = self.body_content_encoding {
+            self.body_not_decoded = Some(crate::decompression::UndecodedBody {
+                label: encoding,
+                declared: encoding.to_string(),
+            });
+        }
     }
 
     /// The request body limit that applies to this request, given the

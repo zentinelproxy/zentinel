@@ -231,6 +231,8 @@ Scope-aware circuit breakers for failure isolation.
 impl ScopedCircuitBreakerManager {
     pub fn set_scope_config(&self, scope: &Scope, config: &CircuitBreakerConfig);
     pub fn get_breaker(&self, scope: &Scope, upstream: &str) -> CircuitBreaker;
+    pub fn admit(&self, scope: &Scope, upstream: &str) -> Admission;
+    pub fn release_half_open_slot(&self, scope: &Scope, upstream: &str, slot: TrialSlot);
     pub fn record_success(&self, scope: &Scope, upstream: &str);
     pub fn record_failure(&self, scope: &Scope, upstream: &str);
 }
@@ -270,9 +272,10 @@ impl CacheManager {
 **Features:**
 - Per-route cache configuration
 - Cache-Control header parsing
-- TTL calculation with defaults
+- TTL calculation with defaults. A lifetime from `max-age`, `s-maxage` or `default-ttl-secs` is at most `MAX_FRESHNESS_LIFETIME_SECS` (2^31 seconds, the value RFC 9111 section 1.2.2 allows for a delta-seconds value a cache cannot represent); a longer one, or a `max-age` that is a number too large for `u64`, is applied as that. `calculate_ttl` returns the capped value, so `response_cache_filter` can add it to the current time
 - Stale-while-revalidate support
 - Stale-if-error support
+- Cache entries are keyed by route, method, host, path and query. Two routes that match the same host, path and query keep separate entries. The host is normalized the same way as for route matching (port and trailing dot removed, lowercased), so requests for different hosts never share an entry. `HEAD` shares the entry of `GET`; any other cacheable method has its own. The key components are length-prefixed, so no two different requests encode to the same key.
 - Path and extension-based cache exclusions (`exclude-extensions`, `exclude-paths`)
 
 ### `cache_policy`
@@ -405,6 +408,10 @@ route "/ws" {
 }
 ```
 
+See [WebSocket Inspection](websocket.md) for what a route with
+`websocket-inspection #true` does with extensions, the frame size limit, and
+frames that cannot be decoded.
+
 ---
 
 ## Traffic Management
@@ -534,6 +541,24 @@ fails a handshake. Metrics: `zentinel_tls_ocsp_fetch_total{listener,result}`
 (`success`, `failure`, `invalid`, `revoked`, `no_issuer`) and
 `zentinel_tls_ocsp_stapled_certificates{listener}`.
 
+**Protocol versions** (`min-version`, `max-version`): the listener accepts the
+TLS versions from `min-version` (default TLS 1.2) up to `max-version` (default
+TLS 1.3). Only TLS 1.2 and 1.3 exist; any other value is a config error, and so
+is a `min-version` above `max-version`, for a listener in any scope. On a
+reload the error keeps the running config. `build_server_config` also returns
+an error naming the listener for such a range when the `TlsConfig` was built in
+code, instead of enabling both versions.
+
+**Session resumption** (`session-resumption`, default on): the `ServerConfig`
+of each listener keeps rustls's default in-process session cache, 256 sessions,
+oldest dropped first, with no server-side expiry and nothing kept across a
+restart. TLS 1.2 clients resume by session ID and TLS 1.3 clients by ticket.
+Every TLS 1.3 handshake, a resumed one included, sends two single-use tickets
+(none when the client does not offer `psk_dhe_ke`), each taking one cache entry
+and advertised as valid for 24 hours.
+With `session-resumption #false` the cache is replaced by one that stores
+nothing, so no ticket is issued and every connection is a full handshake.
+
 **Key Structs:**
 
 ```rust
@@ -550,6 +575,7 @@ pub struct HotReloadableSniResolver {
 
 ```kdl
 listener "https" {
+    protocol "https"
     tls {
         cert-file "/etc/certs/default.crt"
         key-file "/etc/certs/default.key"
@@ -610,9 +636,24 @@ filter "geo-block" {
 Safe decompression with zip bomb protection.
 
 **Supported Encodings:**
-- gzip
-- deflate
-- brotli
+- gzip (`gzip`, `x-gzip`)
+- deflate (the zlib format of RFC 9110, or a raw deflate stream)
+- brotli (`br`; `brotli` is accepted for it too)
+
+**Request `Content-Encoding`:** `content_codings` reads every
+`Content-Encoding` header of a request as a comma-separated list, without
+regard to case or to spaces around a name, leaving out `identity`, and
+`BodyCoding::classify` decides what is done with the body. One supported
+coding is decoded for the body agents (`body-inspection { decompress }`),
+within `max-decompression-ratio` and `max-inspection-bytes` of
+`waf { body-inspection }`. A body that decodes to more than
+`max-inspection-bytes` is handled as one longer than it as received (413
+for `closed`, the agent skipped for `open`); one that reaches
+`max-decompression-ratio` first fails to decode (400 for `closed`).
+Anything else, several codings included, is not decoded, and the agents'
+`failure-mode` decides (415 for `closed`). `is_supported_encoding` and
+`parse_content_encoding` are not used for this. See
+[Content-coded request bodies](../../config/docs/schema.md#content-coded-request-bodies).
 
 **Key Function:**
 
@@ -629,7 +670,8 @@ pub fn decompress_body(
 ```rust
 DecompressionConfig {
     max_ratio: 100.0,    // Max expansion ratio
-    max_output_bytes: 10 * 1024 * 1024,  // 10MB limit
+    max_output_bytes: 10 * 1024 * 1024,  // 10MB limit (a request body: the
+                                         // `waf` `max-inspection-bytes`)
 }
 ```
 
@@ -649,6 +691,14 @@ Structured logging for access, errors, and audit.
 **Log Formats:**
 - `Json` - Structured JSON
 - `Combined` - Apache/nginx combined format
+
+An access log entry records the request as it arrived. In the `Combined` format
+the request line is the method, the path, the query string when there is one, and
+the HTTP version (`HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`): `GET /search?q=a HTTP/2.0`.
+In the `Json` format the query string is the `query` field, left out when the
+request has none, and the entry has no field for the HTTP version. The
+`access-log` setting `fields { query #false }` leaves the query string out of
+both formats. See `AccessLogConfig` in `crates/config/docs/schema.md`.
 
 Each log file is opened independently: an access or error log that cannot be
 opened is reported and left off without affecting the others, while a

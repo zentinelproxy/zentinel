@@ -10,7 +10,7 @@ use pingora::prelude::*;
 use pingora::protocols::Digest;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::Peer;
-use pingora_cache::key::HashBinary;
+use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::{
     CacheKey, CacheMeta, ForcedFreshness, HitHandler, NoCacheReason, RespCacheable,
 };
@@ -24,7 +24,8 @@ use crate::cache::{get_cache_eviction, get_cache_lock, get_cache_storage};
 use crate::disk_cache::DiskHitHandler;
 use crate::hybrid_cache::HybridHitHandler;
 use crate::inference::{
-    extract_inference_content, is_sse_response, PromptInjectionResult, StreamingTokenCounter,
+    extract_inference_content, is_sse_response, BlockCause, PromptInjectionResult,
+    StreamingTokenCounter,
 };
 use crate::logging::{AccessLogEntry, AuditEventType, AuditLogEntry};
 use crate::rate_limit::HeaderAccessor;
@@ -40,6 +41,7 @@ use super::model_routing;
 use super::model_routing_metrics::get_model_routing_metrics;
 use super::ZentinelProxy;
 use zentinel_common::observability::RequestMetrics;
+use zentinel_common::types::is_idempotent_method;
 
 /// The IP socket address behind a Pingora endpoint, if it has one.
 ///
@@ -545,12 +547,36 @@ impl ProxyHttp for ZentinelProxy {
         // safe for any method, and it is bounded by the name's addresses:
         // once all of them have failed there is nothing new to retry on.
         // Targets given as socket addresses are never retried here.
-        let retry_elsewhere = match (peer.address(), ctx.selected_pool.as_ref()) {
+        //
+        // The retry is another attempt at the request: the route's
+        // `max-attempts` counts it, as it counts a retry after an error.
+        let mut retry_elsewhere = match (peer.address(), ctx.selected_pool.as_ref()) {
             (pingora::protocols::l4::socket::SocketAddr::Inet(addr), Some(pool)) => {
                 pool.connect_failed(*addr)
             }
             _ => false,
         };
+        if retry_elsewhere {
+            let max_attempts = ctx
+                .route_config()
+                .and_then(|route| route.retry_policy.as_ref())
+                .map(|policy| policy.max_attempts);
+            if attempts_used_up(ctx.request_attempts, max_attempts) {
+                retry_elsewhere = false;
+                e.set_retry(false);
+                self.metrics
+                    .record_retry_refused(ReplayRefusal::MaxAttempts.as_str());
+                info!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    upstream = ctx.upstream.as_deref().unwrap_or("unknown"),
+                    peer_address = %peer.address(),
+                    attempts = ctx.request_attempts,
+                    reason = ReplayRefusal::MaxAttempts.as_str(),
+                    "Not retrying on another address of the target: the route's max-attempts is used up"
+                );
+            }
+        }
         if retry_elsewhere {
             e.set_retry(true);
             warn!(
@@ -642,6 +668,7 @@ impl ProxyHttp for ZentinelProxy {
 
         ctx.method = method.to_string();
         ctx.path = path.to_string();
+        ctx.query = req_header.uri.query().map(str::to_string);
         ctx.host = Some(host.to_string());
 
         // Assign the trace id before route matching, not after it succeeds: a
@@ -801,13 +828,6 @@ impl ProxyHttp for ZentinelProxy {
 
         let req_header = session.req_header();
 
-        // Cache request info for access logging if not already set
-        if ctx.method.is_empty() {
-            ctx.method = req_header.method.to_string();
-            ctx.path = req_header.uri.path().to_string();
-            ctx.query = req_header.uri.query().map(|q| q.to_string());
-            ctx.host = Some(crate::http_helpers::extract_request_host(req_header).to_string());
-        }
         ctx.user_agent = req_header
             .headers
             .get("user-agent")
@@ -1237,6 +1257,9 @@ impl ProxyHttp for ZentinelProxy {
         {
             pool.release_half_open_slot(ticket).await;
         }
+        // The mark `error_while_proxy` sets belongs to one attempt: clear it
+        // for the attempt that starts here.
+        ctx.attempt_failure_reported = false;
 
         // Delay before this attempt at the *request*, from the route's policy.
         // upstream_peer is re-entered by Pingora's retry loop, so this is where
@@ -1819,119 +1842,6 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
-        // Prompt injection guardrail (for inference routes)
-        if let Some(ref route_config) = ctx.route_config {
-            if let Some(ref inference) = route_config.inference {
-                if let Some(ref guardrails) = inference.guardrails {
-                    if let Some(ref pi_config) = guardrails.prompt_injection {
-                        if pi_config.enabled && !ctx.body_buffer.is_empty() {
-                            ctx.guardrails_enabled = true;
-
-                            // Extract content from request body
-                            if let Some(content) = extract_inference_content(&ctx.body_buffer) {
-                                let result = self
-                                    .guardrail_processor
-                                    .check_prompt_injection(
-                                        pi_config,
-                                        &content,
-                                        ctx.inference_model.as_deref(),
-                                        ctx.route_id.as_deref(),
-                                        ctx.agent_correlation_id(),
-                                    )
-                                    .await;
-
-                                match result {
-                                    PromptInjectionResult::Blocked {
-                                        status,
-                                        message,
-                                        detections,
-                                    } => {
-                                        warn!(
-                                            correlation_id = %ctx.trace_id,
-                                            agent_correlation_id = %ctx.agent_correlation_id(),
-                                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                                            detection_count = detections.len(),
-                                            "Prompt injection detected, blocking request"
-                                        );
-
-                                        self.metrics.record_blocked_request("prompt_injection");
-
-                                        // Store detection categories for logging
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-
-                                        // Audit log the block
-                                        let audit_entry = AuditLogEntry::new(
-                                            &ctx.trace_id,
-                                            AuditEventType::Blocked,
-                                            &ctx.method,
-                                            &ctx.path,
-                                            &ctx.client_ip,
-                                        )
-                                        .with_route_id(ctx.route_id.as_deref().unwrap_or("unknown"))
-                                        .with_status_code(status)
-                                        .with_reason("Prompt injection detected".to_string());
-                                        self.log_manager.log_audit(&audit_entry);
-
-                                        // Send error response
-                                        // Same JSON as `write_json_error`
-                                        // without a page for the status.
-                                        let refusal = handlers::ProxyError {
-                                            status,
-                                            message: Some(&message),
-                                            default_body: bytes::Bytes::from(format!(
-                                                r#"{{"error":"prompt_injection_blocked","message":"{}"}}"#,
-                                                message
-                                            )),
-                                            default_content_type: "application/json",
-                                            headers: Vec::new(),
-                                        };
-                                        self.write_proxy_error(session, ctx, refusal).await?;
-                                        return Ok(true);
-                                    }
-                                    PromptInjectionResult::Detected { detections } => {
-                                        // Log but allow
-                                        warn!(
-                                            correlation_id = %ctx.trace_id,
-                                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                                            detection_count = detections.len(),
-                                            "Prompt injection detected (logged only)"
-                                        );
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-                                    }
-                                    PromptInjectionResult::Warning { detections } => {
-                                        // Set flag for response header
-                                        ctx.guardrail_warning = true;
-                                        ctx.guardrail_detection_categories =
-                                            detections.iter().map(|d| d.category.clone()).collect();
-                                        debug!(
-                                            correlation_id = %ctx.trace_id,
-                                            "Prompt injection warning set"
-                                        );
-                                    }
-                                    PromptInjectionResult::Clean => {
-                                        trace!(
-                                            correlation_id = %ctx.trace_id,
-                                            "No prompt injection detected"
-                                        );
-                                    }
-                                    PromptInjectionResult::Error { message } => {
-                                        // Already logged in processor, just trace here
-                                        trace!(
-                                            correlation_id = %ctx.trace_id,
-                                            error = %message,
-                                            "Prompt injection check error (failure mode applied)"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // Geo filtering
         if let Some(route_id) = ctx.route_id.as_deref() {
             if let Some(ref route_config) = ctx.route_config {
@@ -2062,33 +1972,37 @@ impl ProxyHttp for ZentinelProxy {
 
                 // Check for WebSocket frame inspection
                 if route_config.websocket_inspection {
-                    // Check for compression negotiation - skip inspection if permessage-deflate
-                    let has_compression = session
-                        .req_header()
-                        .headers
-                        .get("Sec-WebSocket-Extensions")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.contains("permessage-deflate"))
-                        .unwrap_or(false);
-
-                    if has_compression {
+                    // The proxy decodes the frames it inspects and implements
+                    // no WebSocket extension. An extension that was
+                    // negotiated would change what the frames look like (a
+                    // compressed frame sets RSV1 and carries compressed
+                    // payload), so none is offered to the upstream: the
+                    // whole header goes, whatever the extension, in however
+                    // many lines.
+                    if session
+                        .req_header_mut()
+                        .remove_header("Sec-WebSocket-Extensions")
+                        .is_some()
+                    {
                         debug!(
                             correlation_id = %ctx.trace_id,
                             route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                            "WebSocket inspection skipped: permessage-deflate negotiated"
-                        );
-                        ctx.websocket_skip_inspection = true;
-                    } else {
-                        // Which agents see the frames is decided at the
-                        // upgrade, from the route's filter chain (#586).
-                        ctx.websocket_inspection_enabled = true;
-
-                        debug!(
-                            correlation_id = %ctx.trace_id,
-                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                            "WebSocket frame inspection enabled"
+                            "WebSocket extensions not offered to the upstream: \
+                             the route inspects frames"
                         );
                     }
+
+                    // Which agents see the frames is decided at the
+                    // upgrade, from the route's filter chain (#586).
+                    ctx.websocket_inspection_enabled = true;
+                    ctx.websocket_max_frame_size = route_config.websocket_max_frame_size;
+
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        max_frame_size = ctx.websocket_max_frame_size,
+                        "WebSocket frame inspection enabled"
+                    );
                 }
             }
         }
@@ -2115,6 +2029,9 @@ impl ProxyHttp for ZentinelProxy {
                 // are sent: the route serves GET and HEAD, and its body is
                 // never read. A route without filters pays nothing.
                 if !route_config.filters.is_empty() {
+                    // Agents see the trace ID in `X-Correlation-Id`, as on a
+                    // proxied route.
+                    set_correlation_header(session.req_header_mut(), &ctx.trace_id);
                     let (client_addr, client_port) = Self::agent_client(session, ctx);
                     if let Err(e) = self
                         .process_agents(session, ctx, &client_addr, client_port)
@@ -2157,6 +2074,13 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
+        // Prompt check of an inference route. It needs the request body, so
+        // it runs once the checks that can refuse a request without reading
+        // one are done.
+        if self.check_prompt_guardrail(session, ctx).await? {
+            return Ok(true);
+        }
+
         // API validation for API routes
         if let Some(route_id) = ctx.route_id.clone() {
             if let Some(validator) = self.validators.get(&route_id).await {
@@ -2185,9 +2109,7 @@ impl ProxyHttp for ZentinelProxy {
         let req_header = session.req_header_mut();
 
         // Add correlation ID header
-        req_header
-            .insert_header("X-Correlation-Id", &ctx.trace_id)
-            .ok();
+        set_correlation_header(req_header, &ctx.trace_id);
         req_header.insert_header("X-Forwarded-By", "Zentinel").ok();
 
         self.enforce_header_limits(session, ctx)?;
@@ -2300,6 +2222,52 @@ impl ProxyHttp for ZentinelProxy {
                             format!("WebSocket closed: {} {}", reason.code, reason.reason),
                         ));
                     }
+                    crate::websocket::ProcessResult::Undecodable { reason, forward } => {
+                        // A frame the proxy cannot decode is not forwarded.
+                        // The client is told why with a close frame, which
+                        // is written to it directly: what this filter
+                        // returns goes to the upstream. Then the connection
+                        // ends.
+                        if !ctx.websocket_closed_by_proxy {
+                            ctx.websocket_closed_by_proxy = true;
+                            self.metrics
+                                .record_blocked_request("websocket_frame_undecodable");
+                            match handler.close_frame(&reason, false) {
+                                Ok(frame) => {
+                                    if let Err(e) = session
+                                        .write_response_body(Some(Bytes::from(frame)), false)
+                                        .await
+                                    {
+                                        debug!(
+                                            correlation_id = %ctx.trace_id,
+                                            error = %e,
+                                            "Could not send the WebSocket close frame to the client"
+                                        );
+                                    }
+                                }
+                                Err(e) => debug!(
+                                    correlation_id = %ctx.trace_id,
+                                    error = %e,
+                                    "Could not encode the WebSocket close frame"
+                                ),
+                            }
+                        }
+                        if forward.is_empty() {
+                            return Err(Error::explain(
+                                ErrorType::InternalError,
+                                format!("WebSocket closed: {} {}", reason.code, reason.reason),
+                            ));
+                        }
+                        // The frames that came before it in the same data
+                        // were allowed, and go to the upstream first. The
+                        // connection ends with the client's answer to the
+                        // close frame, or its next data, or the next data
+                        // from the upstream: if one of them is read before
+                        // those frames have been written to the upstream,
+                        // it ends the connection first and they are not
+                        // delivered.
+                        *body = Some(forward);
+                    }
                 }
             }
             // Skip normal body processing for WebSocket
@@ -2351,7 +2319,7 @@ impl ProxyHttp for ZentinelProxy {
                 .waf
                 .as_ref()
                 .map(|w| w.body_inspection.max_inspection_bytes as u64)
-                .unwrap_or(1024 * 1024);
+                .unwrap_or(zentinel_config::waf::DEFAULT_MAX_INSPECTION_BYTES as u64);
 
             match ctx.request_body_streaming_mode {
                 BodyStreamingMode::Stream => {
@@ -2521,7 +2489,7 @@ impl ProxyHttp for ZentinelProxy {
         if status == 101 && ctx.is_websocket_upgrade {
             // The route's agents that subscribe to frames: only they see
             // them, each under its filter's failure mode and timeout (#586).
-            if ctx.websocket_inspection_enabled && !ctx.websocket_skip_inspection {
+            if ctx.websocket_inspection_enabled {
                 ctx.websocket_inspection_agents = self
                     .agent_manager
                     .route_agents_for_event(
@@ -2530,10 +2498,7 @@ impl ProxyHttp for ZentinelProxy {
                     )
                     .await;
             }
-            if ctx.websocket_inspection_enabled
-                && !ctx.websocket_skip_inspection
-                && !ctx.websocket_inspection_agents.is_empty()
-            {
+            if ctx.websocket_inspection_enabled && !ctx.websocket_inspection_agents.is_empty() {
                 // Create WebSocket inspector and handler with metrics
                 let inspector = crate::websocket::WebSocketInspector::with_metrics(
                     self.agent_manager.clone(),
@@ -2548,7 +2513,7 @@ impl ProxyHttp for ZentinelProxy {
 
                 let handler = crate::websocket::WebSocketHandler::new(
                     std::sync::Arc::new(inspector),
-                    1024 * 1024, // 1MB max frame size
+                    ctx.websocket_max_frame_size,
                 );
 
                 ctx.websocket_handler = Some(std::sync::Arc::new(handler));
@@ -2558,13 +2523,8 @@ impl ProxyHttp for ZentinelProxy {
                     agent_correlation_id = %ctx.agent_correlation_id(),
                     route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                     agent_count = ctx.websocket_inspection_agents.len(),
+                    max_frame_size = ctx.websocket_max_frame_size,
                     "WebSocket upgrade successful, frame inspection enabled"
-                );
-            } else if ctx.websocket_skip_inspection {
-                debug!(
-                    correlation_id = %ctx.trace_id,
-                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                    "WebSocket upgrade successful, inspection skipped (compression negotiated)"
                 );
             } else {
                 debug!(
@@ -2969,11 +2929,6 @@ impl ProxyHttp for ZentinelProxy {
                 .record_outcome(upstream, success, error_msg.as_deref())
                 .await;
 
-            // Report to upstream pool
-            if let Some(pool) = self.upstream_pools.get(upstream).await {
-                pool.report_result(upstream, success).await;
-            }
-
             if !success {
                 warn!(
                     correlation_id = %ctx.trace_id,
@@ -3324,12 +3279,31 @@ impl ProxyHttp for ZentinelProxy {
                         );
                         // For sync filter, we can't return an error that closes the connection
                         // Instead, inject a close frame
-                        let close_frame =
-                            crate::websocket::WebSocketFrame::close(reason.code, &reason.reason);
-                        let codec = crate::websocket::WebSocketCodec::new(1024 * 1024);
-                        if let Ok(encoded) = codec.encode_frame(&close_frame, false) {
+                        if let Ok(encoded) = handler.close_frame(&reason, false) {
                             *body = Some(Bytes::from(encoded));
                         }
+                    }
+                    crate::websocket::ProcessResult::Undecodable { reason, forward } => {
+                        // A frame the proxy cannot decode is not forwarded,
+                        // and nor is anything the upstream sends after it.
+                        // The client gets the frames that came before it in
+                        // the same data, which were allowed, and then a
+                        // close frame, once; its answer, or the next data
+                        // from the upstream, ends the connection.
+                        if ctx.websocket_closed_by_proxy {
+                            return Err(Error::explain(
+                                ErrorType::InternalError,
+                                format!("WebSocket closed: {} {}", reason.code, reason.reason),
+                            ));
+                        }
+                        ctx.websocket_closed_by_proxy = true;
+                        self.metrics
+                            .record_blocked_request("websocket_frame_undecodable");
+                        let mut data = forward.to_vec();
+                        if let Ok(close) = handler.close_frame(&reason, false) {
+                            data.extend_from_slice(&close);
+                        }
+                        *body = (!data.is_empty()).then(|| Bytes::from(data));
                     }
                 }
             }
@@ -3586,7 +3560,7 @@ impl ProxyHttp for ZentinelProxy {
                     .waf
                     .as_ref()
                     .map(|w| w.body_inspection.max_inspection_bytes as u64)
-                    .unwrap_or(1024 * 1024);
+                    .unwrap_or(zentinel_config::waf::DEFAULT_MAX_INSPECTION_BYTES as u64);
 
                 if ctx.response_body_bytes_inspected < max_inspection_bytes {
                     let bytes_to_inspect = std::cmp::min(
@@ -3758,27 +3732,44 @@ impl ProxyHttp for ZentinelProxy {
 
     /// Generate the cache key for this request.
     ///
-    /// The cache key uniquely identifies the cached response. It typically
-    /// includes the method, host, path, and potentially query parameters.
+    /// The cache key uniquely identifies the cached response. It is made of
+    /// the route, the method, the normalized host, the path and the query
+    /// (see `response_cache_key` in the `cache` module).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no route has been matched for the request. Pingora
+    /// then disables caching for that request and logs a warning.
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
+        // The cache is only enabled once a route has matched
+        // (`request_cache_filter`), so this is not expected to fail.
+        let Some(route_id) = ctx.route_id.as_deref() else {
+            return Err(Error::explain(
+                ErrorType::InternalError,
+                "response cache key requested before a route was matched",
+            ));
+        };
+
         let req_header = session.req_header();
         let method = req_header.method.as_str();
         let path = req_header.uri.path();
-        let host = ctx.host.as_deref().unwrap_or("unknown");
+        let host = ctx.host.as_deref().unwrap_or("");
         let query = req_header.uri.query();
 
-        // Generate cache key using our cache manager
-        let key_string = crate::cache::CacheManager::generate_cache_key(method, host, path, query);
+        let cache_key = crate::cache::response_cache_key(route_id, method, host, path, query);
 
         trace!(
             correlation_id = %ctx.trace_id,
-            cache_key = %key_string,
+            cache_key = %cache_key.primary(),
+            route_id = %route_id,
+            method = %method,
+            host = %crate::routing::normalize_host(host),
+            path = %path,
+            query = query.unwrap_or(""),
             "Generated cache key"
         );
 
-        // Generate cache key from request URI (namespace empty, user_tag empty)
-        // CacheKey::default() was removed in Pingora 0.8.0
-        Ok(CacheKey::new(format!("{}", req_header.uri), ""))
+        Ok(cache_key)
     }
 
     /// Called when a cache miss occurs.
@@ -3996,7 +3987,16 @@ impl ProxyHttp for ZentinelProxy {
 
         // Create timestamps for cache metadata
         let now = std::time::SystemTime::now();
-        let fresh_until = now + ttl;
+        // `calculate_ttl` caps the lifetime, so the sum fits on any real clock.
+        let Some(fresh_until) = now.checked_add(ttl) else {
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                ttl_secs = ttl.as_secs(),
+                "Freshness lifetime does not fit after the current time, not caching"
+            );
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
+        };
 
         // Clone the response header for storage
         let header = resp.clone();
@@ -4005,8 +4005,8 @@ impl ProxyHttp for ZentinelProxy {
         let cache_meta = CacheMeta::new(
             fresh_until,
             now,
-            config.stale_while_revalidate_secs as u32,
-            config.stale_if_error_secs as u32,
+            crate::cache::grace_period_secs(config.stale_while_revalidate_secs),
+            crate::cache::grace_period_secs(config.stale_if_error_secs),
             header,
         );
 
@@ -4165,6 +4165,12 @@ impl ProxyHttp for ZentinelProxy {
         range_type
     }
 
+    fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _error: &Error) -> bool {
+        // A WebSocket the proxy closed itself, for a frame it could not
+        // decode, was logged where it happened.
+        ctx.websocket_closed_by_proxy
+    }
+
     /// Handle fatal proxy errors by generating custom error pages.
     /// Called when the proxy itself fails to process the request.
     async fn fail_to_proxy(
@@ -4176,6 +4182,17 @@ impl ProxyHttp for ZentinelProxy {
     where
         Self::CTX: Send + Sync,
     {
+        // A WebSocket the proxy closed because a frame could not be decoded
+        // has its close frame sent and nothing more to say: an HTTP error
+        // written now would land in the WebSocket stream, after the close
+        // frame. The connection just ends.
+        if ctx.websocket_closed_by_proxy {
+            return pingora_proxy::FailToProxy {
+                error_code: 101,
+                can_reuse_downstream: false,
+            };
+        }
+
         let error_code = match e.etype() {
             // Connection errors
             ErrorType::ConnectRefused => 503,
@@ -4377,6 +4394,8 @@ impl ProxyHttp for ZentinelProxy {
         // its body: the upstream request is abandoned because of the
         // refusal, not because the peer failed (#610).
         if is_upstream_error(&e) && !ctx.response_blocked && !ctx.request_refused_by_agent {
+            // Counted here, once for this attempt; `logging` leaves it out.
+            ctx.attempt_failure_reported = true;
             let peer_address = peer.address().to_string();
             let upstream_pools = self.upstream_pools.clone();
             let upstream_id_owned = upstream_id.to_string();
@@ -4399,32 +4418,95 @@ impl ProxyHttp for ZentinelProxy {
             ctx.upstream_attempts
         ));
 
-        // Determine if retry should be attempted:
-        // - Only retry if error is retryable type
-        // - Only retry reused connections if buffer isn't truncated
-        // - Track retry metrics
-        if is_retryable {
-            let can_retry = if client_reused {
-                // For reused connections, check if retry buffer is intact
-                !session.as_ref().retry_buffer_truncated()
-            } else {
-                // Fresh connections can always retry
-                true
-            };
+        // An error reaches this hook in one of three states:
+        //
+        // - `Decided(true)`: something before this hook already decided to
+        //   retry. Pingora's HTTP/2 client does so for a stream the upstream
+        //   reset with REFUSED_STREAM, for a remote GOAWAY with NO_ERROR, for
+        //   HTTP_1_1_REQUIRED (`H2Downgrade`: the upstream asked for
+        //   HTTP/1.1), and for the GOAWAY the `h2` library sends itself after
+        //   an invalid frame (`InvalidH2`). So does a response status that
+        //   `should_retry_response` approved, after it checked the method
+        //   itself.
+        // - `ReusedOnly`: the error type alone does not say. The error type
+        //   decides here (`is_retryable`), whether or not the connection was
+        //   reused.
+        // - `Decided(false)`: left as it is.
+        let origin = RetryOrigin::of(enhanced_error.retry, &error_type);
+        enhanced_error.retry.decide_reuse(is_retryable);
 
-            enhanced_error.retry.decide_reuse(can_retry);
-
-            if can_retry {
-                debug!(
+        // This hook replaces Pingora's default `error_while_proxy`. Since
+        // Pingora 0.9 (`zentinel-pingora-proxy` 0.9.1) the default sets
+        // `retry` to false, whatever state it arrives in, when the method is
+        // not idempotent or the retry buffer was truncated. Here those two
+        // checks, and the route's `max-attempts`, apply as follows:
+        //
+        // - A retry decided here (`ReusedOnly` made `Decided(true)`) is
+        //   refused when the method is not idempotent, unless the route sets
+        //   `retry-non-idempotent`: the connection failed after the request
+        //   may have been sent, so the upstream may have acted on it. It is
+        //   also refused when the body no longer fits the retry buffer.
+        // - A retry marked on arrival is refused only when the body no longer
+        //   fits the retry buffer, because the body cannot be sent again. The
+        //   method is not looked at. RFC 9113 section 8.7 says a stream reset
+        //   with REFUSED_STREAM, and a stream above the last stream id of a
+        //   GOAWAY, were not processed, so the upstream has not acted on them
+        //   and any method may be sent again. (`h2` hands the error of a
+        //   received GOAWAY only to the streams it opened above the last
+        //   stream id, and to requests it has not sent yet.) The default
+        //   refuses these for a POST; here a gRPC call survives the graceful
+        //   shutdown of an HTTP/2 upstream. HTTP_1_1_REQUIRED is not covered
+        //   by section 8.7: the upstream asked for HTTP/1.1, and the request
+        //   is treated as Pingora marks it.
+        // - `InvalidH2` is the exception among Pingora's marks, and is treated
+        //   as decided here. It is the GOAWAY(PROTOCOL_ERROR) the `h2` library
+        //   sends itself, which reaches every stream of the connection,
+        //   including one the upstream may have processed; the reason of
+        //   section 8.7 does not hold for it.
+        // - The route's `max-attempts` bounds every one of these retries,
+        //   whoever decided it: `InvalidH2` and the errors marked on arrival
+        //   included, and whatever the method. It counts the attempt that
+        //   just failed, as it does for a retryable status code; a request
+        //   that has made `max-attempts` attempts is not sent again.
+        if enhanced_error.retry == RetryType::Decided(true) {
+            let retry_policy = ctx
+                .route_config()
+                .and_then(|route| route.retry_policy.as_ref());
+            let method = session.req_header().method.as_str();
+            let refusal = ReplayCheck {
+                origin,
+                method,
+                route_allows_non_idempotent: retry_policy
+                    .is_some_and(|policy| policy.retry_non_idempotent),
+                retry_buffer_truncated: session.as_ref().retry_buffer_truncated(),
+                attempts: ctx.request_attempts,
+                max_attempts: retry_policy.map(|policy| policy.max_attempts),
+            }
+            .refusal();
+            match refusal {
+                Some(refusal) => {
+                    enhanced_error.set_retry(false);
+                    self.metrics.record_retry_refused(refusal.as_str());
+                    info!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        upstream = %upstream_id,
+                        peer_address = %peer.address(),
+                        method = method,
+                        error_type = ?error_type,
+                        client_reused = client_reused,
+                        attempts = ctx.request_attempts,
+                        reason = refusal.as_str(),
+                        "Not retrying a request that may have been sent to the upstream"
+                    );
+                }
+                None => debug!(
                     correlation_id = %ctx.trace_id,
                     upstream = %upstream_id,
                     error_type = ?error_type,
                     "Error is retryable, will attempt retry"
-                );
+                ),
             }
-        } else {
-            // Non-retryable error - don't retry
-            enhanced_error.retry.decide_reuse(false);
         }
 
         enhanced_error
@@ -4509,31 +4591,36 @@ impl ProxyHttp for ZentinelProxy {
             let success = outcome == TargetOutcome::Success;
 
             if let Some(pool) = self.upstream_pools.get(upstream_id).await {
-                match outcome {
-                    TargetOutcome::Success | TargetOutcome::Failure => {
-                        pool.report_result_with_latency(peer_addr, success, Some(duration))
-                            .await;
-                    }
-                    // Neither a success, which would also reset the
-                    // breaker's run of real failures, nor a failure. If the
-                    // request was a half-open trial, it gives its slot back:
-                    // nothing else will.
-                    TargetOutcome::NoResult => {
-                        if let Some(ticket) = ctx.half_open_trial.take() {
-                            pool.release_half_open_slot(ticket).await;
+                // `error_while_proxy` reports an upstream error when it
+                // happens. That attempt is already counted: reporting it
+                // here too would count one failure twice.
+                if !ctx.attempt_failure_reported {
+                    match outcome {
+                        TargetOutcome::Success | TargetOutcome::Failure => {
+                            pool.report_result_with_latency(peer_addr, success, Some(duration))
+                                .await;
+                        }
+                        // Neither a success, which would also reset the
+                        // breaker's run of real failures, nor a failure. If
+                        // the request was a half-open trial, it gives its
+                        // slot back: nothing else will.
+                        TargetOutcome::NoResult => {
+                            if let Some(ticket) = ctx.half_open_trial.take() {
+                                pool.release_half_open_slot(ticket).await;
+                            }
                         }
                     }
+                    trace!(
+                        correlation_id = %ctx.trace_id,
+                        upstream = %upstream_id,
+                        peer_address = %peer_addr,
+                        outcome = ?outcome,
+                        duration_ms = duration.as_millis(),
+                        status = status,
+                        "Reported result to adaptive load balancer"
+                    );
                 }
                 pool.decrement_active();
-                trace!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %upstream_id,
-                    peer_address = %peer_addr,
-                    outcome = ?outcome,
-                    duration_ms = duration.as_millis(),
-                    status = status,
-                    "Reported result to adaptive load balancer"
-                );
             }
 
             // Track warmth for inference routes (cold model detection)
@@ -4782,7 +4869,8 @@ impl ProxyHttp for ZentinelProxy {
                 method: ctx.method.clone(),
                 path: ctx.path.clone(),
                 query: ctx.query.clone(),
-                protocol: "HTTP/1.1".to_string(),
+                protocol: crate::http_helpers::protocol_label(session.req_header().version)
+                    .to_string(),
                 status,
                 body_bytes: ctx.response_bytes,
                 duration_ms: duration.as_millis() as u64,
@@ -4875,6 +4963,113 @@ enum TargetOutcome {
     NoResult,
 }
 
+/// Why a request that failed is not sent to the upstream again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayRefusal {
+    /// The method is not idempotent, and the route's `retry-policy` does not
+    /// set `retry-non-idempotent`.
+    NonIdempotentMethod,
+    /// The request body was larger than the retry buffer, so it cannot be
+    /// sent a second time.
+    RetryBufferTruncated,
+    /// The request has made as many attempts as the `max-attempts` of its
+    /// route's `retry-policy`.
+    MaxAttempts,
+}
+
+impl ReplayRefusal {
+    /// The fixed value logged, and used as the `reason` label of
+    /// `zentinel_upstream_retries_refused_total`.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NonIdempotentMethod => "non_idempotent_method",
+            Self::RetryBufferTruncated => "retry_buffer_truncated",
+            Self::MaxAttempts => "max_attempts",
+        }
+    }
+}
+
+/// Who decided that a request may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryOrigin {
+    /// `error_while_proxy` did: the error arrived as `ReusedOnly` and
+    /// `decide_reuse` made it `Decided(true)`. The connection failed after the
+    /// request may have been sent, so the upstream may have acted on it. An
+    /// `InvalidH2` error is treated the same although it arrives marked: the
+    /// GOAWAY the `h2` library sends after an invalid frame reaches every
+    /// stream of the connection, so the request may have been processed.
+    DecidedHere,
+    /// The error arrived already `Decided(true)`: Pingora's HTTP/2 client
+    /// marked it (REFUSED_STREAM, a remote GOAWAY with NO_ERROR,
+    /// HTTP_1_1_REQUIRED), or it carries a status that `should_retry_response`
+    /// approved after it checked the method. The method is not checked again.
+    MarkedOnArrival,
+}
+
+impl RetryOrigin {
+    /// Who decided a retry, from the state `error_while_proxy` received the
+    /// error in and its type.
+    fn of(arrived: RetryType, error_type: &ErrorType) -> Self {
+        if arrived == RetryType::Decided(true) && !matches!(error_type, ErrorType::InvalidH2) {
+            Self::MarkedOnArrival
+        } else {
+            Self::DecidedHere
+        }
+    }
+}
+
+/// What decides whether a request that failed after it may have been sent to
+/// the upstream can be sent again.
+struct ReplayCheck<'a> {
+    /// Who decided to send the request again.
+    origin: RetryOrigin,
+    /// The request method, as received.
+    method: &'a str,
+    /// The route's `retry-policy` sets `retry-non-idempotent`.
+    route_allows_non_idempotent: bool,
+    /// The request body was larger than the retry buffer.
+    retry_buffer_truncated: bool,
+    /// Attempts the request has made, the one that just failed included.
+    attempts: u32,
+    /// The `max-attempts` of the route's `retry-policy`, if it has one.
+    max_attempts: Option<u32>,
+}
+
+impl ReplayCheck<'_> {
+    /// Why the request may not be sent again, if it may not.
+    ///
+    /// When the retry was [decided here](RetryOrigin::DecidedHere), a method
+    /// that is not idempotent ([`zentinel_common::types::is_idempotent_method`])
+    /// is replayed only where the route's `retry-policy` says
+    /// `retry-non-idempotent`. When it was
+    /// [marked on arrival](RetryOrigin::MarkedOnArrival), the method is not
+    /// looked at. A request whose body was larger than the retry buffer is
+    /// never replayed, whatever its method or who decided. Nor is a request
+    /// that has made the `max-attempts` of its route's `retry-policy`, whoever
+    /// decided; a route without one sets no limit here.
+    fn refusal(&self) -> Option<ReplayRefusal> {
+        if self.origin == RetryOrigin::DecidedHere
+            && !is_idempotent_method(self.method)
+            && !self.route_allows_non_idempotent
+        {
+            Some(ReplayRefusal::NonIdempotentMethod)
+        } else if self.retry_buffer_truncated {
+            Some(ReplayRefusal::RetryBufferTruncated)
+        } else if attempts_used_up(self.attempts, self.max_attempts) {
+            Some(ReplayRefusal::MaxAttempts)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a request that has made `attempts` attempts, the first one
+/// included, has used up the route's `max-attempts`. A route without a
+/// `retry-policy` has no such limit.
+fn attempts_used_up(attempts: u32, max_attempts: Option<u32>) -> bool {
+    max_attempts.is_some_and(|max| attempts >= max)
+}
+
 /// Whether an error is the upstream's own: its connection, a timeout, a read
 /// or write error. One from the client, or raised by the proxy or a filter,
 /// is not.
@@ -4914,6 +5109,34 @@ fn body_too_large() -> Box<Error> {
     .into_down()
 }
 
+/// Whether a request declares a `Content-Encoding` other than `identity`.
+fn has_content_encoding(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .map(|v| {
+                    v.split(',').map(str::trim).any(|coding| {
+                        !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+                    })
+                })
+                .unwrap_or(true)
+        })
+}
+
+/// A request body in a content coding the proxy does not decode for the
+/// agents, refused because they `fail closed`. Downstream, like
+/// [`body_too_large`]: it is the client's request that is refused.
+fn body_coding_not_decoded() -> Box<Error> {
+    Error::explain(
+        ErrorType::HTTPStatus(415),
+        "Request body content coding is not decoded for inspection",
+    )
+    .into_down()
+}
+
 /// The JSON body `fail_to_proxy` answers with: `{"error":"<code> <reason>",
 /// "trace_id":"..."}`.
 ///
@@ -4947,17 +5170,21 @@ fn client_session(session: &Session) -> Option<String> {
 ///
 /// Compared exactly rather than by prefix, because `application/jsonl` and
 /// `application/json-rpc` both start with `application/json` and are not it.
+///
+/// Read from the header's bytes: a parameter with a byte outside visible
+/// ASCII must not make the media type unreadable, or a listing would be
+/// forwarded unfiltered.
 fn response_mime(resp: &ResponseHeader) -> Option<String> {
     resp.headers
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
+        .map(|v| media_type_essence(v.as_bytes()))
+}
+
+/// The media type of a `Content-Type` value: before any `;`, trimmed and
+/// lowercased.
+fn media_type_essence(value: &[u8]) -> String {
+    let essence = value.split(|&b| b == b';').next().unwrap_or_default();
+    String::from_utf8_lossy(essence.trim_ascii()).to_ascii_lowercase()
 }
 
 impl ZentinelProxy {
@@ -5830,6 +6057,18 @@ impl ZentinelProxy {
     ) -> Result<(), Box<Error>> {
         // Clone the chunk data to avoid borrowing issues when mutating body later
         let chunk_data: Vec<u8> = body.as_ref().map(|b| b.to_vec()).unwrap_or_default();
+        // Chunks cannot be decoded.
+        ctx.body_goes_in_pieces();
+        if ctx.body_not_decoded.is_some() {
+            if !chunk_data.is_empty() {
+                self.apply_body_not_decoded(ctx)?;
+            }
+            if ctx.body_not_decoded_applied {
+                // Allowed (`open`): the agents are sent none of the body,
+                // and the chunk goes on as it is.
+                return Ok(());
+            }
+        }
         let chunk_index = ctx.request_body_chunk_index;
         ctx.request_body_chunk_index += 1;
         ctx.body_bytes_inspected += chunk_data.len() as u64;
@@ -5984,6 +6223,255 @@ impl ZentinelProxy {
         Ok(())
     }
 
+    /// Read the whole request body in `request_filter`, bounded by the
+    /// route's body-size limit (413 above it).
+    ///
+    /// Retry buffering keeps Pingora's body loop running after the body is
+    /// consumed here, so `request_body_filter` can hand it back (see
+    /// `validate_api_request`). `what` names the reader in the log.
+    async fn read_whole_request_body(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        what: &'static str,
+    ) -> Result<Bytes, Box<Error>> {
+        let global_limit = ctx
+            .config
+            .get_or_insert_with(|| self.config_manager.current())
+            .limits
+            .max_body_size_bytes;
+        let limit = ctx.max_body_size(global_limit);
+        session.enable_retry_buffering_with_limit(limit);
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await.map_err(|e| {
+            Error::explain(
+                ErrorType::InternalError,
+                format!("Failed to read body: {e}"),
+            )
+        })? {
+            if body.len() + chunk.len() > limit {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    limit = limit,
+                    "Request body size limit exceeded ({what})"
+                );
+                self.metrics.record_blocked_request("body_size_exceeded");
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(413),
+                    "Request body exceeds the configured limit",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(body))
+    }
+
+    /// The prompt check of an inference route: the `guardrails` block's
+    /// `prompt-injection` entry.
+    ///
+    /// The check is made on the request body, so the whole body is read
+    /// here, before an upstream is chosen, bounded by the route's body-size
+    /// limit (413 above it). It is kept in `validated_request_body`, which
+    /// is how `request_body_filter` hands it back to Pingora, and how API
+    /// schema validation and `request-body-mode "inspect-first"` get the
+    /// body they read next.
+    ///
+    /// A request without a body is not checked, nor is a WebSocket upgrade
+    /// or a proxied MCP tool call. A body the check cannot read content
+    /// from (not JSON, no message text, or a `Content-Encoding`, which is
+    /// not undone here) and a check that fails follow the guardrail's
+    /// `failure-mode`: `open` forwards the request, `closed` refuses it.
+    ///
+    /// Returns `Ok(true)` when the response has been written and the
+    /// request must not be forwarded.
+    async fn check_prompt_guardrail(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        use zentinel_config::GuardrailFailureMode;
+
+        let Some(route_config) = ctx.route_config.clone() else {
+            return Ok(false);
+        };
+        let Some(pi_config) = route_config
+            .inference
+            .as_ref()
+            .and_then(|inference| inference.guardrails.as_ref())
+            .and_then(|guardrails| guardrails.prompt_injection.as_ref())
+            .filter(|pi_config| pi_config.enabled)
+        else {
+            return Ok(false);
+        };
+        // A WebSocket upgrade has no request body to check, and the body of
+        // a proxied MCP tool call has been read already.
+        if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
+            return Ok(false);
+        }
+
+        let body = match &ctx.validated_request_body {
+            Some(body) => body.clone(),
+            None => {
+                self.read_whole_request_body(session, ctx, "prompt check")
+                    .await?
+            }
+        };
+        if body.is_empty() {
+            return Ok(false);
+        }
+        ctx.validated_request_body = Some(body.clone());
+        ctx.guardrails_enabled = true;
+
+        // A body with a `Content-Encoding` is not decompressed here, so it has
+        // no text to check.
+        let content = if has_content_encoding(&session.req_header().headers) {
+            None
+        } else {
+            extract_inference_content(&body)
+        };
+        let result = match content {
+            Some(content) => {
+                self.guardrail_processor
+                    .check_prompt_injection(
+                        pi_config,
+                        &content,
+                        ctx.inference_model.as_deref(),
+                        ctx.route_id.as_deref(),
+                        ctx.agent_correlation_id(),
+                    )
+                    .await
+            }
+            None => {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    failure_mode = ?pi_config.failure_mode,
+                    "No message content to check in the request body"
+                );
+                match pi_config.failure_mode {
+                    GuardrailFailureMode::Open => PromptInjectionResult::Clean,
+                    GuardrailFailureMode::Closed => PromptInjectionResult::Blocked {
+                        status: pi_config.block_status,
+                        message: "Request blocked: its content could not be read for the check"
+                            .to_string(),
+                        detections: vec![],
+                        cause: BlockCause::CheckFailed,
+                    },
+                }
+            }
+        };
+
+        match result {
+            PromptInjectionResult::Blocked {
+                status,
+                message,
+                detections,
+                cause,
+            } => {
+                // Told apart by the cause the check gave, not by what it
+                // listed: an agent may report a detection without listing any.
+                let check_failed = cause == BlockCause::CheckFailed;
+                if check_failed {
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        status = status,
+                        "Prompt check did not complete, blocking request"
+                    );
+                    self.metrics.record_blocked_request("prompt_check_failed");
+                } else {
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        agent_correlation_id = %ctx.agent_correlation_id(),
+                        route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                        detection_count = detections.len(),
+                        "Prompt injection detected, blocking request"
+                    );
+                    self.metrics.record_blocked_request("prompt_injection");
+                }
+
+                // Store detection categories for logging
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+
+                // Audit log the block
+                let audit_entry = AuditLogEntry::new(
+                    &ctx.trace_id,
+                    AuditEventType::Blocked,
+                    &ctx.method,
+                    &ctx.path,
+                    &ctx.client_ip,
+                )
+                .with_route_id(ctx.route_id.as_deref().unwrap_or("unknown"))
+                .with_status_code(status)
+                .with_reason(
+                    if check_failed {
+                        "Prompt check did not complete"
+                    } else {
+                        "Prompt injection detected"
+                    }
+                    .to_string(),
+                );
+                self.log_manager.log_audit(&audit_entry);
+
+                // Send error response
+                // Same JSON as `write_json_error`
+                // without a page for the status.
+                let refusal = handlers::ProxyError {
+                    status,
+                    message: Some(&message),
+                    default_body: bytes::Bytes::from(
+                        serde_json::json!({
+                            "error": "prompt_injection_blocked",
+                            "message": message,
+                        })
+                        .to_string(),
+                    ),
+                    default_content_type: "application/json",
+                    headers: Vec::new(),
+                };
+                self.write_proxy_error(session, ctx, refusal).await?;
+                return Ok(true);
+            }
+            PromptInjectionResult::Detected { detections } => {
+                // Log but allow
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    detection_count = detections.len(),
+                    "Prompt injection detected (logged only)"
+                );
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+            }
+            PromptInjectionResult::Warning { detections } => {
+                // Set flag for response header
+                ctx.guardrail_warning = true;
+                ctx.guardrail_detection_categories =
+                    detections.iter().map(|d| d.category.clone()).collect();
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    "Prompt injection warning set"
+                );
+            }
+            PromptInjectionResult::Clean => {
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    "No prompt injection detected"
+                );
+            }
+            PromptInjectionResult::Error { message } => {
+                // Already logged in processor, just trace here
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    error = %message,
+                    "Prompt injection check error (failure mode applied)"
+                );
+            }
+        }
+        Ok(false)
+    }
+
     /// Send buffered body to agents (buffer mode).
     /// `request-body-mode "inspect-first"` (#608): read the whole request
     /// body in `request_filter` and have the body agents decide on it
@@ -6009,42 +6497,13 @@ impl ZentinelProxy {
             return Ok(());
         }
 
-        // Already read whole for API schema validation, or read now.
+        // Already read whole for the prompt check or API schema validation,
+        // or read now.
         let body = match ctx.validated_request_body.take() {
             Some(body) => body,
             None => {
-                let global_limit = ctx
-                    .config
-                    .get_or_insert_with(|| self.config_manager.current())
-                    .limits
-                    .max_body_size_bytes;
-                let limit = ctx.max_body_size(global_limit);
-                // Retry buffering keeps Pingora's body loop running after the
-                // body is consumed here, so `request_body_filter` can hand it
-                // back (see `validate_api_request`, #531).
-                session.enable_retry_buffering_with_limit(limit);
-                let mut body = Vec::new();
-                while let Some(chunk) = session.read_request_body().await.map_err(|e| {
-                    Error::explain(
-                        ErrorType::InternalError,
-                        format!("Failed to read body: {e}"),
-                    )
-                })? {
-                    if body.len() + chunk.len() > limit {
-                        warn!(
-                            correlation_id = %ctx.trace_id,
-                            limit = limit,
-                            "Request body size limit exceeded (inspect-first)"
-                        );
-                        self.metrics.record_blocked_request("body_size_exceeded");
-                        return Err(Error::explain(
-                            ErrorType::HTTPStatus(413),
-                            "Request body exceeds the configured limit",
-                        ));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Bytes::from(body)
+                self.read_whole_request_body(session, ctx, "inspect-first")
+                    .await?
             }
         };
 
@@ -6096,6 +6555,10 @@ impl ZentinelProxy {
     /// one refuses the request with 413 and an `open` one is skipped, with
     /// a warning and a metric.
     ///
+    /// A content-coded body that decodes to more than `max_inspection_bytes`
+    /// is handled the same way, in every mode that decodes it (buffer,
+    /// `hybrid` within its threshold, `inspect-first`).
+    ///
     /// Before, the agents were sent the buffered start of the body as if it
     /// were the body, and the size check that applies the failure mode saw
     /// only that part's length, so it never found the body over the limit.
@@ -6104,9 +6567,10 @@ impl ZentinelProxy {
         ctx: &mut RequestContext,
         max_inspection_bytes: u64,
     ) -> Result<(), Box<Error>> {
-        // No agent is called, so the request's id, for the logs, is all that
-        // is needed.
-        let correlation_id = zentinel_common::CorrelationId::from_string(&ctx.trace_id);
+        // No agent is called; the id is for the logs, and is the one the
+        // agent calls and refusals of this request are logged with.
+        let correlation_id =
+            zentinel_common::CorrelationId::from_string(ctx.agent_correlation_id());
         let decision = self
             .agent_manager
             .process_request_body_over_inspection_limit(
@@ -6126,11 +6590,63 @@ impl ZentinelProxy {
         )
     }
 
+    /// A request body that is content-coded and is not decoded for the body
+    /// agents (`RequestContext::body_not_decoded`) cannot be inspected as
+    /// sent. Called when the first of its bytes is about to go to them: the
+    /// body agents' filters decide, as for a body that cannot be
+    /// decompressed. `closed` refuses the request with 415, before any of
+    /// the body reaches the upstream. `open` goes on, with a warning and a
+    /// `zentinel_decompression_total` count with the reason `not_decoded`;
+    /// the agents are sent none of the body, as for a body over
+    /// `max-inspection-bytes`, and the caller checks
+    /// `body_not_decoded_applied` to skip them.
+    ///
+    /// Decided once per request.
+    fn apply_body_not_decoded(&self, ctx: &mut RequestContext) -> Result<(), Box<Error>> {
+        if ctx.body_not_decoded_applied {
+            return Ok(());
+        }
+        let Some(undecoded) = ctx.body_not_decoded.clone() else {
+            return Ok(());
+        };
+        ctx.body_not_decoded_applied = true;
+        self.metrics
+            .record_decompression_failure(undecoded.label, "not_decoded");
+
+        if ctx.request_body_agents_fail_closed() {
+            error!(
+                correlation_id = %ctx.trace_id,
+                encoding = %undecoded.declared,
+                "Request body is not decoded for inspection, blocking (fail-closed)"
+            );
+            Err(body_coding_not_decoded())
+        } else {
+            warn!(
+                correlation_id = %ctx.trace_id,
+                encoding = %undecoded.declared,
+                "Request body is not decoded for inspection, not sending it to the agents (fail-open)"
+            );
+            Ok(())
+        }
+    }
+
     async fn send_buffered_body_to_agents(
         &self,
         end_of_stream: bool,
         ctx: &mut RequestContext,
     ) -> Result<(), Box<Error>> {
+        // Only a body that is whole can be decoded. `hybrid` mode sends
+        // what it has buffered when it reaches its threshold, with more to
+        // come: a start that is cut short is not decoded.
+        if !end_of_stream {
+            ctx.body_goes_in_pieces();
+        }
+        if ctx.body_not_decoded.is_some() && !ctx.body_buffer.is_empty() {
+            self.apply_body_not_decoded(ctx)?;
+            // Allowed (`open`): the agents are sent none of it.
+            return Ok(());
+        }
+
         debug!(
             correlation_id = %ctx.trace_id,
             agent_correlation_id = %ctx.agent_correlation_id(),
@@ -6143,7 +6659,7 @@ impl ZentinelProxy {
 
         // Decompress body if enabled and we have a supported encoding
         let body_for_inspection = if ctx.decompression_enabled {
-            if let Some(ref encoding) = ctx.body_content_encoding {
+            if let Some(encoding) = ctx.body_content_encoding {
                 let config = crate::decompression::DecompressionConfig {
                     max_ratio: ctx.max_decompression_ratio,
                     max_output_bytes: ctx.max_decompression_bytes,
@@ -6184,6 +6700,18 @@ impl ZentinelProxy {
                         self.metrics
                             .record_decompression_failure(encoding, failure_reason);
 
+                        // Decoded, the body is longer than
+                        // `max-inspection-bytes`: it is handled as a body
+                        // that is over it as received, whichever mode it
+                        // is held whole in.
+                        if matches!(
+                            e,
+                            crate::decompression::DecompressionError::SizeExceeded { .. }
+                        ) {
+                            let limit = ctx.max_decompression_bytes as u64;
+                            return self.request_body_over_inspection_limit(ctx, limit).await;
+                        }
+
                         // The body cannot be inspected as sent. Decided by
                         // the body agents' filters, else the route, as any
                         // failure on the body is (#597); it used to be the
@@ -6202,13 +6730,15 @@ impl ZentinelProxy {
                                 "Invalid compressed body",
                             ));
                         } else {
+                            // The agents are sent none of the body, as for
+                            // a body over `max-inspection-bytes`.
                             warn!(
                                 correlation_id = %ctx.trace_id,
                                 error = %e,
                                 encoding = %encoding,
-                                "Decompression failed, sending compressed body (fail-open)"
+                                "Decompression failed, not sending the body to the agents (fail-open)"
                             );
-                            ctx.body_buffer.clone()
+                            return Ok(());
                         }
                     }
                 }
@@ -6308,6 +6838,41 @@ impl ZentinelProxy {
         }
 
         Ok(())
+    }
+}
+
+/// Put the request's trace ID in its `X-Correlation-Id` header, replacing
+/// every value the client sent, so agents (and the upstream) see the ID the
+/// proxy logs the request with.
+fn set_correlation_header(req_header: &mut pingora::http::RequestHeader, trace_id: &str) {
+    req_header.insert_header("X-Correlation-Id", trace_id).ok();
+}
+
+#[cfg(test)]
+mod correlation_header_tests {
+    use super::set_correlation_header;
+    use pingora::http::RequestHeader;
+
+    fn values(req: &RequestHeader) -> Vec<&str> {
+        req.headers
+            .get_all("x-correlation-id")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_trace_id_is_the_only_correlation_header() {
+        let mut req = RequestHeader::build("GET", b"/index.html", None).unwrap();
+        set_correlation_header(&mut req, "trace-1");
+        assert_eq!(values(&req), ["trace-1"]);
+
+        // Lines the client sent are replaced, not added to.
+        let mut req = RequestHeader::build("GET", b"/index.html", None).unwrap();
+        req.append_header("X-Correlation-Id", "client-a").unwrap();
+        req.append_header("x-correlation-id", "client-b").unwrap();
+        set_correlation_header(&mut req, "trace-2");
+        assert_eq!(values(&req), ["trace-2"]);
     }
 }
 
@@ -6492,6 +7057,339 @@ mod target_outcome_tests {
 }
 
 #[cfg(test)]
+mod replay_refusal_tests {
+    use super::{attempts_used_up, ReplayCheck, ReplayRefusal, RetryOrigin};
+    use pingora::prelude::{ErrorType, RetryType};
+
+    /// The check for a retry decided in `error_while_proxy`.
+    fn refusal(
+        method: &str,
+        route_allows_non_idempotent: bool,
+        retry_buffer_truncated: bool,
+    ) -> Option<ReplayRefusal> {
+        refusal_for(
+            RetryOrigin::DecidedHere,
+            method,
+            route_allows_non_idempotent,
+            retry_buffer_truncated,
+        )
+    }
+
+    /// The check for an error that arrived already marked retryable.
+    fn marked_refusal(
+        method: &str,
+        route_allows_non_idempotent: bool,
+        retry_buffer_truncated: bool,
+    ) -> Option<ReplayRefusal> {
+        refusal_for(
+            RetryOrigin::MarkedOnArrival,
+            method,
+            route_allows_non_idempotent,
+            retry_buffer_truncated,
+        )
+    }
+
+    fn refusal_for(
+        origin: RetryOrigin,
+        method: &str,
+        route_allows_non_idempotent: bool,
+        retry_buffer_truncated: bool,
+    ) -> Option<ReplayRefusal> {
+        ReplayCheck {
+            origin,
+            method,
+            route_allows_non_idempotent,
+            retry_buffer_truncated,
+            attempts: 1,
+            max_attempts: None,
+        }
+        .refusal()
+    }
+
+    fn refusal_after(attempts: u32, max_attempts: Option<u32>) -> Option<ReplayRefusal> {
+        ReplayCheck {
+            origin: RetryOrigin::DecidedHere,
+            method: "GET",
+            route_allows_non_idempotent: false,
+            retry_buffer_truncated: false,
+            attempts,
+            max_attempts,
+        }
+        .refusal()
+    }
+
+    /// The check for an error that arrived already marked retryable, with the
+    /// route's `max-attempts` set.
+    fn marked_refusal_after(
+        method: &str,
+        retry_buffer_truncated: bool,
+        attempts: u32,
+        max_attempts: Option<u32>,
+    ) -> Option<ReplayRefusal> {
+        ReplayCheck {
+            origin: RetryOrigin::MarkedOnArrival,
+            method,
+            route_allows_non_idempotent: false,
+            retry_buffer_truncated,
+            attempts,
+            max_attempts,
+        }
+        .refusal()
+    }
+
+    const IDEMPOTENT: [&str; 6] = ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"];
+
+    #[test]
+    fn an_idempotent_request_may_be_sent_again() {
+        for method in IDEMPOTENT {
+            assert_eq!(refusal(method, false, false), None, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_is_not_idempotent_is_not_sent_again() {
+        for method in ["POST", "PATCH", "CONNECT"] {
+            assert_eq!(
+                refusal(method, false, false),
+                Some(ReplayRefusal::NonIdempotentMethod),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_method_is_not_idempotent() {
+        assert_eq!(
+            refusal("PURGE", false, false),
+            Some(ReplayRefusal::NonIdempotentMethod)
+        );
+    }
+
+    /// QUERY is not in RFC 9110, although `http::Method::is_idempotent` says
+    /// it is.
+    #[test]
+    fn query_is_not_idempotent() {
+        let method = http::Method::from_bytes(b"QUERY").unwrap();
+        assert_eq!(
+            refusal(method.as_str(), false, false),
+            Some(ReplayRefusal::NonIdempotentMethod)
+        );
+    }
+
+    /// Method names are case-sensitive (RFC 9110 section 9.1).
+    #[test]
+    fn a_method_in_another_case_is_not_idempotent() {
+        for method in ["get", "Get", "put", "delete"] {
+            assert_eq!(
+                refusal(method, false, false),
+                Some(ReplayRefusal::NonIdempotentMethod),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_may_allow_a_request_that_is_not_idempotent_to_be_sent_again() {
+        assert_eq!(refusal("POST", true, false), None);
+    }
+
+    #[test]
+    fn a_request_whose_body_was_truncated_is_not_sent_again_whatever_its_method() {
+        for method in IDEMPOTENT {
+            assert_eq!(
+                refusal(method, false, true),
+                Some(ReplayRefusal::RetryBufferTruncated),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            refusal("POST", true, true),
+            Some(ReplayRefusal::RetryBufferTruncated)
+        );
+    }
+
+    /// An error Pingora's HTTP/2 client marked retryable (REFUSED_STREAM,
+    /// GOAWAY with NO_ERROR): the upstream did not process the request, so
+    /// the method does not matter.
+    #[test]
+    fn the_method_is_not_checked_for_an_error_marked_on_arrival() {
+        for method in ["POST", "PATCH", "QUERY", "PURGE", "get"]
+            .into_iter()
+            .chain(IDEMPOTENT)
+        {
+            assert_eq!(marked_refusal(method, false, false), None, "{method}");
+        }
+    }
+
+    /// Pingora's HTTP/2 client marks an `InvalidH2` error too, but it is the
+    /// GOAWAY(PROTOCOL_ERROR) the `h2` library sends itself, which reaches
+    /// every stream of the connection, the ones the upstream processed
+    /// included. It is checked like a retry decided here.
+    #[test]
+    fn an_invalid_h2_error_is_checked_for_its_method_although_it_arrives_marked() {
+        let origin = RetryOrigin::of(RetryType::Decided(true), &ErrorType::InvalidH2);
+        assert_eq!(origin, RetryOrigin::DecidedHere);
+        assert_eq!(
+            refusal_for(origin, "POST", false, false),
+            Some(ReplayRefusal::NonIdempotentMethod)
+        );
+        assert_eq!(refusal_for(origin, "POST", true, false), None);
+        assert_eq!(refusal_for(origin, "GET", false, false), None);
+        assert_eq!(
+            refusal_for(origin, "GET", false, true),
+            Some(ReplayRefusal::RetryBufferTruncated)
+        );
+    }
+
+    #[test]
+    fn the_origin_of_a_retry_follows_the_state_the_error_arrived_in() {
+        for error_type in [
+            ErrorType::H2Error,
+            ErrorType::H2Downgrade,
+            ErrorType::HTTPStatus(503),
+        ] {
+            assert_eq!(
+                RetryOrigin::of(RetryType::Decided(true), &error_type),
+                RetryOrigin::MarkedOnArrival,
+                "{error_type:?}"
+            );
+        }
+        assert_eq!(
+            RetryOrigin::of(RetryType::ReusedOnly, &ErrorType::ConnectionClosed),
+            RetryOrigin::DecidedHere
+        );
+    }
+
+    #[test]
+    fn a_truncated_body_is_not_sent_again_even_when_marked_on_arrival() {
+        for method in ["POST", "PATCH"].into_iter().chain(IDEMPOTENT) {
+            assert_eq!(
+                marked_refusal(method, false, true),
+                Some(ReplayRefusal::RetryBufferTruncated),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            marked_refusal("POST", true, true),
+            Some(ReplayRefusal::RetryBufferTruncated)
+        );
+    }
+
+    #[test]
+    fn the_method_is_named_first_when_both_apply() {
+        assert_eq!(
+            refusal("POST", false, true),
+            Some(ReplayRefusal::NonIdempotentMethod)
+        );
+    }
+
+    #[test]
+    fn a_request_is_sent_again_while_the_route_has_attempts_left() {
+        assert_eq!(refusal_after(1, Some(3)), None);
+        assert_eq!(refusal_after(2, Some(3)), None);
+    }
+
+    /// `max-attempts` counts the first try, so with 3 the third attempt is
+    /// the last.
+    #[test]
+    fn a_request_is_not_sent_again_once_it_made_the_routes_max_attempts() {
+        assert_eq!(refusal_after(3, Some(3)), Some(ReplayRefusal::MaxAttempts));
+        assert_eq!(refusal_after(1, Some(1)), Some(ReplayRefusal::MaxAttempts));
+    }
+
+    #[test]
+    fn a_route_without_a_retry_policy_sets_no_attempt_limit() {
+        assert_eq!(refusal_after(16, None), None);
+        assert!(!attempts_used_up(u32::MAX, None));
+    }
+
+    #[test]
+    fn the_method_and_the_body_are_named_before_the_attempts() {
+        let check = |method, retry_buffer_truncated| ReplayCheck {
+            origin: RetryOrigin::DecidedHere,
+            method,
+            route_allows_non_idempotent: false,
+            retry_buffer_truncated,
+            attempts: 3,
+            max_attempts: Some(3),
+        };
+        assert_eq!(
+            check("POST", false).refusal(),
+            Some(ReplayRefusal::NonIdempotentMethod)
+        );
+        assert_eq!(
+            check("GET", true).refusal(),
+            Some(ReplayRefusal::RetryBufferTruncated)
+        );
+        assert_eq!(
+            check("GET", false).refusal(),
+            Some(ReplayRefusal::MaxAttempts)
+        );
+    }
+
+    /// An error Pingora's HTTP/2 client marked retryable is not looked at for
+    /// its method, but it is one more attempt: the route's `max-attempts`
+    /// stops it like any other retry.
+    #[test]
+    fn an_error_marked_on_arrival_is_sent_again_while_the_route_has_attempts_left() {
+        for method in ["POST", "PATCH", "GET"] {
+            assert_eq!(
+                marked_refusal_after(method, false, 1, Some(3)),
+                None,
+                "{method}"
+            );
+            assert_eq!(
+                marked_refusal_after(method, false, 2, Some(3)),
+                None,
+                "{method}"
+            );
+            assert_eq!(
+                marked_refusal_after(method, false, 16, None),
+                None,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_marked_on_arrival_is_not_sent_again_once_the_route_max_attempts_is_made() {
+        for method in ["POST", "PATCH", "GET"] {
+            assert_eq!(
+                marked_refusal_after(method, false, 3, Some(3)),
+                Some(ReplayRefusal::MaxAttempts),
+                "{method}"
+            );
+            assert_eq!(
+                marked_refusal_after(method, false, 1, Some(1)),
+                Some(ReplayRefusal::MaxAttempts),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_body_is_named_before_the_attempts_for_an_error_marked_on_arrival() {
+        assert_eq!(
+            marked_refusal_after("POST", true, 3, Some(3)),
+            Some(ReplayRefusal::RetryBufferTruncated)
+        );
+    }
+
+    #[test]
+    fn the_reasons_are_fixed_values() {
+        assert_eq!(
+            ReplayRefusal::NonIdempotentMethod.as_str(),
+            "non_idempotent_method"
+        );
+        assert_eq!(
+            ReplayRefusal::RetryBufferTruncated.as_str(),
+            "retry_buffer_truncated"
+        );
+        assert_eq!(ReplayRefusal::MaxAttempts.as_str(), "max_attempts");
+    }
+}
+
+#[cfg(test)]
 mod proxy_error_body_tests {
     use super::proxy_error_body;
 
@@ -6545,5 +7443,36 @@ mod selection_context_tests {
         );
         assert_eq!(sel.headers.get("x-tenant").map(String::as_str), Some("t1"));
         assert_eq!(sel.path, "/x");
+    }
+}
+
+#[cfg(test)]
+mod media_type_essence_tests {
+    use super::media_type_essence;
+
+    #[test]
+    fn readable_values_are_read_as_before() {
+        for (value, essence) in [
+            ("application/json", "application/json"),
+            ("Application/JSON; charset=utf-8", "application/json"),
+            (" text/event-stream ;x=y", "text/event-stream"),
+            ("", ""),
+        ] {
+            let before = value.split(';').next().unwrap().trim().to_ascii_lowercase();
+            assert_eq!(before, essence);
+            assert_eq!(media_type_essence(value.as_bytes()), essence, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_parameter_does_not_hide_the_media_type() {
+        assert_eq!(
+            media_type_essence(b"application/json; x=\xff"),
+            "application/json"
+        );
+        assert_eq!(
+            media_type_essence(b"TEXT/EVENT-STREAM;charset=caf\xc3\xa9"),
+            "text/event-stream"
+        );
     }
 }

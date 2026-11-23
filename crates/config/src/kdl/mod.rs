@@ -17,19 +17,26 @@ mod duplicate_nodes_tests;
 pub(crate) mod error_pages;
 pub(crate) mod filters;
 mod helpers;
+#[cfg(test)]
+mod int_range_tests;
 pub(crate) mod namespace;
 mod retrypolicy_helper;
 pub(crate) mod routes;
 pub(crate) mod server;
 pub(crate) mod upstreams;
+#[cfg(test)]
+mod wrong_type_tests;
 
 use tracing::{debug, trace, warn};
 
 // Re-export commonly used items
+use helpers::{
+    get_arg_string, get_float_entry, get_u32_entry, get_u8_entry, get_unique, get_unique_child,
+    get_usize_entry, node_bool, node_int_as, property_string, string_args,
+};
 pub use helpers::{
     get_bool_entry, get_first_arg_string, get_int_entry, get_string_entry, offset_to_line_col,
 };
-use helpers::{get_unique, get_unique_child};
 
 pub use filters::parse_filter_definitions;
 pub use routes::parse_routes;
@@ -56,10 +63,14 @@ use crate::{AgentConfig, Config, CURRENT_SCHEMA_VERSION};
 /// # Errors
 ///
 /// A [`DuplicateNode`](helpers::DuplicateNode) when a block that is read once
-/// is written twice, with where in the document it is, and any error the
-/// parsers raise for a block or value they cannot use.
+/// is written twice, a [`WrongValueType`](helpers::WrongValueType) when a
+/// setting has a value of a type it does not take, an
+/// [`IntegerOutOfRange`](helpers::IntegerOutOfRange) when an integer is outside
+/// the range of the type the setting is stored in, each with where in the
+/// document it is, and any error the parsers raise for a block or value they
+/// cannot use.
 pub fn parse_kdl_document(doc: kdl::KdlDocument) -> Result<Config> {
-    parse_document(&doc).map_err(|error| helpers::locate_duplicate(error, &doc))
+    parse_document(&doc).map_err(|error| helpers::locate_error(error, &doc))
 }
 
 fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
@@ -85,7 +96,7 @@ fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
 
         match node_name {
             "schema-version" | "version" => {
-                schema_version = get_first_arg_string(node);
+                schema_version = get_arg_string(node)?;
                 trace!(version = ?schema_version, "Parsed schema version");
             }
             // Accept both "system" (preferred) and "server" (deprecated)
@@ -442,19 +453,19 @@ fn kdl_to_json(node: &kdl::KdlNode) -> Result<serde_json::Value> {
             let name = child.name().value().to_string();
 
             // Collect arguments (unnamed entries)
-            let args: Vec<serde_json::Value> = child
-                .entries()
-                .iter()
-                .filter(|e| e.name().is_none())
-                .filter_map(|e| kdl_value_to_json(e.value()))
-                .collect();
+            let mut args: Vec<serde_json::Value> = Vec::new();
+            for entry in child.entries().iter().filter(|e| e.name().is_none()) {
+                args.extend(kdl_value_to_json(child, &name, entry.value())?);
+            }
 
             // Collect named entries as properties
             let mut child_obj = serde_json::Map::new();
             for entry in child.entries().iter().filter(|e| e.name().is_some()) {
-                if let Some(name) = entry.name() {
-                    if let Some(value) = kdl_value_to_json(entry.value()) {
-                        child_obj.insert(name.value().to_string(), value);
+                if let Some(entry_name) = entry.name() {
+                    if let Some(value) =
+                        kdl_value_to_json(child, entry_name.value(), entry.value())?
+                    {
+                        child_obj.insert(entry_name.value().to_string(), value);
                     }
                 }
             }
@@ -494,12 +505,38 @@ fn kdl_to_json(node: &kdl::KdlNode) -> Result<serde_json::Value> {
     Ok(serde_json::Value::Object(obj))
 }
 
-/// Convert a single KDL value to JSON
-fn kdl_value_to_json(value: &kdl::KdlValue) -> Option<serde_json::Value> {
-    if let Some(s) = value.as_string() {
+/// Convert a single KDL value, written as `name` on `node`, to JSON
+///
+/// An integer is a JSON number when it is from `i64::MIN` to `u64::MAX`, which
+/// is what `serde_json` holds; a value outside that range used to be cut down to
+/// its low 64 bits.
+///
+/// # Errors
+///
+/// [`IntegerOutOfRange`](helpers::IntegerOutOfRange) for an integer outside that
+/// range.
+fn kdl_value_to_json(
+    node: &kdl::KdlNode,
+    name: &str,
+    value: &kdl::KdlValue,
+) -> Result<Option<serde_json::Value>> {
+    Ok(if let Some(s) = value.as_string() {
         Some(serde_json::Value::String(s.to_string()))
     } else if let Some(n) = value.as_integer() {
-        Some(serde_json::Value::Number((n as i64).into()))
+        let number = match (i64::try_from(n), u64::try_from(n)) {
+            (Ok(signed), _) => serde_json::Number::from(signed),
+            (_, Ok(unsigned)) => serde_json::Number::from(unsigned),
+            _ => {
+                return Err(helpers::out_of_range(
+                    node,
+                    name,
+                    n,
+                    i128::from(i64::MIN),
+                    i128::from(u64::MAX),
+                ))
+            }
+        };
+        Some(serde_json::Value::Number(number))
     } else if let Some(f) = value.as_float() {
         serde_json::Number::from_f64(f).map(serde_json::Value::Number)
     } else if let Some(b) = value.as_bool() {
@@ -508,7 +545,7 @@ fn kdl_value_to_json(value: &kdl::KdlValue) -> Option<serde_json::Value> {
         Some(serde_json::Value::Null)
     } else {
         None
-    }
+    })
 }
 
 /// Parse a single agent configuration
@@ -523,8 +560,8 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
     // used, where it silently produced `Custom(<id>)` instead of the declared
     // type. Both are accepted here for the same reason `unix-socket` accepts a
     // child `path` or a bare argument.
-    let declared_type = match node.get("type").and_then(|v| v.as_string()) {
-        Some(t) => Some(t.to_string()),
+    let declared_type = match property_string(node, "type")? {
+        Some(t) => Some(t),
         None => get_string_entry(node, "type")?,
     };
     let agent_type = match declared_type {
@@ -591,69 +628,57 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
                 transport = Some(AgentTransport::Http { url, tls });
             }
             "timeout-ms" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        timeout_ms = v as u64;
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    timeout_ms = v;
                 }
             }
             "connect-timeout-ms" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        connect_timeout_ms = Some(v.clamp(0, u64::MAX as i128) as u64);
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    connect_timeout_ms = Some(v);
                 }
             }
             "failure-mode" => {
-                if let Some(mode) = get_first_arg_string(child) {
+                if let Some(mode) = get_arg_string(child)? {
                     failure_mode = parse_agent_failure_mode(&mode)?;
                 }
             }
             "events" => {
                 // Parse events from arguments
-                for entry in child.entries() {
-                    if let Some(event_str) = entry.value().as_string() {
-                        let event = match event_str {
-                            "request_headers" | "request-headers" => AgentEvent::RequestHeaders,
-                            "request_body" | "request-body" => AgentEvent::RequestBody,
-                            "response_headers" | "response-headers" => AgentEvent::ResponseHeaders,
-                            "response_body" | "response-body" => AgentEvent::ResponseBody,
-                            "log" | "request_complete" | "request-complete" => AgentEvent::Log,
-                            "websocket_frame" | "websocket-frame" | "web_socket_frame"
-                            | "web-socket-frame" => AgentEvent::WebSocketFrame,
-                            "guardrail" => AgentEvent::Guardrail,
-                            other => {
-                                return Err(anyhow::anyhow!("Unknown agent event: '{}'", other))
-                            }
-                        };
-                        events.push(event);
-                    }
+                for event_str in string_args(child)? {
+                    let event = match event_str.as_str() {
+                        "request_headers" | "request-headers" => AgentEvent::RequestHeaders,
+                        "request_body" | "request-body" => AgentEvent::RequestBody,
+                        "response_headers" | "response-headers" => AgentEvent::ResponseHeaders,
+                        "response_body" | "response-body" => AgentEvent::ResponseBody,
+                        "log" | "request_complete" | "request-complete" => AgentEvent::Log,
+                        "websocket_frame" | "websocket-frame" | "web_socket_frame"
+                        | "web-socket-frame" => AgentEvent::WebSocketFrame,
+                        "guardrail" => AgentEvent::Guardrail,
+                        other => return Err(anyhow::anyhow!("Unknown agent event: '{}'", other)),
+                    };
+                    events.push(event);
                 }
             }
             "circuit-breaker" => {
                 circuit_breaker = Some(parse_circuit_breaker_faildefault(child)?);
             }
             "max-request-body-bytes" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        max_request_body_bytes = Some(v as usize);
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    max_request_body_bytes = Some(v);
                 }
             }
             "max-response-body-bytes" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        max_response_body_bytes = Some(v as usize);
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    max_response_body_bytes = Some(v);
                 }
             }
             "request-body-mode" => {
-                if let Some(mode) = get_first_arg_string(child) {
+                if let Some(mode) = get_arg_string(child)? {
                     request_body_mode = parse_body_streaming_mode(&mode, &id)?;
                 }
             }
             "response-body-mode" => {
-                if let Some(mode) = get_first_arg_string(child) {
+                if let Some(mode) = get_arg_string(child)? {
                     response_body_mode = parse_body_streaming_mode(&mode, &id)?;
                     if response_body_mode == BodyStreamingMode::InspectFirst {
                         return Err(anyhow::anyhow!(
@@ -666,20 +691,16 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
                 }
             }
             "chunk-timeout-ms" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        chunk_timeout_ms = v as u64;
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    chunk_timeout_ms = v;
                 }
             }
             "config" => {
                 config = Some(kdl_to_json(child)?);
             }
             "max-concurrent-calls" => {
-                if let Some(entry) = child.entries().first() {
-                    if let Some(v) = entry.value().as_integer() {
-                        max_concurrent_calls = v as usize;
-                    }
+                if let Some(v) = node_int_as(child)? {
+                    max_concurrent_calls = v;
                 }
             }
             "protocol-version" => {
@@ -793,28 +814,29 @@ fn collect_agent_tls(
             }
             "tls-insecure" => {
                 *has_tls = true;
-                *insecure_skip_verify = child
-                    .entries()
-                    .iter()
-                    .find(|e| e.name().is_none())
-                    .and_then(|e| e.value().as_bool())
-                    .unwrap_or(true);
+                // A bare `tls-insecure` means #true. An argument has to be a
+                // boolean: `tls-insecure "false"` used to read as #true.
+                *insecure_skip_verify = if child.entries().is_empty() {
+                    true
+                } else {
+                    node_bool(child)?.unwrap_or(true)
+                };
             }
             "ca-cert" => {
                 *has_tls = true;
-                if let Some(path) = get_first_arg_string(child) {
+                if let Some(path) = get_arg_string(child)? {
                     *ca_cert = Some(PathBuf::from(path));
                 }
             }
             "client-cert" => {
                 *has_tls = true;
-                if let Some(path) = get_first_arg_string(child) {
+                if let Some(path) = get_arg_string(child)? {
                     *client_cert = Some(PathBuf::from(path));
                 }
             }
             "client-key" => {
                 *has_tls = true;
-                if let Some(path) = get_first_arg_string(child) {
+                if let Some(path) = get_arg_string(child)? {
                     *client_key = Some(PathBuf::from(path));
                 }
             }
@@ -888,8 +910,9 @@ fn parse_agent_tls(node: &kdl::KdlNode) -> Result<Option<AgentTlsConfig>> {
 ///         inspect-response-body false
 ///         max-inspection-bytes 1048576
 ///         content-types "application/json" "application/xml"
-///         decompress false
+///         decompress true
 ///         max-decompression-ratio 100.0
+///         inspect-untyped-bodies true
 ///     }
 /// }
 /// ```
@@ -982,9 +1005,7 @@ fn parse_waf_ruleset(node: &kdl::KdlNode) -> Result<crate::waf::WafRuleset> {
 
     let custom_rules_dir = get_string_entry(node, "custom-rules-dir")?.map(PathBuf::from);
 
-    let paranoia_level = get_int_entry(node, "paranoia-level")?
-        .map(|v| v as u8)
-        .unwrap_or(1);
+    let paranoia_level = get_u8_entry(node, "paranoia-level")?.unwrap_or(1);
 
     // Validate paranoia level (1-4)
     if !(1..=4).contains(&paranoia_level) {
@@ -994,9 +1015,7 @@ fn parse_waf_ruleset(node: &kdl::KdlNode) -> Result<crate::waf::WafRuleset> {
         ));
     }
 
-    let anomaly_threshold = get_int_entry(node, "anomaly-threshold")?
-        .map(|v| v as u32)
-        .unwrap_or(5);
+    let anomaly_threshold = get_u32_entry(node, "anomaly-threshold")?.unwrap_or(5);
 
     // Parse exclusions.
     //
@@ -1044,26 +1063,13 @@ fn parse_rule_exclusion(node: &kdl::KdlNode) -> Result<crate::waf::RuleExclusion
     // Try getting from "rule-ids" child node first
     if let Some(children) = node.children() {
         if let Some(ids_node) = get_unique(children, "rule-ids")? {
-            for entry in ids_node.entries() {
-                if let Some(id) = entry.value().as_string() {
-                    rule_ids.push(id.to_string());
-                }
-            }
+            rule_ids.extend(string_args(ids_node)?);
         }
     }
 
     // Also try getting from entries on the exclusion node itself
-    for entry in node.entries() {
-        if let Some(name) = entry.name() {
-            if name.value() == "rule-ids" {
-                // Skip, handled above
-                continue;
-            }
-        } else if let Some(id) = entry.value().as_string() {
-            // Positional argument - this is a rule ID
-            rule_ids.push(id.to_string());
-        }
-    }
+    // The positional arguments of the exclusion node are rule IDs too.
+    rule_ids.extend(string_args(node)?);
 
     // Parse scope.
     //
@@ -1071,10 +1077,10 @@ fn parse_rule_exclusion(node: &kdl::KdlNode) -> Result<crate::waf::RuleExclusion
     // `scope "path" "/x"`, which is what config/zentinel.kdl uses and the more
     // natural KDL of the two. Only the first was implemented, which nobody
     // noticed while exclusions were being discarded wholesale.
-    let scope_argument = get_unique_child(node, "scope")?
-        .and_then(|n| n.entries().get(1))
-        .and_then(|e| e.value().as_string())
-        .map(str::to_string);
+    let scope_argument = match get_unique_child(node, "scope")? {
+        Some(n) => helpers::string_arg_at(n, 1)?,
+        None => None,
+    };
 
     let scope = if let Some(scope_str) = get_string_entry(node, "scope")? {
         match (scope_str.to_lowercase().as_str(), scope_argument) {
@@ -1121,23 +1127,22 @@ fn parse_body_inspection_policy(node: &kdl::KdlNode) -> Result<crate::waf::BodyI
 
     let inspect_request_body = get_bool_entry(node, "inspect-request-body")?.unwrap_or(true);
     let inspect_response_body = get_bool_entry(node, "inspect-response-body")?.unwrap_or(false);
-    let max_inspection_bytes = get_int_entry(node, "max-inspection-bytes")?
-        .map(|v| v as usize)
-        .unwrap_or(1024 * 1024); // 1MB default
-    let decompress = get_bool_entry(node, "decompress")?.unwrap_or(false);
-    let max_decompression_ratio = get_int_entry(node, "max-decompression-ratio")?
+    let max_inspection_bytes = get_usize_entry(node, "max-inspection-bytes")?
+        .unwrap_or(crate::waf::DEFAULT_MAX_INSPECTION_BYTES);
+    let decompress = get_bool_entry(node, "decompress")?.unwrap_or(crate::waf::DEFAULT_DECOMPRESS);
+    // A ratio, so a fractional value is a number too: the shipped config
+    // writes `max-decompression-ratio 100.0`, which was never read.
+    let max_decompression_ratio = get_float_entry(node, "max-decompression-ratio")?
         .map(|v| v as f32)
         .unwrap_or(100.0);
+    let inspect_untyped_bodies = get_bool_entry(node, "inspect-untyped-bodies")?
+        .unwrap_or(crate::waf::DEFAULT_INSPECT_UNTYPED_BODIES);
 
     // Parse content types
     let mut content_types = Vec::new();
     if let Some(children) = node.children() {
         if let Some(ct_node) = get_unique(children, "content-types")? {
-            for entry in ct_node.entries() {
-                if let Some(ct) = entry.value().as_string() {
-                    content_types.push(ct.to_string());
-                }
-            }
+            content_types.extend(string_args(ct_node)?);
         }
     }
 
@@ -1159,6 +1164,7 @@ fn parse_body_inspection_policy(node: &kdl::KdlNode) -> Result<crate::waf::BodyI
         content_types,
         decompress,
         max_decompression_ratio,
+        inspect_untyped_bodies,
     })
 }
 
@@ -1196,9 +1202,7 @@ const CONCURRENCY_LIMIT_KEYS: &[&str] = &[
 
 /// A concurrency limit's value: `None` (unlimited) when absent or `0`.
 fn concurrency_limit(node: &kdl::KdlNode, key: &str) -> Result<Option<usize>> {
-    Ok(get_int_entry(node, key)?
-        .filter(|v| *v != 0)
-        .map(|v| v as usize))
+    Ok(get_usize_entry(node, key)?.filter(|v| *v != 0))
 }
 
 /// Settings in a `limits` block that are read but not applied.
@@ -1259,14 +1263,14 @@ pub fn parse_scope_limits_config(node: &kdl::KdlNode, kind: &str, id: &str) -> R
 
 /// Apply the keys a `limits` block writes on top of `limits`.
 fn parse_limits_onto(node: &kdl::KdlNode, mut limits: Limits) -> Result<Limits> {
-    if let Some(v) = get_int_entry(node, "max-header-size")? {
-        limits.max_header_size_bytes = v as usize;
+    if let Some(v) = get_usize_entry(node, "max-header-size")? {
+        limits.max_header_size_bytes = v;
     }
-    if let Some(v) = get_int_entry(node, "max-header-count")? {
-        limits.max_header_count = v as usize;
+    if let Some(v) = get_usize_entry(node, "max-header-count")? {
+        limits.max_header_count = v;
     }
-    if let Some(v) = get_int_entry(node, "max-body-size")? {
-        limits.max_body_size_bytes = v as usize;
+    if let Some(v) = get_usize_entry(node, "max-body-size")? {
+        limits.max_body_size_bytes = v;
         // The body buffer cannot exceed the body it buffers, and validation
         // rejects a config where it does. A single-file config has no key for
         // the buffer, so with its 1 MiB default any `max-body-size` below
@@ -1331,26 +1335,26 @@ pub fn parse_cache_config(node: &kdl::KdlNode) -> Result<CacheStorageConfig> {
     // Parse size limits. `max-size-bytes` is the spelling the field and much
     // of the documentation use; it was ignored until #553.
     if let Some(v) = cache_entry_with_alias(node, CACHE_KEY_ALIASES[0])? {
-        config.max_size_bytes = v as usize;
+        config.max_size_bytes = v;
     }
-    if let Some(v) = get_int_entry(node, "eviction-limit")? {
-        config.eviction_limit_bytes = Some(v as usize);
+    if let Some(v) = get_usize_entry(node, "eviction-limit")? {
+        config.eviction_limit_bytes = Some(v);
     }
 
     // Parse lock timeout, in seconds under either spelling.
     if let Some(v) = cache_entry_with_alias(node, CACHE_KEY_ALIASES[1])? {
-        config.lock_timeout_secs = v as u64;
+        config.lock_timeout_secs = v;
     }
 
     // Parse disk options
     if let Some(path) = get_string_entry(node, "disk-path")? {
         config.disk_path = Some(std::path::PathBuf::from(path));
     }
-    if let Some(v) = get_int_entry(node, "disk-shards")? {
-        config.disk_shards = v as u32;
+    if let Some(v) = get_u32_entry(node, "disk-shards")? {
+        config.disk_shards = v;
     }
-    if let Some(v) = get_int_entry(node, "disk-max-size")? {
-        config.disk_max_size_bytes = Some(v as usize);
+    if let Some(v) = get_usize_entry(node, "disk-max-size")? {
+        config.disk_max_size_bytes = Some(v);
     }
 
     // Parse status-header flag (Cache-Status response header, RFC 9211)
@@ -1388,11 +1392,11 @@ pub(crate) const CACHE_KEY_ALIASES: [(&str, &str); 2] = [
 ///
 /// The original name wins when both are written, which is what configs
 /// carrying both have been running on.
-fn cache_entry_with_alias(
+fn cache_entry_with_alias<T: helpers::IntSetting>(
     node: &kdl::KdlNode,
     (name, alias): (&str, &str),
-) -> Result<Option<i128>> {
-    helpers::get_int_entry_or(node, name, alias)
+) -> Result<Option<T>> {
+    helpers::get_int_entry_or_as(node, name, alias)
 }
 
 /// Settings of a top-level `cache` block written under both spellings, of
@@ -1448,11 +1452,11 @@ pub fn parse_rate_limits_config(node: &kdl::KdlNode) -> Result<GlobalRateLimitCo
     let mut config = GlobalRateLimitConfig::default();
 
     // Parse direct properties
-    if let Some(v) = get_int_entry(node, "default-rps")? {
-        config.default_rps = Some(v as u32);
+    if let Some(v) = get_u32_entry(node, "default-rps")? {
+        config.default_rps = Some(v);
     }
-    if let Some(v) = get_int_entry(node, "default-burst")? {
-        config.default_burst = Some(v as u32);
+    if let Some(v) = get_u32_entry(node, "default-burst")? {
+        config.default_burst = Some(v);
     }
     if let Some(key) = get_string_entry(node, "key")? {
         config.key = parse_rate_limit_key(&key)?;
@@ -1468,11 +1472,10 @@ pub fn parse_rate_limits_config(node: &kdl::KdlNode) -> Result<GlobalRateLimitCo
 
 /// Parse a global limit configuration block
 fn parse_global_limit_config(node: &kdl::KdlNode) -> Result<GlobalLimitConfig> {
-    let max_rps = get_int_entry(node, "max-rps")?
-        .ok_or_else(|| anyhow::anyhow!("global rate limit requires 'max-rps'"))?
-        as u32;
+    let max_rps = get_u32_entry(node, "max-rps")?
+        .ok_or_else(|| anyhow::anyhow!("global rate limit requires 'max-rps'"))?;
 
-    let burst = get_int_entry(node, "burst")?.unwrap_or(10) as u32;
+    let burst = get_u32_entry(node, "burst")?.unwrap_or(10);
 
     let key = if let Some(key_str) = get_string_entry(node, "key")? {
         parse_rate_limit_key(&key_str)?
@@ -1557,6 +1560,27 @@ pub(crate) const RECOGNIZED_ACCESS_LOG_KEYS: &[&str] = &[
     "format",
     "buffer-size",
     "include-trace-id",
+    "fields",
+];
+
+/// Settings `parse_access_log_fields` reads: one for each field of
+/// `AccessLogFields`, spelled in kebab-case.
+pub(crate) const RECOGNIZED_ACCESS_LOG_FIELD_KEYS: &[&str] = &[
+    "timestamp",
+    "trace-id",
+    "method",
+    "path",
+    "query",
+    "status",
+    "latency-ms",
+    "body-bytes-sent",
+    "upstream-addr",
+    "connection-reused",
+    "rate-limit-hit",
+    "geo-country",
+    "user-agent",
+    "referer",
+    "client-ip",
 ];
 
 /// Settings `parse_error_log_config` reads.
@@ -1679,18 +1703,106 @@ fn parse_access_log_config(node: &kdl::KdlNode) -> Result<crate::observability::
     if let Some(format) = get_string_entry(node, "format")? {
         config.format = format;
     }
-    // `include-trace-id` selects the trace id field in the access log line.
-    // The field list itself has no KDL syntax, so this is the only way to reach
-    // it -- and it was previously read by nothing at all.
-    if let Some(include_trace_id) = get_bool_entry(node, "include-trace-id")? {
+    // `include-trace-id` is the older, single setting for the `trace-id` field
+    // that `fields` (below) sets with the others; it was previously read by
+    // nothing at all.
+    let include_trace_id = get_bool_entry(node, "include-trace-id")?;
+    if let Some(include_trace_id) = include_trace_id {
         config.include_trace_id = include_trace_id;
         config.fields.trace_id = include_trace_id;
     }
-    if let Some(buffer_size) = get_int_entry(node, "buffer-size")? {
-        config.buffer_size = buffer_size as usize;
+    if let Some(buffer_size) = get_usize_entry(node, "buffer-size")? {
+        config.buffer_size = buffer_size;
+    }
+    if let Some(fields) = get_unique_child(node, "fields")? {
+        parse_access_log_fields(fields, include_trace_id, &mut config.fields)?;
+        config.include_trace_id = config.fields.trace_id;
     }
 
     Ok(config)
+}
+
+/// Read an `access-log` block's `fields` block onto `fields`.
+///
+/// Each key is one field of the access log entry and takes `#true` or
+/// `#false` as its argument; a key that is not written keeps its value. A key
+/// that is not a field is left to the unknown-key check, which reports it.
+///
+/// What is not understood is an error rather than a fallback: `query "no"`
+/// would otherwise leave the query string in the log under a config that reads
+/// as if it were off. That covers a `fields` that is not a block
+/// (`fields #false`), a value that is not a boolean, a value given as a
+/// property (`query x=#false`), a key written twice (a
+/// [`DuplicateNode`](helpers::DuplicateNode)), and a `trace-id` that disagrees
+/// with an `include-trace-id` written beside `fields`, since both set the same
+/// field.
+fn parse_access_log_fields(
+    node: &kdl::KdlNode,
+    include_trace_id: Option<bool>,
+    fields: &mut crate::observability::AccessLogFields,
+) -> Result<()> {
+    fn setting(on: bool) -> &'static str {
+        if on {
+            "#true"
+        } else {
+            "#false"
+        }
+    }
+
+    if !node.entries().is_empty() {
+        anyhow::bail!(
+            "access-log: 'fields' takes a block of settings, as in 'fields {{ query #false }}'"
+        );
+    }
+    let Some(children) = node.children() else {
+        return Ok(());
+    };
+    // Each key sets one field, and a repeat would keep the last.
+    helpers::reject_repeated_names(children)?;
+    for child in children.nodes() {
+        let key = child.name().value();
+        let field = match key {
+            "timestamp" => &mut fields.timestamp,
+            "trace-id" => &mut fields.trace_id,
+            "method" => &mut fields.method,
+            "path" => &mut fields.path,
+            "query" => &mut fields.query,
+            "status" => &mut fields.status,
+            "latency-ms" => &mut fields.latency_ms,
+            "body-bytes-sent" => &mut fields.body_bytes_sent,
+            "upstream-addr" => &mut fields.upstream_addr,
+            "connection-reused" => &mut fields.connection_reused,
+            "rate-limit-hit" => &mut fields.rate_limit_hit,
+            "geo-country" => &mut fields.geo_country,
+            "user-agent" => &mut fields.user_agent,
+            "referer" => &mut fields.referer,
+            "client-ip" => &mut fields.client_ip,
+            _ => continue,
+        };
+        // The argument only: `query x=#false` has no argument.
+        let value = child
+            .entries()
+            .iter()
+            .find(|entry| entry.name().is_none())
+            .and_then(|entry| entry.value().as_bool())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "access-log fields: '{key}' must be #true or #false, as in '{key} #false'"
+                )
+            })?;
+        if key == "trace-id" {
+            if let Some(include) = include_trace_id.filter(|include| *include != value) {
+                anyhow::bail!(
+                    "access-log: 'include-trace-id {}' and 'fields {{ trace-id {} }}' set the \
+                     same field to different values; write one of them",
+                    setting(include),
+                    setting(value)
+                );
+            }
+        }
+        *field = value;
+    }
+    Ok(())
 }
 
 /// Parse error log configuration
@@ -1709,8 +1821,8 @@ fn parse_error_log_config(node: &kdl::KdlNode) -> Result<crate::observability::E
     if let Some(level) = get_string_entry(node, "level")? {
         config.level = level;
     }
-    if let Some(buffer_size) = get_int_entry(node, "buffer-size")? {
-        config.buffer_size = buffer_size as usize;
+    if let Some(buffer_size) = get_usize_entry(node, "buffer-size")? {
+        config.buffer_size = buffer_size;
     }
 
     Ok(config)
@@ -1729,8 +1841,8 @@ fn parse_audit_log_config(node: &kdl::KdlNode) -> Result<crate::observability::A
     if let Some(file) = get_string_entry(node, "file")? {
         config.file = PathBuf::from(file);
     }
-    if let Some(buffer_size) = get_int_entry(node, "buffer-size")? {
-        config.buffer_size = buffer_size as usize;
+    if let Some(buffer_size) = get_usize_entry(node, "buffer-size")? {
+        config.buffer_size = buffer_size;
     }
     if let Some(log_blocked) = get_bool_entry(node, "log-blocked")? {
         config.log_blocked = log_blocked;
@@ -1781,7 +1893,6 @@ fn parse_metrics_config(node: &kdl::KdlNode) -> Result<crate::observability::Met
 /// ```
 fn parse_tracing_config(node: &kdl::KdlNode) -> Result<crate::observability::TracingConfig> {
     use crate::observability::TracingConfig;
-    use helpers::get_float_entry;
 
     let backend = parse_tracing_backend(node)?;
 
@@ -1939,9 +2050,8 @@ mod tests {
         );
     }
 
-    /// `include-trace-id` selects the trace id field in the access log line.
-    /// The field list has no KDL syntax of its own, so this is the only way to
-    /// reach it.
+    /// `include-trace-id` is the older, single setting for the `trace-id`
+    /// field that `fields` sets with the others.
     #[test]
     fn access_log_include_trace_id_is_read() {
         fn access_log_of(body: &str) -> crate::observability::AccessLogConfig {
@@ -1990,6 +2100,177 @@ mod tests {
         let off = access_log_of(r#"include-trace-id #false"#);
         assert!(!off.include_trace_id);
         assert!(!off.fields.trace_id);
+    }
+
+    /// The config with `body` as the contents of its `access-log` block.
+    fn access_log_result(body: &str) -> anyhow::Result<crate::observability::AccessLogConfig> {
+        let kdl = format!(
+            r#"
+            schema-version "1.0"
+            system {{
+                worker-threads 1
+            }}
+            listeners {{
+                listener "l" {{
+                    address "127.0.0.1:8080"
+                }}
+            }}
+            routes {{
+                route "r" {{
+                    matches {{
+                        path "/"
+                    }}
+                    service-type "builtin"
+                    builtin-handler "health"
+                }}
+            }}
+            observability {{
+                logging {{
+                    access-log {{
+                        enabled #true
+                        {body}
+                    }}
+                }}
+            }}
+            "#
+        );
+        crate::Config::from_kdl(&kdl).map(|config| {
+            config
+                .observability
+                .logging
+                .access_log
+                .expect("access-log block present")
+        })
+    }
+
+    /// The access log fields as `{field: bool}`, for comparing whole lists.
+    fn access_log_fields_json(
+        fields: &crate::observability::AccessLogFields,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(fields).expect("fields serialize") {
+            serde_json::Value::Object(map) => map,
+            other => panic!("fields serialized to {other}"),
+        }
+    }
+
+    #[test]
+    fn access_log_fields_block_turns_fields_off() {
+        let config = access_log_result("fields {\n query #false\n latency-ms #false\n }")
+            .expect("config parses");
+
+        assert!(!config.fields.query);
+        assert!(!config.fields.latency_ms);
+        // A key that is not written keeps its default.
+        assert!(config.fields.path && config.fields.client_ip && config.fields.trace_id);
+    }
+
+    #[test]
+    fn access_log_without_a_fields_block_keeps_every_field_on() {
+        let config = access_log_result("format \"json\"").expect("config parses");
+        let defaults = crate::observability::AccessLogFields::default();
+
+        assert_eq!(
+            access_log_fields_json(&config.fields),
+            access_log_fields_json(&defaults)
+        );
+        assert!(config.fields.query);
+    }
+
+    /// Every key the `fields` block lists reads exactly one field, and every
+    /// field has a key: the key list, the parser and the struct stay together.
+    #[test]
+    fn each_access_log_field_key_reads_its_own_field() {
+        let defaults = access_log_fields_json(&crate::observability::AccessLogFields::default());
+        assert_eq!(
+            RECOGNIZED_ACCESS_LOG_FIELD_KEYS.len(),
+            defaults.len(),
+            "a field has no key, or a key reads no field"
+        );
+
+        for key in RECOGNIZED_ACCESS_LOG_FIELD_KEYS {
+            let config = access_log_result(&format!("fields {{ {key} #false }}"))
+                .unwrap_or_else(|e| panic!("{key}: {e:#}"));
+            let fields = access_log_fields_json(&config.fields);
+            let off: Vec<&String> = fields
+                .iter()
+                .filter(|(_, value)| **value == serde_json::Value::Bool(false))
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(off, [&key.replace('-', "_")], "{key} turned off {off:?}");
+        }
+    }
+
+    #[test]
+    fn access_log_field_that_is_not_a_boolean_is_an_error() {
+        for body in [
+            r#"fields { query "no" }"#,
+            r#"fields { query 0 }"#,
+            r#"fields { query }"#,
+            // The value is the argument; a property is not read in its place.
+            r#"fields { query x=#false }"#,
+        ] {
+            let error = access_log_result(body).expect_err(body);
+            assert!(
+                format!("{error:#}").contains("'query' must be #true or #false"),
+                "{body}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn access_log_fields_that_is_not_a_block_is_an_error() {
+        for body in [
+            "fields #false",
+            r#"fields "query""#,
+            "fields query=#false",
+            r#"fields "query" { query #false }"#,
+        ] {
+            let error = access_log_result(body).expect_err(body);
+            assert!(
+                format!("{error:#}").contains("'fields' takes a block of settings"),
+                "{body}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_access_log_fields_block_changes_nothing() {
+        let config = access_log_result("fields {}").expect("config parses");
+        let defaults = crate::observability::AccessLogFields::default();
+
+        assert_eq!(
+            access_log_fields_json(&config.fields),
+            access_log_fields_json(&defaults)
+        );
+    }
+
+    #[test]
+    fn include_trace_id_and_a_trace_id_field_may_not_disagree() {
+        for body in [
+            "include-trace-id #false\nfields { trace-id #true }",
+            "include-trace-id #true\nfields { trace-id #false }",
+        ] {
+            let error = access_log_result(body).expect_err(body);
+            assert!(
+                format!("{error:#}").contains("set the same field to different values"),
+                "{body}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn include_trace_id_and_a_trace_id_field_may_agree() {
+        for on in [true, false] {
+            let body = format!("include-trace-id #{on}\nfields {{ trace-id #{on} }}");
+            let config = access_log_result(&body).expect(&body);
+            assert_eq!(config.fields.trace_id, on, "{body}");
+            assert_eq!(config.include_trace_id, on, "{body}");
+        }
+
+        // Either one alone sets the field, and `include_trace_id` follows it.
+        let config = access_log_result("fields { trace-id #false }").expect("config parses");
+        assert!(!config.fields.trace_id);
+        assert!(!config.include_trace_id);
     }
 
     /// `type` is documented as a property but four shipped configs wrote it as
@@ -3660,6 +3941,104 @@ mod tests {
         assert_eq!(waf.body_inspection.max_inspection_bytes, 2097152);
         assert!(waf.body_inspection.decompress);
         assert_eq!(waf.body_inspection.max_decompression_ratio, 50.0);
+    }
+
+    #[test]
+    fn decompress_is_on_when_body_inspection_does_not_set_it() {
+        let kdl = r#"
+        waf {
+            engine "coraza"
+            mode "off"
+
+            body-inspection {
+                inspect-request-body #true
+            }
+        }
+        "#;
+
+        let doc: kdl::KdlDocument = kdl.parse().unwrap();
+        let waf = parse_waf_config(doc.get("waf").unwrap()).unwrap();
+
+        assert!(waf.body_inspection.decompress);
+    }
+
+    #[test]
+    fn decompress_is_on_when_there_is_no_body_inspection_block() {
+        let kdl = r#"
+        waf {
+            engine "coraza"
+            mode "off"
+        }
+        "#;
+
+        let doc: kdl::KdlDocument = kdl.parse().unwrap();
+        let waf = parse_waf_config(doc.get("waf").unwrap()).unwrap();
+
+        assert!(waf.body_inspection.decompress);
+    }
+
+    #[test]
+    fn decompress_can_be_turned_off() {
+        let kdl = r#"
+        waf {
+            engine "coraza"
+            mode "off"
+
+            body-inspection {
+                decompress #false
+            }
+        }
+        "#;
+
+        let doc: kdl::KdlDocument = kdl.parse().unwrap();
+        let waf = parse_waf_config(doc.get("waf").unwrap()).unwrap();
+
+        assert!(!waf.body_inspection.decompress);
+    }
+
+    #[test]
+    fn untyped_bodies_are_inspected_when_body_inspection_does_not_set_it() {
+        for kdl in [
+            r#"
+            waf {
+                engine "coraza"
+                mode "off"
+                body-inspection {
+                    inspect-request-body #true
+                }
+            }
+            "#,
+            r#"
+            waf {
+                engine "coraza"
+                mode "off"
+            }
+            "#,
+        ] {
+            let doc: kdl::KdlDocument = kdl.parse().unwrap();
+            let waf = parse_waf_config(doc.get("waf").unwrap()).unwrap();
+
+            assert!(waf.body_inspection.inspect_untyped_bodies);
+        }
+    }
+
+    #[test]
+    fn untyped_bodies_can_be_left_to_the_list() {
+        let kdl = r#"
+        waf {
+            engine "coraza"
+            mode "off"
+
+            body-inspection {
+                inspect-untyped-bodies #false
+            }
+        }
+        "#;
+
+        let doc: kdl::KdlDocument = kdl.parse().unwrap();
+        let waf = parse_waf_config(doc.get("waf").unwrap()).unwrap();
+
+        assert!(!waf.body_inspection.inspect_untyped_bodies);
     }
 
     #[test]

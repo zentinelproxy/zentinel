@@ -55,8 +55,8 @@ Port binding configuration.
 |----------|------|---------|-------------|
 | `id` | `string` | **required** | Unique listener identifier |
 | `address` | `string` | **required** | Socket address (e.g., `0.0.0.0:8080`) |
-| `protocol` | `string` | **required** | Protocol: `http`, `https`, `h2`, `h3`, `h2c` |
-| `tls` | `TlsConfig` | - | TLS configuration (required for https) |
+| `protocol` | `string` | `"http"` | Protocol: `http`, `https`, `h2`, `h3`, `h2c` |
+| `tls` | `TlsConfig` | - | TLS configuration: required for `https` and `h2`, and an error for `http` (the default) and `h2c` |
 | `default-route` | `string` | - | Default route if no match |
 | `request-timeout-secs` | `u64` | `60` | Request timeout |
 | `keepalive-timeout-secs` | `u64` | `75` | Keep-alive timeout |
@@ -69,20 +69,39 @@ Port binding configuration.
 | `cert-file` | `string` | **required** | Certificate file path |
 | `key-file` | `string` | **required** | Private key file path |
 | `ca-file` | `string` | - | CA certificate for client verification |
-| `min-version` | `string` | `"tls1.2"` | Minimum TLS version |
-| `max-version` | `string` | - | Maximum TLS version |
+| `min-version` | `string` | `"tls1.2"` | Lowest TLS version to accept: `1.2` or `1.3` (see below) |
+| `max-version` | `string` | - | Highest TLS version to accept, written like `min-version`; TLS 1.3 when not set |
 | `cipher-suite` | `string` (repeatable) | `[]` | Cipher suite, one node per suite (empty = defaults) |
 | `client-auth` | `bool` | `false` | Require client certificates (mTLS) |
 | `ocsp-stapling` | `bool` | `true` | Staple OCSP responses fetched from each certificate's AIA responder; `cert-file` must include the issuer |
-| `session-resumption` | `bool` | `true` | Enable session resumption |
+| `session-resumption` | `bool` | `true` | Let clients resume earlier sessions; `#false` makes every connection a full handshake (see below) |
 | `sni` | `SniCertificate` (repeatable) | `[]` | Additional certs for SNI, one block per cert |
 | `acme` | `AcmeConfig` | - | ACME automatic certificate management |
 
-> **Note:** `min-version`, `max-version`, `cipher-suite`, `client-auth`, and
-> per-SNI certificate serving are parsed but not yet applied to the listener
-> (issue #303); the listener currently uses the built-in intermediate TLS
-> profile and serves the primary certificate to all clients. Unknown nodes
-> inside `tls` and `sni` blocks are rejected at parse time.
+Unknown nodes inside `tls` and `sni` blocks are rejected at parse time.
+
+**`min-version` and `max-version`.** Only TLS 1.2 and TLS 1.3 are supported.
+Each is written as `1.2`, `tls1.2` or `tlsv1.2` (likewise `1.3`), in any letter
+case, and the listener accepts the versions from `min-version` up to
+`max-version`. Any other value, such as `"TLS 1.3"`, `"tls13"`, `"1.4"` or
+`"1.0"`, is a load error that names the listener, the value and the accepted
+values; TLS 1.0 and 1.1 are not supported. A `min-version` above `max-version`
+(for example `min-version "1.3"` with `max-version "1.2"`) leaves no version to
+serve and is an error: at load for KDL, in `validate` for a config built from
+JSON, TOML or code. The same value for both pins one version.
+
+**`session-resumption`.** With `true`, each listener keeps rustls's default
+session cache in process memory: up to 256 sessions, dropping the oldest first
+when it is full, with no time-based expiry on the server and nothing kept
+across a restart. Clients that kept their session state can then skip the full
+handshake: over TLS 1.2 by session ID, over TLS 1.3 by ticket. Every TLS 1.3
+handshake, a resumed one included, sends two tickets (none when the client does
+not offer `psk_dhe_ke`); each takes one cache entry, is good for one
+resumption, and is advertised to the client as valid for 24 hours. TLS 1.2
+session tickets are not used. A session resumes only for the same server name
+and cipher suite. Write
+`session-resumption #false` to turn this off: no session is stored, no ticket
+is issued, and every connection does a full handshake.
 
 ### AcmeConfig
 
@@ -163,7 +182,8 @@ Request routing configuration.
 | `inference` | `InferenceConfig` | - | Inference config (for `inference` type) |
 | `error-pages` | `ErrorPageConfig` | - | Custom error pages |
 | `websocket` | `bool` | `false` | Enable WebSocket upgrade |
-| `websocket-inspection` | `bool` | `false` | Inspect WebSocket frames |
+| `websocket-inspection` | `bool` | `false` | Inspect WebSocket frames. No WebSocket extension (such as `permessage-deflate`) is negotiated on the route, and a frame that cannot be decoded closes the connection. See [WebSocket inspection](../../proxy/docs/websocket.md) |
+| `websocket-max-frame-size` | `bytes` | `1MB` | Largest WebSocket frame payload the route's inspection decodes, as a byte count or a size such as `"4MB"`. Between 1 byte and 16MB. A larger frame closes the connection with status 1009. A frame too large for an agent's transport to carry in one message fails the call to the agent and follows its filter's `failure-mode`. Only used with `websocket-inspection`, and `zentinel lint` warns when it is set without |
 | `shadow` | `ShadowConfig` | - | Traffic mirroring config |
 | `fallback` | `FallbackConfig` | - | Fallback routing config |
 
@@ -171,14 +191,29 @@ Request routing configuration.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `max-attempts` | `u32` | `1` | Upstream peer selection attempts (initial attempt + retries) |
+| `max-attempts` | `u32` | `3` | Attempts at one request, the first one included |
 
-> **Only `max-attempts` is implemented.** It bounds how many times the proxy
-> will pick a peer from the upstream pool when selection fails; it does not
-> re-send a request that reached an upstream. `timeout-ms`, `backoff-base-ms`,
-> `backoff-max-ms` and `retryable-status-codes` appeared in older examples but
-> were never implemented, and are now rejected at parse time rather than
-> silently ignored. Tracked in issue #279.
+`max-attempts` bounds how often one request is sent to the upstream, whatever
+made the proxy try again: a retryable status code, an error after the
+connection was established, or a failed connection to one address of a host
+name target that has another. With `max-attempts 3` a request is attempted at
+most three times. `max-attempts 1` asks for no retry at all: a request that
+fails on a connection kept for reuse, or on the first address of a host name
+target, is not tried again. It applies to a request that an HTTP/2 upstream
+did not process (REFUSED_STREAM, GOAWAY) too, whatever its method. A
+`max-attempts` above 16 changes nothing beyond 16, where the server stops a
+request.
+
+A route without a `retry-policy` has no such limit. A request that fails after
+an error on such a route is sent again until the server's limit of 16 attempts
+per request is reached, or the circuit breaker of the target opens. See
+[Retrying After an Upstream Error](../../proxy/docs/architecture.md) for what
+is retried and when a retry is refused.
+
+> The other keys of `retry-policy` (`retryable-status-codes`, `backoff`,
+> `max-backoff`, `per-attempt-timeout`, `retry-non-idempotent`) are not listed
+> in this table yet. `timeout-ms`, `backoff-base-ms` and `backoff-max-ms`,
+> which appeared in older examples, are rejected at parse time.
 
 ### MatchCondition
 
@@ -273,12 +308,12 @@ Per-route cache configuration, nested under `policies.cache`.
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching for this route |
-| `default-ttl-secs` | `u64` | `300` | Default TTL in seconds |
-| `max-size-bytes` | `u64` | - | Max cached response size |
+| `default-ttl-secs` | `u64` | `3600` | Default TTL in seconds, for a response without `max-age` or `s-maxage`. At most 2147483648 (2^31); a larger value is applied as 2147483648, with a warning at startup |
+| `max-size-bytes` | `usize` | - | Max cached response size |
 | `cacheable-methods` | `[string]` | `["GET", "HEAD"]` | HTTP methods to cache |
-| `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache |
-| `stale-while-revalidate-secs` | `u64` | - | Serve stale while refreshing |
-| `stale-if-error-secs` | `u64` | - | Serve stale on upstream error |
+| `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache (each 100 to 599) |
+| `stale-while-revalidate-secs` | `u32` | - | Serve stale while refreshing (at most `4294967295`) |
+| `stale-if-error-secs` | `u32` | - | Serve stale on upstream error (at most `4294967295`) |
 | `vary-headers` | `[string]` | `[]` | Not read by the proxy at present. The response's `Vary` decides which request headers keep entries apart |
 | `ignore-query-params` | `[string]` | `[]` | Query params to exclude from cache key |
 | `exclude-extensions` | `[string]` | `[]` | File extensions to exclude from caching (without dot, e.g., `"php"`, `"html"`) |
@@ -328,6 +363,29 @@ Responses to requests with `Authorization` (unless `Cache-Control` has `public`,
 |----------|------|-------------|
 | `prompt-injection` | `PromptInjectionConfig` | Prompt injection detection |
 | `pii-detection` | `PiiDetectionConfig` | PII detection |
+
+### PromptInjectionConfig
+
+Checked on the request body. On a route with it enabled, the whole request
+body is read before an upstream is chosen, up to the route's body-size limit
+(`413` above it). See [Prompt check](../../proxy/docs/inference.md#prompt-check).
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enabled` | `bool` | `#false` | Run the check |
+| `agent` | `string` | **required** | Guardrail agent to ask (over a Unix socket) |
+| `action` | `string` | `"log"` | When the agent flags the content: `block`, `warn` or `log` |
+| `block-status` | `int` | `400` | Status of the refusal when `action "block"` and the agent flags the content (also of a refusal for a body with no text to check, under `failure-mode "closed"`) |
+| `block-message` | `string` | - | Message of the refusal when `action "block"` and the agent flags the content |
+| `timeout-ms` | `int` | `500` | How long to wait for the agent |
+| `failure-mode` | `string` | `"open"` | When the check cannot be made (agent timeout or failure, no text to check in the body): `open` forwards the request, `closed` refuses it. Not for the body-size limit: a body over it gets `413` either way |
+
+The text checked is taken from the request body as described in
+[Prompt check](../../proxy/docs/inference.md#prompt-check): `messages[].content`
+(a string, or the `text` of its parts), `prompt`, or `input` (a string or an
+array of strings), `text`, `query`, `question`. A body of another shape, or
+with a `Content-Encoding` other than `identity`, has no text to check. A
+WebSocket upgrade and a proxied MCP tool call are not checked.
 
 ### FallbackConfig
 
@@ -463,7 +521,7 @@ Reusable filter definitions.
 | `burst` | `u32` | `10` | Burst size |
 | `key` | `string` | `"client-ip"` | Rate limit key |
 | `on-limit` | `string` | `"reject"` | Action: `reject`, `delay`, `log-only` |
-| `status-code` | `u16` | `429` | Response status when limited |
+| `status-code` | `u16` | `429` | Response status when limited (100 to 599) |
 | `backend` | `string` | `"local"` | Storage: `local`, `redis`, `memcached` |
 | `max-keys` | `usize` | `100000` | Max distinct keys tracked in memory; idle keys are evicted at the cap (see `zentinel_rate_limit_keys` / `zentinel_rate_limit_key_evictions_total` metrics) |
 
@@ -505,7 +563,7 @@ Reusable filter definitions.
 | `action` | `string` | `"block"` | Action: `block`, `allow`, `log-only` |
 | `countries` | `[string]` | `[]` | ISO country codes |
 | `on-failure` | `string` | `"open"` | Failure mode: `open`, `closed` |
-| `status-code` | `u16` | `403` | Block status code |
+| `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
 #### agent
@@ -610,10 +668,11 @@ Web Application Firewall configuration.
 |----------|------|---------|-------------|
 | `inspect-request-body` | `bool` | `true` | Send request bodies to the route's agents that subscribe to `request_body`. `#false` keeps them from every agent. Without a `waf` block, request bodies go to those agents too, with the defaults below except `content-types` (every content type is sent) |
 | `inspect-response-body` | `bool` | `false` | Inspect response bodies |
-| `max-inspection-bytes` | `u64` | `1048576` | The most of a request body held for the agents in `request-body-mode "buffer"`, counted as received, before any decompression (`decompress`). A body of up to this many bytes is sent whole; a longer one is not sent to any agent, and each agent's filter `failure-mode` decides (see below). With `0`, every body that is not empty is a longer one. The response-body byte count kept for `inspect-response-body` is capped by it too; it is only traced, and never refuses or changes a response |
-| `content-types` | `[string]` | *form/json/xml* | Content types to inspect |
-| `decompress` | `bool` | `false` | Decompress for inspection |
-| `max-decompression-ratio` | `f32` | `100.0` | Max decompression ratio |
+| `max-inspection-bytes` | `u64` | `1048576` | The most of a request body held for the agents in `request-body-mode "buffer"`, counted as received. A content-coded body may not decode to more than this either (`decompress`), in every mode that decodes it. A body of up to this many bytes is sent whole; a longer one is not sent to any agent, and each agent's filter `failure-mode` decides (see below). With `0`, every body that is not empty is a longer one. The response-body byte count kept for `inspect-response-body` is capped by it too; it is only traced, and never refuses or changes a response |
+| `content-types` | `[string]` | *form/json/xml* | Content types to inspect. An entry matches as a case-insensitive prefix, and `type/subtype` also matches `type/<name>+subtype` (see [below](#which-request-bodies-are-inspected-content-types)). A request with a body and no `Content-Type` is inspected whatever the list says, unless `inspect-untyped-bodies` is `#false`. A `Content-Type` with a byte outside visible ASCII is inspected whatever the list says |
+| `inspect-untyped-bodies` | `bool` | `true` | Inspect the body of a request that has no `Content-Type` (absent or blank) whatever `content-types` lists. `#false` leaves such a request to the list, where it is matched as the empty string; a `Content-Type` with a byte outside visible ASCII is not "none" and is inspected either way (see [below](#which-request-bodies-are-inspected-content-types)) |
+| `decompress` | `bool` | `true` | Decode a request body in a supported `Content-Encoding` (`gzip`, `x-gzip`, `deflate`, `br`) for the agents, within `max-decompression-ratio` and `max-inspection-bytes`. With `#false`, such a body is not decoded and follows the agents' `failure-mode` (see below) |
+| `max-decompression-ratio` | `f32` | `100.0` | The largest ratio of decoded to received size |
 
 #### Request bodies longer than `max-inspection-bytes`
 
@@ -641,25 +700,193 @@ passed on without being inspected, and the agent's `failure-mode` was never
 applied to it. Only bodies that are inspected are affected: those of agents
 that subscribe to `request_body` (and whose filter does not set
 `inspect-body #false`), unless `inspect-request-body` is `#false`, and only
-of a content type that `content-types` allows. With a `waf` block that is
-`content-types`, by default `application/x-www-form-urlencoded`,
-`multipart/form-data`, `application/json`, `application/xml` and `text/xml`;
-without a `waf` block it is every content type. On such a route, by default
-a body over 1 MiB is now refused with 413.
+of a content type that `content-types` allows, or of none (see
+[below](#which-request-bodies-are-inspected-content-types)). With a `waf`
+block that is `content-types`, by default
+`application/x-www-form-urlencoded`, `multipart/form-data`,
+`application/json`, `application/xml` and `text/xml`; without a `waf` block
+it is every content type. On such a route, by default a body over 1 MiB is
+now refused with 413.
+
+A body in a `Content-Encoding` that is decoded for the agents (see
+[Content-coded request bodies](#content-coded-request-bodies)) is over the
+limit as well when it decodes to more than `max-inspection-bytes`, and is
+handled the same way: `closed` refuses the request with 413, and `open`
+skips the agent; the upstream is sent the body as the client sent it.
+`max-inspection-bytes` stops a body that is not coded in `buffer` mode only.
+In the other modes such a body is held to the agent's own
+`max-request-body-bytes` (1 MiB by default) alone, which applies in every
+mode, so a coded body is held to `max-inspection-bytes` more strictly there
+only when the agent's limit is the larger of the two:
+
+- `buffer`: a body is over the limit when it is longer than
+  `max-inspection-bytes` as received, or as decoded.
+- `hybrid`, for a body held whole within its threshold: a body that is not
+  coded is not stopped by `max-inspection-bytes`; a coded one is over the
+  limit when it decodes to more than `max-inspection-bytes`.
+- `inspect-first`: a body that is not coded is not stopped by
+  `max-inspection-bytes` (it is read up to the route's body-size limit); a
+  coded one is over the limit when it decodes to more than
+  `max-inspection-bytes`.
+- `stream`: a coded body is not decoded (see below).
+
+Raising `max-inspection-bytes` lets such a body through.
 
 To accept larger bodies:
 
 - raise `max-inspection-bytes` (and the agent's `max-request-body-bytes`,
   1 MiB by default). Setting it needs a `waf` block, which brings in the
   default `content-types` allowlist: if the route's bodies are of other
-  types, list them in `content-types` too;
+  types, list them in `content-types` too. A coded body needs it to be at
+  least the size of the body decoded;
 - or set the filter's `failure-mode "open"`, to skip the agent for them;
 - or give the agent `request-body-mode "stream"` or `"hybrid"`, which send it
   the body in chunks as it arrives instead of holding it to
   `max-inspection-bytes` (the agent's own `max-request-body-bytes` still
-  applies);
+  applies). A body in a `Content-Encoding` cannot be decoded in chunks: with
+  these modes it is refused with 415 by a `closed` agent (see
+  [Content-coded request bodies](#content-coded-request-bodies));
 - or keep the bodies from the agents: `inspect-body #false` on the agent's
   filter for one agent, `inspect-request-body #false` for all of them.
+
+#### Content-coded request bodies
+
+Every `Content-Encoding` header of a request is read, each as a
+comma-separated list, without regard to case or to the spaces around a
+name; `identity` stands for no coding (RFC 9110 section 8.4). A body in one
+supported coding is decoded for the agents when `decompress` is on, which
+it is by default, and the body is held whole: `gzip` (`x-gzip`), `deflate`
+(the zlib format, or a raw deflate stream) and `br` (`brotli` is accepted
+for it too).
+
+A body that is not decoded cannot be inspected as sent, so each body
+agent's filter `failure-mode` decides, as it does for a body that cannot be
+decoded:
+
+- `closed` (the default): the request is refused with 415, and no part of
+  the body reaches the upstream.
+- `open`: the request goes on, with a warning and the
+  `zentinel_decompression_total` count with the reason `not_decoded`. The
+  agent is sent none of the body, as for a body over `max-inspection-bytes`,
+  and the upstream is sent the body as the client sent it.
+
+A body is not decoded when `decompress` is `#false`, when its coding is not
+one of those above (`zstd`, for one), when there are several codings
+(`gzip, br`), and when the agent is sent the body in pieces: with
+`request-body-mode "stream"` always, even with `decompress #true`, and with
+`"hybrid"` for a body longer than the buffer threshold, which is not held
+whole.
+
+A body that cannot be decoded because its data is not valid, or because it
+goes over `max-decompression-ratio`, is refused with 400 by a `closed` agent;
+an `open` one is sent none of it. A body that decodes to more than
+`max-inspection-bytes` is not an invalid one: it is over the inspection
+limit (413 for `closed`, the agent skipped for `open`; see
+[above](#request-bodies-longer-than-max-inspection-bytes)). It is counted as
+`size_exceeded` in `zentinel_decompression_total` all the same. The decoding
+checks the size and then the ratio after each chunk of output, and stops at
+the first limit reached: a body that reaches `max-decompression-ratio`
+before it reaches `max-inspection-bytes` fails to decode (400), as before.
+With the defaults (`1048576` and `100.0`) that is a body of less than about
+10 KB as received that decodes to more than 1 MiB. The upstream is always
+sent the body as the client sent it.
+
+What the agents get of a body that is decoded:
+
+- The `Content-Encoding` header stays as the client sent it in the request
+  headers event, and the body arrives decoded. An agent that decodes the body
+  itself has to expect that; with `decompress #true` set explicitly, that is
+  how it was before.
+- The decoded size is what is compared with the agent's own
+  `max-request-body-bytes`, so a body that is small as received can be over
+  it: a `closed` agent refuses the request with 413, and an `open` one is
+  skipped. The decoded body is held in memory as well, up to
+  `max-inspection-bytes` for a request.
+- The `encoding` label of `zentinel_decompression_total` and
+  `zentinel_decompression_ratio` is `gzip`, `deflate` or `br`, where it was
+  the value of the header as the client wrote it; `other` stands for any
+  other coding or several (see [observability](../../common/docs/observability.md)).
+
+This is a change for routes whose bodies are inspected (see above for
+which): before, `decompress` was `#false` by default, and the agents were
+sent a body in any `Content-Encoding` still compressed, without a warning.
+So was a body whose header was a list or was sent as more than one header,
+even with `decompress #true`. By default, a `gzip`, `deflate` or `br` body
+is now decoded for the agents, and a body that is not decoded is refused
+with 415 where an agent fails `closed`; that includes a coded body for an
+agent with `request-body-mode "stream"`, even with `decompress #true`. There
+is no setting that sends a coded body to the agents compressed. To let such
+bodies through without inspecting them, set the filter's
+`failure-mode "open"` (with the warning and the metric), or keep the bodies
+from the agents with `inspect-body #false` on the filter or
+`inspect-request-body #false`. With `decompress #false`, bodies are not
+decoded, and each one in a coding follows the `failure-mode` as above,
+where before it was sent to the agents compressed. Where decoding fails, an
+`open` agent used to be sent the body compressed, and is now sent none of
+it. A body that decodes to more than `max-inspection-bytes` was decoded up
+to ten times that, with `decompress #true` set, and was refused with 400 past
+it; it is now over the inspection limit, as above.
+
+#### Which request bodies are inspected (`content-types`)
+
+An entry of `content-types` is compared without regard to ASCII case
+(RFC 9110 section 8.3.1), ignoring leading whitespace and the parameters
+(`; charset=utf-8`) of the request's `Content-Type`. It matches as a prefix,
+so `application/json` covers `application/json; charset=utf-8`. An entry
+`type/subtype` also matches the structured-syntax media types (RFC 6839) of
+the same top-level type that end in `+subtype`, `type/<name>+subtype`, with
+or without parameters:
+
+| Entry | Also matches |
+|-------|--------------|
+| `application/json` | `application/vnd.api+json`, `application/problem+json`, `application/merge-patch+json` |
+| `application/xml` | `application/soap+xml`, `application/atom+xml` |
+| `text/xml` | `text/foo+xml` |
+
+The top-level type has to be the same as the entry's. `text/vnd.api+json` is
+not covered by `application/json`, and `image/svg+xml` is not covered by
+`application/xml`: such a type is often handled as something else (an image,
+for `image/svg+xml`), and one that is to be inspected can be written as an
+entry of its own. A list without an `application/json` entry does not cover
+the `+json` types either. The rule reads an entry without its own
+parameters, and a request with several `Content-Type` headers is inspected
+when any one of them matches.
+
+A request that has a body and no `Content-Type` (absent or blank) is
+inspected whatever `content-types` lists, as the proxy cannot tell how the
+upstream will read that body. With `inspect-untyped-bodies #false` such a
+request is matched as the empty string instead, so it is inspected only if
+the list has an empty entry (`""`), which matches every request. A request
+without a body is matched that way too. Whether a request has a body is
+Pingora's decision: for HTTP/1 from the framing (a `Content-Length` other
+than 0, or a `Transfer-Encoding`), for HTTP/2 from the stream.
+
+`Content-Type` values are compared as bytes. A byte outside visible ASCII in a
+parameter (`application/json; x=\xff`) does not hide the media type, so the
+entry and the `+subtype` rule still match it; and a value with such a byte that
+matches no entry is inspected anyway, whatever the list and
+`inspect-untyped-bodies` say, as the proxy cannot tell which media type the
+upstream will read from it.
+
+All of this is the matching of the `waf` block's `content-types`. Without a
+`waf` block there is no list and every request body is inspected already, so
+nothing changes.
+
+This is a change where a `waf` block's list applies (see above for which
+bodies are inspected): before, the default list did not match a body of a
+structured-syntax media type such as `application/vnd.api+json`, and a body
+without a `Content-Type` was matched as the empty string, so the agents
+were sent neither. They are now sent both, by default. The agents see more
+requests, with the load and the latency that adds. These bodies are held to
+`max-inspection-bytes` and to the agents' `failure-mode`: on a route whose
+agent fails `closed`, an upload with no `Content-Type` that is over the
+limit, such as one sent with `curl -T`, is now refused with 413 where it
+went through before, and a `Content-Encoding` is decoded or refused as
+described above. To leave bodies with no `Content-Type` to the list
+again, set `inspect-untyped-bodies #false`; listing the types in
+`content-types` does not do it. To keep bodies from the agents
+altogether, use `inspect-body #false` on the agent's filter
+for one agent, or `inspect-request-body #false` for all of them.
 
 ---
 
@@ -710,7 +937,60 @@ stops startup, so a deployment never runs without the audit trail it asked for.
 | `file` | `string` | `/var/log/zentinel/access.log` | Log file path |
 | `format` | `string` | `"json"` | Log format |
 | `sample-rate` | `f64` | `1.0` | Sampling rate (0.0-1.0) |
-| `include-trace-id` | `bool` | `true` | Include trace ID |
+| `include-trace-id` | `bool` | `true` | Include trace ID (the same setting as `fields { trace-id }`) |
+| `fields` | block | every field `#true` | Which fields an entry has |
+
+Each entry records the request's method, path and query string (when the
+request has one), as the request arrived:
+
+- `json` format: the query string is the `query` field (absent when the request
+  has none). A field set to `#false` in `fields` is left out of the entry. The
+  entry has no field for the HTTP version.
+- `combined` format: the request line is `METHOD path?query PROTOCOL`, for
+  example `GET /search?q=a HTTP/2.0`. `PROTOCOL` is `HTTP/1.0`, `HTTP/1.1` or
+  `HTTP/2.0`, the version the request came in on. This format has fixed columns,
+  so of `fields` it applies only `query`: with `query #false` the request line
+  has no `?query`.
+
+The query string is written as the client sent it, percent-encoding included,
+and `query` is on by default. To keep it out of the log:
+
+```kdl
+access-log {
+    fields {
+        query #false
+    }
+}
+```
+
+`fields` takes one `#true` or `#false` setting per field. A field that is not
+written stays on.
+
+| Key | `json` entry field |
+|-----|--------------------|
+| `timestamp` | `timestamp` |
+| `trace-id` | `trace_id` |
+| `method` | `method` |
+| `path` | `path` |
+| `query` | `query` |
+| `status` | `status` |
+| `latency-ms` | `duration_ms` |
+| `body-bytes-sent` | `body_bytes_sent` |
+| `upstream-addr` | `upstream_addr` |
+| `connection-reused` | `connection_reused` |
+| `rate-limit-hit` | `rate_limit_hit` |
+| `geo-country` | `geo_country` |
+| `user-agent` | `user_agent` |
+| `referer` | `referer` |
+| `client-ip` | `client_ip` |
+
+`fields` is a block, and each key takes its value as an argument (`query #false`).
+Anything else is a config error: a `fields` without a block, a value that is not
+`#true` or `#false`, a value written as a property, or a key (or `fields`
+itself) written twice. A key that is not in the table is reported by
+`zentinel test` as ignored. `include-trace-id` and `fields { trace-id }` set the
+same field, so when both are written they must agree; different values are a
+config error.
 
 ### TracingConfig
 
@@ -759,9 +1039,9 @@ HTTP response caching configuration.
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching |
 | `backend` | `string` | `"memory"` | Backend: `memory`, `disk`, `hybrid` |
-| `max-size` | `u64` | `104857600` | Max cache size in bytes (100MB); `max-size-bytes` is accepted as well |
-| `eviction-limit` | `u64` | - | Eviction trigger threshold in bytes |
+| `max-size` | `usize` | `104857600` | Max cache size in bytes (100MB); `max-size-bytes` is accepted as well |
+| `eviction-limit` | `usize` | - | Eviction trigger threshold in bytes |
 | `lock-timeout` | `u64` | `10` | Cache lock timeout in seconds; `lock-timeout-secs` is accepted as well |
 | `disk-path` | `string` | - | Disk cache path |
 | `disk-shards` | `u32` | `16` | Number of disk shards |
-| `disk-max-size` | `u64` | - | Disk tier max size (hybrid only) |
+| `disk-max-size` | `usize` | - | Disk tier max size (hybrid only) |

@@ -76,6 +76,12 @@ agents {
     // mode the same holds for a request body longer than the waf block's
     // body-inspection max-inspection-bytes: an agent is sent the whole body
     // or none of it, never the buffered start of a longer one.
+    // A request body in a Content-Encoding is sent decoded when it is in one
+    // supported coding and body-inspection decompress (on by default) is on;
+    // any other coded body follows the filter's failure-mode too: "closed"
+    // refuses it with 415, "open" sends the agent none of the body. A body
+    // that decodes to more than max-inspection-bytes is handled as one
+    // longer than it as received (413 or skipped).
 
     // gRPC transport
     agent "auth-agent" {
@@ -217,6 +223,18 @@ Unicode code point of the same value (U+0000 to U+00FF), so no value reaches an
 agent as an empty string because of its bytes. The upstream and the client keep
 the original bytes. See the [protocol reference](../../agent-protocol/docs/v2/protocol.md).
 
+The mapping is not reversible: `caf\xE9` and `caf\xC3\xA9` both reach an agent
+as `café`, so an agent cannot tell which bytes the client or the upstream sent,
+or detect a value that is not valid UTF-8.
+
+A value an agent writes in a header change (`HeaderOp::Set` or `HeaderOp::Add`)
+is written as the UTF-8 encoding of its string, not as the original bytes. An
+agent that sets a request header to the `café` it received for `caf\xE9` makes
+the upstream receive `caf\xC3\xA9`. With `Add`, the original header stays and
+the string is appended next to it, so the upstream receives both. The same holds
+for a response header, which the client receives. A header the agent does not
+change keeps its original bytes.
+
 ## Decision Model
 
 ### Decision Types
@@ -335,15 +353,21 @@ the audit log as an agent decision with `phase` `response_headers` or
 
 A failed call -- the agent is not loaded, unreachable, behind an open
 circuit breaker, too slow, or the body is over its inspection limit (the
-agent's own, or `max-inspection-bytes` for a request body in buffer mode) --
+agent's own, or `max-inspection-bytes` for a request body in buffer mode, and
+for a coded one that decodes to more than it) --
 follows the **filter's** `failure-mode`, else the route's `policies
 { failure-mode }` (closed by default). This holds on every path: request
 headers and body, response headers and body. On the request side a
 fail-closed failure answers 503 (504 for a timeout, 413 for a body over the
-limit); on response headers the upstream response is replaced by that
+limit, 415 for a body in a content coding that is not decoded, see
+[Content-coded request bodies](../../config/docs/schema.md#content-coded-request-bodies));
+on response headers the upstream response is replaced by that
 refusal; on the response body the response is aborted as above. WebSocket
 frames follow the same rule: only the route's agents see them, and a
 fail-closed failure closes the connection with 1011 (#586).
+A frame the proxy cannot decode is never sent to an agent, so no `failure-mode`
+applies to it: the connection closes (see
+[WebSocket Inspection](websocket.md)).
 
 The agent's own `failure-mode` (`agents { agent "x" { failure-mode ... } }`)
 is **deprecated and has no effect**. `zentinel test` and the startup log

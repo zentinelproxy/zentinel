@@ -79,6 +79,14 @@ zentinel_requests_total{route="api", method="GET", status="200"}
 zentinel_active_requests
 ```
 
+The `method` label takes one of ten values: `GET`, `HEAD`, `POST`, `PUT`,
+`DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, `PATCH`, or `<other>`. A request whose
+method is not one of the first nine is counted under `method="<other>"`.
+Methods are case-sensitive, so `get` is counted as `<other>`. Logs, traces and
+the access log keep the method as it was received; only the metric label is
+reduced. `zentinel_scoped_requests_total` and
+`zentinel_scoped_request_duration_seconds` use the same values.
+
 ### Upstream Metrics
 
 ```rust
@@ -91,6 +99,9 @@ metrics.record_upstream_failure(
     "api-route",   // route
     "timeout",     // reason
 );
+
+// Record a request that was not sent again after an error
+metrics.record_retry_refused("non_idempotent_method");
 ```
 
 **Prometheus Metrics:**
@@ -98,7 +109,21 @@ metrics.record_upstream_failure(
 ```
 zentinel_upstream_attempts_total{upstream="backend", route="api"}
 zentinel_upstream_failures_total{upstream="backend", route="api", reason="timeout"}
+zentinel_upstream_retries_refused_total{reason="non_idempotent_method"}
 ```
+
+`zentinel_upstream_retries_refused_total` counts requests that failed and were
+not sent again, most of them after they may have reached the upstream. `reason` is
+`non_idempotent_method` (the method is not idempotent and the route's
+`retry-policy` does not set `retry-non-idempotent`), `retry_buffer_truncated`
+(the request body was larger than the retry buffer) or `max_attempts` (the
+request had made the `max-attempts` of the route's `retry-policy`). A request
+that an HTTP/2 upstream did not process (REFUSED_STREAM, or a GOAWAY with a
+last stream id below its stream) is not counted for its method; it is counted
+as `retry_buffer_truncated` only when its body was larger than the retry
+buffer, and as `max_attempts` when it had made the route's `max-attempts`. A
+retry on another address of a target name that `max-attempts` stopped counts
+too, and nothing had been sent to the upstream in that case.
 
 ### Circuit Breaker Metrics
 
@@ -260,6 +285,18 @@ zentinel_decompression_total{encoding="gzip", result="success"}
 zentinel_decompression_ratio{encoding="gzip"}
 ```
 
+`encoding` is `gzip`, `deflate` or `br`, or `other` for a request body in
+any other coding, or in several. `result` is `success`, or why a request
+body was not decoded for the body agents: `ratio_exceeded`,
+`size_exceeded` (it decodes to more than `max-inspection-bytes`, so the
+body is also handled as one over that limit), `invalid_data`,
+`unsupported`, `io_error`, or `not_decoded` (decompression is off, the
+coding is not supported, there are several codings, or the agent receives
+the body in chunks: always with `request-body-mode "stream"`, and past the
+threshold with `"hybrid"`). The `encoding` label of the `success` and
+failure counts used to be the value of the request's header as the client
+wrote it; it is now one of these names.
+
 ### Shadow/Mirror Metrics
 
 ```rust
@@ -341,11 +378,12 @@ zentinel_scoped_circuit_breaker_state{namespace="production", service="payments"
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `zentinel_request_duration_seconds` | Histogram | route, method | Request latency |
-| `zentinel_requests_total` | Counter | route, method, status | Request count |
+| `zentinel_request_duration_seconds` | Histogram | route, method (standard methods, or `<other>`) | Request latency |
+| `zentinel_requests_total` | Counter | route, method (standard methods, or `<other>`), status | Request count |
 | `zentinel_active_requests` | Gauge | - | Current in-flight |
 | `zentinel_upstream_attempts_total` | Counter | upstream, route | Upstream attempts |
 | `zentinel_upstream_failures_total` | Counter | upstream, route, reason | Upstream failures |
+| `zentinel_upstream_retries_refused_total` | Counter | reason | Requests not sent again after an error |
 | `zentinel_circuit_breaker_state` | Gauge | component, route | CB state (0/1) |
 | `zentinel_agent_latency_seconds` | Histogram | agent, event | Agent call latency |
 | `zentinel_agent_timeouts_total` | Counter | agent, event | Agent timeouts |

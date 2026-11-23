@@ -74,6 +74,8 @@ pub struct RequestMetrics {
     upstream_attempts: IntCounterVec,
     /// Upstream failures
     upstream_failures: IntCounterVec,
+    /// Requests not sent to the upstream again after an error, by reason
+    retries_refused: IntCounterVec,
     /// Circuit breaker state (0 = closed, 1 = open)
     circuit_breaker_state: IntGaugeVec,
     /// Agent call latency
@@ -212,6 +214,13 @@ impl RequestMetrics {
             &["upstream", "route", "reason"]
         )
         .context("Failed to register upstream_failures metric")?;
+
+        let retries_refused = register_int_counter_vec!(
+            "zentinel_upstream_retries_refused_total",
+            "Total requests not sent to the upstream again after an error, by reason",
+            &["reason"]
+        )
+        .context("Failed to register retries_refused metric")?;
 
         let circuit_breaker_state = register_int_gauge_vec!(
             "zentinel_circuit_breaker_state",
@@ -423,6 +432,7 @@ impl RequestMetrics {
             active_requests,
             upstream_attempts,
             upstream_failures,
+            retries_refused,
             circuit_breaker_state,
             agent_latency,
             agent_timeouts,
@@ -451,8 +461,47 @@ impl RequestMetrics {
         })
     }
 
-    /// Record a completed request
+    /// Label value used for every request method outside the standard set.
+    ///
+    /// `<` cannot appear in an HTTP method, which is a token (RFC 9110 section
+    /// 5.6.2), so this value is never the same as a method a client sent.
+    pub const METHOD_OTHER: &'static str = "<other>";
+
+    /// Reduce a request method to a value that is safe to use as a label.
+    ///
+    /// HTTP accepts any token as a method, so the methods a proxy sees are not
+    /// a fixed set. This returns the method itself when it is one of the nine
+    /// methods defined by RFC 9110 and RFC 5789 (`GET`, `HEAD`, `POST`, `PUT`,
+    /// `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, `PATCH`), and
+    /// [`Self::METHOD_OTHER`] for anything else, so a metric has at most ten
+    /// `method` values. Methods are case-sensitive, so `get` is not `GET`.
+    ///
+    /// Does not allocate. It only affects metric labels: logs, traces and the
+    /// access log keep the method as received.
+    #[must_use]
+    pub fn bounded_method_label(method: &str) -> &'static str {
+        match method {
+            "GET" => "GET",
+            "HEAD" => "HEAD",
+            "POST" => "POST",
+            "PUT" => "PUT",
+            "DELETE" => "DELETE",
+            "CONNECT" => "CONNECT",
+            "OPTIONS" => "OPTIONS",
+            "TRACE" => "TRACE",
+            "PATCH" => "PATCH",
+            _ => Self::METHOD_OTHER,
+        }
+    }
+
+    /// Record a completed request.
+    ///
+    /// `method` is the request method as received; it is reduced with
+    /// [`Self::bounded_method_label`] before it becomes a label, so a method
+    /// outside the standard set is counted under `<other>`.
     pub fn record_request(&self, route: &str, method: &str, status: u16, duration: Duration) {
+        let method = Self::bounded_method_label(method);
+
         self.request_duration
             .with_label_values(&[route, method])
             .observe(duration.as_secs_f64());
@@ -484,6 +533,17 @@ impl RequestMetrics {
         self.upstream_failures
             .with_label_values(&[upstream, route, reason])
             .inc();
+    }
+
+    /// Record a request that was not sent to the upstream again after an
+    /// error because it might have been acted on, its body could not be
+    /// replayed, or it had made the route's `max-attempts`.
+    ///
+    /// `reason` is one of a fixed set of values, `non_idempotent_method`,
+    /// `retry_buffer_truncated` or `max_attempts`, never taken from the
+    /// request.
+    pub fn record_retry_refused(&self, reason: &str) {
+        self.retries_refused.with_label_values(&[reason]).inc();
     }
 
     /// Update circuit breaker state
@@ -709,11 +769,15 @@ impl RequestMetrics {
             .observe(ratio);
     }
 
-    /// Record a failed body decompression
+    /// Record a failed body decompression, or a request body that is not
+    /// decoded
     ///
     /// # Arguments
-    /// * `encoding` - Content-Encoding (gzip, deflate, br)
-    /// * `reason` - Failure reason (ratio_exceeded, size_exceeded, invalid_data, unsupported)
+    /// * `encoding` - Content-Encoding (`gzip`, `deflate`, `br`, or `other`
+    ///   for any other coding or for several): a fixed set, so the label
+    ///   stays bounded
+    /// * `reason` - Failure reason (ratio_exceeded, size_exceeded,
+    ///   invalid_data, unsupported, io_error, not_decoded)
     pub fn record_decompression_failure(&self, encoding: &str, reason: &str) {
         self.decompression_total
             .with_label_values(&[encoding, reason])
@@ -987,6 +1051,54 @@ mod tests {
     fn status_label_groups_values_outside_the_status_code_range() {
         for status in [0u16, 1, 99, 1000, 1234, u16::MAX] {
             assert_eq!(status_str(status), "<other>", "status {status}");
+        }
+    }
+
+    #[test]
+    fn bounded_method_label_keeps_standard_methods() {
+        for method in [
+            "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+        ] {
+            assert_eq!(RequestMetrics::bounded_method_label(method), method);
+        }
+    }
+
+    #[test]
+    fn bounded_method_label_maps_other_methods_to_one_value() {
+        for method in ["PURGE", "PROPFIND", "X-Custom", "GETX", "GE", ""] {
+            assert_eq!(
+                RequestMetrics::bounded_method_label(method),
+                RequestMetrics::METHOD_OTHER,
+                "{method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_method_label_is_case_sensitive() {
+        for method in ["get", "Get", "post", "patch", "Options"] {
+            assert_eq!(
+                RequestMetrics::bounded_method_label(method),
+                RequestMetrics::METHOD_OTHER,
+                "{method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_method_label_is_the_same_string_on_every_call() {
+        // The standard methods, and values that map to `<other>`.
+        for method in [
+            "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+            "PURGE", "get", "",
+        ] {
+            let first = RequestMetrics::bounded_method_label(method);
+            let second = RequestMetrics::bounded_method_label(method);
+            assert_eq!(
+                first.as_ptr(),
+                second.as_ptr(),
+                "method {method:?} produced a new string on the second call"
+            );
         }
     }
 

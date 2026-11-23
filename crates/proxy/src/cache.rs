@@ -20,6 +20,7 @@ use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::RwLock;
 use pingora_cache::eviction::simple_lru::Manager as LruEvictionManager;
 use pingora_cache::eviction::EvictionManager;
+use pingora_cache::key::CacheKey;
 use pingora_cache::lock::CacheLock;
 use pingora_cache::storage::Storage;
 use pingora_cache::MemCache;
@@ -45,6 +46,17 @@ const DEFAULT_EVICTION_LIMIT_BYTES: usize = 100 * 1024 * 1024;
 
 /// Default lock timeout: 10 seconds
 const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 10;
+
+/// The longest freshness lifetime the cache applies, in seconds: 2^31, about
+/// 68 years.
+///
+/// A longer lifetime, from `max-age`, `s-maxage` or a route's
+/// `default-ttl-secs`, is applied as this one. RFC 9111 section 1.2.2 allows
+/// a cache to treat a delta-seconds value it cannot represent, or one whose
+/// calculations overflow, as 2147483648; the cache uses that value as its
+/// limit for every lifetime. A lifetime of `u64::MAX` seconds cannot be
+/// added to the current time.
+pub const MAX_FRESHNESS_LIFETIME_SECS: u64 = 2_147_483_648;
 
 /// Global cache configuration holder
 ///
@@ -265,6 +277,17 @@ impl Default for CacheConfig {
             exclude_paths: Vec::new(),
         }
     }
+}
+
+/// A stale grace period, in seconds, as the `u32` that Pingora's `CacheMeta`
+/// takes.
+///
+/// The config parser reads `stale-while-revalidate-secs` and
+/// `stale-if-error-secs` as at most `u32::MAX`. A longer period, which only a
+/// config built in code can hold, is passed on as the longest one there is,
+/// not as the few seconds its low 32 bits would make.
+pub(crate) fn grace_period_secs(secs: u64) -> u32 {
+    u32::try_from(secs).unwrap_or(u32::MAX)
 }
 
 /// HTTP cache statistics
@@ -510,19 +533,24 @@ impl CacheManager {
     }
 
     /// Parse max-age from Cache-Control header value
+    ///
+    /// A number too large for `u64` is read as `u64::MAX`. A value that is
+    /// not made of digits only (`-1`, `1.5`, `5s`) is ignored.
     pub fn parse_max_age(header_value: &str) -> Option<u64> {
         // Simple parsing of max-age directive
         for directive in header_value.split(',') {
             let directive = directive.trim();
-            if let Some(value) = directive.strip_prefix("max-age=") {
-                if let Ok(secs) = value.trim().parse::<u64>() {
-                    return Some(secs);
-                }
+            if let Some(secs) = directive
+                .strip_prefix("max-age=")
+                .and_then(parse_delta_seconds)
+            {
+                return Some(secs);
             }
-            if let Some(value) = directive.strip_prefix("s-maxage=") {
-                if let Ok(secs) = value.trim().parse::<u64>() {
-                    return Some(secs);
-                }
+            if let Some(secs) = directive
+                .strip_prefix("s-maxage=")
+                .and_then(parse_delta_seconds)
+            {
+                return Some(secs);
             }
         }
         None
@@ -535,6 +563,9 @@ impl CacheManager {
     }
 
     /// Calculate TTL from Cache-Control or use default
+    ///
+    /// The result is at most [`MAX_FRESHNESS_LIFETIME_SECS`], so it can always
+    /// be added to the current time.
     pub fn calculate_ttl(&self, route_id: &str, cache_control: Option<&str>) -> Duration {
         let config = self.get_route_config(route_id).unwrap_or_default();
 
@@ -546,12 +577,12 @@ impl CacheManager {
 
             // Use max-age if present
             if let Some(max_age) = Self::parse_max_age(cc) {
-                return Duration::from_secs(max_age);
+                return Duration::from_secs(max_age.min(MAX_FRESHNESS_LIFETIME_SECS));
             }
         }
 
         // Fall back to default TTL
-        Duration::from_secs(config.default_ttl_secs)
+        Duration::from_secs(config.default_ttl_secs.min(MAX_FRESHNESS_LIFETIME_SECS))
     }
 
     /// Determine if response should be served stale
@@ -813,15 +844,86 @@ fn extract_path_from_cache_key(cache_key: &str) -> Option<&str> {
     None
 }
 
+/// Build the key under which a request's response is stored and looked up.
+///
+/// The key is made of the route, the method, the host, the path and the query:
+///
+/// * The route is part of the key because the response depends on which route
+///   handled the request: its upstream, filters and headers. Two routes that
+///   match the same host, path and query keep separate entries.
+/// * The host is normalized with the same rules route matching uses (port and
+///   trailing dot removed, lowercased), so requests for different hosts never
+///   share an entry, while spellings of one host do.
+/// * `HEAD` uses the key of `GET`. Pingora fetches a cacheable `HEAD` from the
+///   upstream as a `GET`, stores the full response, and answers `HEAD` from
+///   that entry without a body. Any other method gets an entry of its own.
+/// * Each component is length-prefixed, so two requests that differ in any
+///   component can never encode to the same bytes, whatever characters the
+///   components contain.
+///
+/// Only the primary key is hashed by Pingora. The user tag is left empty
+/// because `rebuild_eviction_state` in `disk_cache.rs` re-admits entries found
+/// on disk at startup with an empty tag; a different tag here would make the
+/// eviction state disagree with the keys requests use.
+///
+/// This is the key of the stored response. [`CacheManager::generate_cache_key`]
+/// builds a different, readable string that purge requests are matched against.
+pub(crate) fn response_cache_key(
+    route_id: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    query: Option<&str>,
+) -> CacheKey {
+    let method = if method == "HEAD" { "GET" } else { method };
+    let host = crate::routing::normalize_host(host);
+
+    // Four 8-byte lengths (route, method, host, path), plus the 1-byte query
+    // marker and, if there is a query, its 8-byte length: 32 + 1 + 8 = 41.
+    let mut primary = Vec::with_capacity(
+        route_id.len() + method.len() + host.len() + path.len() + query.map_or(0, str::len) + 41,
+    );
+    push_length_prefixed(&mut primary, route_id.as_bytes());
+    push_length_prefixed(&mut primary, method.as_bytes());
+    push_length_prefixed(&mut primary, host.as_bytes());
+    push_length_prefixed(&mut primary, path.as_bytes());
+    match query {
+        None => primary.push(0),
+        Some(query) => {
+            primary.push(1);
+            push_length_prefixed(&mut primary, query.as_bytes());
+        }
+    }
+
+    CacheKey::new(primary, "")
+}
+
+/// Append `component` to `buf`, preceded by its length as eight big-endian bytes.
+fn push_length_prefixed(buf: &mut Vec<u8>, component: &[u8]) {
+    buf.extend_from_slice(&(component.len() as u64).to_be_bytes());
+    buf.extend_from_slice(component);
+}
+
 impl Default for CacheManager {
     fn default() -> Self {
         Self::new()
     }
 }
 
+/// Parse a delta-seconds value: digits only. A number too large for `u64` is
+/// `u64::MAX`; anything else is `None`.
+fn parse_delta_seconds(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(value.parse::<u64>().unwrap_or(u64::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pingora_cache::key::{CacheHashKey, HashBinary};
 
     #[test]
     fn test_cache_key_generation() {
@@ -835,6 +937,184 @@ mod tests {
             Some("page=1&limit=10"),
         );
         assert_eq!(key_with_query, "GET:example.com:/api/users?page=1&limit=10");
+    }
+
+    /// The storage hash of the key, which is what a cache lookup compares.
+    fn stored_in(
+        route_id: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        query: Option<&str>,
+    ) -> HashBinary {
+        response_cache_key(route_id, method, host, path, query).primary_bin()
+    }
+
+    /// The same, for a request handled by the route `api`.
+    fn stored(method: &str, host: &str, path: &str, query: Option<&str>) -> HashBinary {
+        stored_in("api", method, host, path, query)
+    }
+
+    #[test]
+    fn response_cache_key_is_stable_for_identical_requests() {
+        assert_eq!(
+            stored("GET", "example.com", "/api/users", Some("page=1")),
+            stored("GET", "example.com", "/api/users", Some("page=1")),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_differs_when_only_the_host_differs() {
+        assert_ne!(
+            stored("GET", "a.example", "/api/users", None),
+            stored("GET", "b.example", "/api/users", None),
+        );
+        assert_ne!(
+            stored("GET", "a.example", "/api/users", Some("page=1")),
+            stored("GET", "b.example", "/api/users", Some("page=1")),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_differs_when_only_the_route_differs() {
+        assert_ne!(
+            stored_in("alpha", "GET", "example.com", "/x", None),
+            stored_in("beta", "GET", "example.com", "/x", None),
+        );
+        assert_eq!(
+            stored_in("alpha", "GET", "example.com", "/x", None),
+            stored_in("alpha", "GET", "example.com", "/x", None),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_differs_when_only_the_path_or_query_differs() {
+        let base = stored("GET", "example.com", "/api/users", Some("page=1"));
+        assert_ne!(
+            base,
+            stored("GET", "example.com", "/api/posts", Some("page=1"))
+        );
+        assert_ne!(
+            base,
+            stored("GET", "example.com", "/api/users", Some("page=2"))
+        );
+        assert_ne!(base, stored("GET", "example.com", "/api/users", None));
+    }
+
+    #[test]
+    fn response_cache_key_ignores_host_case_port_and_trailing_dot() {
+        let canonical = stored("GET", "example.com", "/x", None);
+        for host in [
+            "Example.COM",
+            "example.com:8080",
+            "example.com.",
+            "EXAMPLE.com.:443",
+        ] {
+            assert_eq!(canonical, stored("GET", host, "/x", None), "host {host:?}");
+        }
+        assert_eq!(
+            stored("GET", "[::1]", "/x", None),
+            stored("GET", "[::1]:8080", "/x", None),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_does_not_merge_hosts_that_normalize_differently() {
+        assert_ne!(
+            stored("GET", "example.com", "/x", None),
+            stored("GET", "www.example.com", "/x", None),
+        );
+        assert_ne!(
+            stored("GET", "[::1]", "/x", None),
+            stored("GET", "[::2]", "/x", None),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_keeps_host_path_and_query_boundaries_distinct() {
+        // The same characters split differently between components.
+        assert_ne!(
+            stored("GET", "ab", "/c", None),
+            stored("GET", "a", "b/c", None),
+        );
+        assert_ne!(
+            stored("GET", "a", "/b/c", None),
+            stored("GET", "a/b", "/c", None),
+        );
+        assert_ne!(
+            stored("GET", "a", "/b", Some("c")),
+            stored("GET", "a", "/b?c", None),
+        );
+        assert_ne!(
+            stored("GET", "a", "/b", Some("c:d")),
+            stored("GET", "a", "/b:c", Some("d")),
+        );
+        // An empty query is not the same request as no query.
+        assert_ne!(
+            stored("GET", "a", "/b", Some("")),
+            stored("GET", "a", "/b", None),
+        );
+        // The method and host boundary, for methods other than GET and HEAD.
+        assert_ne!(stored("X", "ab", "/c", None), stored("Xa", "b", "/c", None));
+        // The route and method boundary.
+        assert_ne!(
+            stored_in("r", "GETx", "a", "/b", None),
+            stored_in("rGET", "x", "a", "/b", None),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_shares_one_entry_between_get_and_head() {
+        assert_eq!(
+            stored("GET", "example.com", "/x", Some("q=1")),
+            stored("HEAD", "example.com", "/x", Some("q=1")),
+        );
+    }
+
+    #[test]
+    fn response_cache_key_separates_other_methods_from_get() {
+        let get = stored("GET", "example.com", "/x", None);
+        assert_ne!(get, stored("POST", "example.com", "/x", None));
+        assert_ne!(
+            stored("POST", "example.com", "/x", None),
+            stored("PUT", "example.com", "/x", None)
+        );
+    }
+
+    #[test]
+    fn response_cache_key_carries_no_user_tag() {
+        assert_eq!(
+            response_cache_key("api", "GET", "example.com", "/x", None).user_tag(),
+            ""
+        );
+    }
+
+    #[test]
+    fn purge_matches_a_path_whatever_host_the_cached_entry_was_requested_for() {
+        let manager = CacheManager::new();
+        manager.purge("/api/users/123");
+
+        for host in ["a.example", "b.example", "localhost"] {
+            let cache_key = CacheManager::generate_cache_key("GET", host, "/api/users/123", None);
+            assert!(manager.should_invalidate(&cache_key), "host {host:?}");
+        }
+        let other = CacheManager::generate_cache_key("GET", "a.example", "/api/users/456", None);
+        assert!(!manager.should_invalidate(&other));
+    }
+
+    #[test]
+    fn a_grace_period_that_fits_u32_is_passed_on_as_it_is() {
+        assert_eq!(grace_period_secs(0), 0);
+        assert_eq!(grace_period_secs(60), 60);
+        assert_eq!(grace_period_secs(u64::from(u32::MAX)), u32::MAX);
+    }
+
+    #[test]
+    fn a_grace_period_longer_than_u32_is_the_longest_one_not_a_wrapped_one() {
+        // 2^32 is 0 and 2^32 + 5 is 5 under `as u32`.
+        assert_eq!(grace_period_secs(u64::from(u32::MAX) + 1), u32::MAX);
+        assert_eq!(grace_period_secs(u64::from(u32::MAX) + 6), u32::MAX);
+        assert_eq!(grace_period_secs(u64::MAX), u32::MAX);
     }
 
     #[test]
@@ -940,6 +1220,116 @@ mod tests {
         // No-store returns zero
         let ttl = manager.calculate_ttl("api", Some("no-store"));
         assert_eq!(ttl.as_secs(), 0);
+    }
+
+    /// 2^31 seconds, written out so the tests do not depend on the constant.
+    const LARGEST_LIFETIME: Duration = Duration::from_secs(2_147_483_648);
+
+    fn manager_with_default_ttl(default_ttl_secs: u64) -> CacheManager {
+        let manager = CacheManager::new();
+        manager.register_route(
+            "api",
+            CacheConfig {
+                enabled: true,
+                default_ttl_secs,
+                ..Default::default()
+            },
+        );
+        manager
+    }
+
+    #[test]
+    fn parse_max_age_reads_a_value_too_large_for_u64_as_the_largest_value() {
+        for value in [
+            "max-age=18446744073709551615",
+            "max-age=18446744073709551616",
+            "public, s-maxage=99999999999999999999999",
+        ] {
+            assert_eq!(
+                CacheManager::parse_max_age(value),
+                Some(u64::MAX),
+                "{value}"
+            );
+        }
+        // Values that are not a number are ignored, however long they are.
+        for value in [
+            "max-age=-1",
+            "max-age=1.5",
+            "max-age=",
+            "max-age=99999999999999999999999x",
+            "max-age=99999999999999999999999.5",
+        ] {
+            assert_eq!(CacheManager::parse_max_age(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn calculate_ttl_applies_a_longer_lifetime_as_2_pow_31_seconds() {
+        let manager = manager_with_default_ttl(600);
+        for cache_control in [
+            "max-age=18446744073709551615",
+            "s-maxage=18446744073709551615",
+            "max-age=9223372036854775807",
+            "max-age=2147483649",
+            "public, max-age=99999999999999999999999",
+        ] {
+            assert_eq!(
+                manager.calculate_ttl("api", Some(cache_control)),
+                LARGEST_LIFETIME,
+                "{cache_control}"
+            );
+        }
+    }
+
+    #[test]
+    fn calculate_ttl_leaves_lifetimes_up_to_2_pow_31_seconds_as_they_are() {
+        let manager = manager_with_default_ttl(600);
+        assert_eq!(
+            manager.calculate_ttl("api", Some("max-age=2147483648")),
+            LARGEST_LIFETIME
+        );
+        assert_eq!(
+            manager.calculate_ttl("api", Some("s-maxage=2147483647")),
+            Duration::from_secs(2_147_483_647)
+        );
+        assert_eq!(
+            manager.calculate_ttl("api", Some("max-age=31536000")),
+            Duration::from_secs(31_536_000)
+        );
+    }
+
+    #[test]
+    fn calculate_ttl_applies_a_longer_route_default_as_2_pow_31_seconds() {
+        for default_ttl_secs in [2_147_483_649, u64::MAX] {
+            let manager = manager_with_default_ttl(default_ttl_secs);
+            assert_eq!(manager.calculate_ttl("api", None), LARGEST_LIFETIME);
+            // A `Cache-Control` without `max-age` falls back to the same default.
+            assert_eq!(
+                manager.calculate_ttl("api", Some("public")),
+                LARGEST_LIFETIME
+            );
+        }
+    }
+
+    #[test]
+    fn a_calculated_lifetime_can_always_be_added_to_the_current_time() {
+        let now = std::time::SystemTime::now();
+        let manager = manager_with_default_ttl(u64::MAX);
+        for cache_control in [
+            None,
+            Some("max-age=18446744073709551615"),
+            Some("s-maxage=18446744073709551615"),
+            Some("max-age=9223372036854775807"),
+            Some("max-age=2147483648"),
+            Some("max-age=2147483649"),
+            Some("max-age=99999999999999999999999"),
+        ] {
+            let ttl = manager.calculate_ttl("api", cache_control);
+            assert!(
+                now.checked_add(ttl).is_some(),
+                "{cache_control:?} gave a lifetime of {ttl:?}, which does not fit after the current time"
+            );
+        }
     }
 
     // ========================================================================
