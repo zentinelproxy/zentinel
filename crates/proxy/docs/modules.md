@@ -729,12 +729,16 @@ again by this, and neither is one that failed to load, until it changes. The
 interval is not configurable.
 
 To replace a database file, write the complete new file in the same directory
-and rename it over the old one (`mv new.mmdb GeoLite2-Country.mmdb`). Do not
-overwrite the file in place: an IP2Location database is memory-mapped, so a
-file that is rewritten while it is in use is read half-written, and one that
-becomes shorter can stop the process (`SIGBUS`) when a lookup reads past its
-new end. A MaxMind database is read into memory when it opens, so this does not
-apply to it, but the rename is still the way to replace it.
+and rename it over the old one (`mv new.mmdb GeoLite2-Country.mmdb`). Check the
+new file before it is renamed into place, for example against the checksum its
+provider publishes: the checks made when a database opens keep a file that is
+not completely written from being used, and do not show that its data is
+correct. Do not overwrite the file in place: an IP2Location database is
+memory-mapped, so a file that is rewritten while it is in use is read
+half-written, and one that becomes shorter can stop the process (`SIGBUS`)
+when a lookup reads past its new end. A MaxMind database is read into memory
+when it opens, so this does not apply to it, but the rename is still the way to
+replace it.
 
 ### `decompression`
 
