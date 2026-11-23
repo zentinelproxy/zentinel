@@ -278,6 +278,19 @@ whose listener is bound to loopback, as the embedded default configuration does
 for `metrics` (see
 [Builtin routes and listeners](kdl-format.md#builtin-routes-and-listeners)).
 
+A `builtin` route's `filters` apply to it as they do to a proxied route's
+request: rate limit, geo, redirect and CORS preflight, and agent filters run
+before the handler answers (agents get the `request-headers` event only), and
+`headers` and CORS filters apply to its response. A route with `filters` passes
+every check a proxied route passes first: `rate-limits` (`global`,
+`default-rps`) and the route's own rate limit, the request-body limit,
+`max-header-count` and `max-header-size`, and the WebSocket upgrade check. Do
+not put `filters` on a route that is probed for health. A route with no
+`filters` is answered first, before any of these checks, and calls no agent:
+`policies { rate-limit }`, `max-body-size`, `rate-limits { global }` and
+`default-rps` do not apply to it. No `builtin` route is refused by
+`limits { max-in-flight-requests }`.
+
 ### RoutePolicies
 
 | Property | Type | Default | Description |
@@ -550,11 +563,11 @@ Reusable filter definitions.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `database-path` | `string` | **required** | Path to GeoIP database |
-| `database-type` | `string` | - | Database type: `maxmind`, `ip2location` |
-| `action` | `string` | `"block"` | Action: `block`, `allow`, `log-only` |
-| `countries` | `[string]` | `[]` | ISO country codes |
-| `on-failure` | `string` | `"open"` | Failure mode: `open`, `closed` |
+| `database-path` | `string` | **required** | Path to GeoIP database. The file must open at startup, or Zentinel does not start; `zentinel test` and `zentinel validate` open it too. A reload whose configuration names a file that does not open is rejected |
+| `database-type` | `string` | - | Database type: `maxmind`, `ip2location`. Taken from the extension of `database-path` when unset (`.mmdb` is MaxMind, `.bin` is IP2Location, in any case). Required when the extension is neither. Any other value is an error |
+| `action` | `string` | `"block"` | Action: `block`, `allow`, `log-only`. Any other value is an error |
+| `countries` | `[string]` | `[]` | ISO 3166-1 alpha-2 codes: two uppercase ASCII letters. KDL upper-cases what is written; JSON and TOML are not changed, so a lower-case code there is an error. Every KDL argument is read, and each may hold a comma-separated list: `countries "RU" "CN"` and `countries "RU,CN"` are the same. Must not be empty when `action` is `allow` |
+| `on-failure` | `string` | `"open"` | Failure mode when a lookup fails: `open`, `closed`. Any other value is an error |
 | `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
@@ -1017,6 +1030,10 @@ which a single-file config ignores.
 | `max-header-count` | `u32` | `100` | Max number of headers |
 | `max-body-size` | `u64` | `10485760` | Max request body size |
 | `max-connections-per-client` | `u32` | unlimited | Max connections per client (not set: no limit): per IPv4 address, or per IPv6 prefix (see `client-ipv6-prefix-length` in the Server block) |
+
+`max-header-size` and `max-header-count` apply to every request that reaches
+the route's filters: proxied routes, `static` routes, and `builtin` routes
+that have `filters`.
 
 ---
 
