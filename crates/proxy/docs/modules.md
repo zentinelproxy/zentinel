@@ -231,6 +231,8 @@ Scope-aware circuit breakers for failure isolation.
 impl ScopedCircuitBreakerManager {
     pub fn set_scope_config(&self, scope: &Scope, config: &CircuitBreakerConfig);
     pub fn get_breaker(&self, scope: &Scope, upstream: &str) -> CircuitBreaker;
+    pub fn admit(&self, scope: &Scope, upstream: &str) -> Admission;
+    pub fn release_half_open_slot(&self, scope: &Scope, upstream: &str, slot: TrialSlot);
     pub fn record_success(&self, scope: &Scope, upstream: &str);
     pub fn record_failure(&self, scope: &Scope, upstream: &str);
 }
@@ -402,6 +404,10 @@ route "/ws" {
     websocket-inspection #false
 }
 ```
+
+See [WebSocket Inspection](websocket.md) for what a route with
+`websocket-inspection #true` does with extensions, the frame size limit, and
+frames that cannot be decoded.
 
 ---
 
@@ -666,6 +672,14 @@ Structured logging for access, errors, and audit.
 **Log Formats:**
 - `Json` - Structured JSON
 - `Combined` - Apache/nginx combined format
+
+An access log entry records the request as it arrived. In the `Combined` format
+the request line is the method, the path, the query string when there is one, and
+the HTTP version (`HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`): `GET /search?q=a HTTP/2.0`.
+In the `Json` format the query string is the `query` field, left out when the
+request has none, and the entry has no field for the HTTP version. The
+`access-log` setting `fields { query #false }` leaves the query string out of
+both formats. See `AccessLogConfig` in `crates/config/docs/schema.md`.
 
 Each log file is opened independently: an access or error log that cannot be
 opened is reported and left off without affecting the others, while a
