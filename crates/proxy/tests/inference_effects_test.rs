@@ -1275,6 +1275,13 @@ fn inference_health_check_takes_a_provider_out() {
             "the provider without the model stayed in rotation"
         );
         let response = send(setup.port, "/checked/chat", Some(&prompt), &[]);
+        // Until the first probes complete a target can count as down, so a
+        // 503 while the check settles is not a failure.
+        if response.status == 503 {
+            streak = 0;
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         assert_eq!(response.status, 200, "{}", response.body);
         if response.header("x-backend") == Some("listing") {
             streak += 1;
@@ -1286,6 +1293,7 @@ fn inference_health_check_takes_a_provider_out() {
     let served = setup.missing.requests_to("/checked/").len();
     for _ in 0..10 {
         let response = send(setup.port, "/checked/chat", Some(&prompt), &[]);
+        assert_eq!(response.status, 200, "{}", response.body);
         assert_eq!(response.header("x-backend"), Some("listing"));
     }
     assert_eq!(setup.missing.requests_to("/checked/").len(), served);
