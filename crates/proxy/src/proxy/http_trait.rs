@@ -4663,6 +4663,9 @@ impl ProxyHttp for ZentinelProxy {
                                 .calculate_cost(route_id, model, input_tokens, output_tokens)
                             {
                                 ctx.inference_request_cost = Some(cost_result.total_cost);
+                                if let Some(metrics) = crate::inference::get_inference_metrics() {
+                                    metrics.record_cost(route_id, &cost_result, &ctx.scope());
+                                }
 
                                 trace!(
                                     correlation_id = %ctx.trace_id,
