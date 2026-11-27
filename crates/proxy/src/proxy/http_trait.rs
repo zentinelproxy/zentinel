@@ -43,6 +43,10 @@ use super::ZentinelProxy;
 use zentinel_common::observability::RequestMetrics;
 use zentinel_common::types::is_idempotent_method;
 
+/// How much of an inference response that is not streamed is kept to read
+/// the provider's `usage` from. A larger body is not read for it.
+const INFERENCE_USAGE_BODY_LIMIT: usize = 1024 * 1024;
+
 /// The IP socket address behind a Pingora endpoint, if it has one.
 ///
 /// Unix-domain listeners carry no `SocketAddr` to resolve against a configured
@@ -3351,6 +3355,18 @@ impl ProxyHttp for ZentinelProxy {
                 "Processing response body chunk"
             );
 
+            // Keep the body of a response that is not streamed, to read the
+            // provider's `usage` from in `logging`.
+            if ctx.inference_rate_limit_enabled && ctx.inference_streaming_counter.is_none() {
+                if let Some(kept) = ctx.inference_response_body.as_mut() {
+                    if kept.len() + chunk.len() <= INFERENCE_USAGE_BODY_LIMIT {
+                        kept.extend_from_slice(chunk);
+                    } else {
+                        ctx.inference_response_body = None;
+                    }
+                }
+            }
+
             // Process SSE chunks for streaming token counting
             if let Some(ref mut counter) = ctx.inference_streaming_counter {
                 let result = counter.process_chunk(chunk);
@@ -4564,16 +4580,21 @@ impl ProxyHttp for ZentinelProxy {
                     }
                 }
 
-                // Response body would require buffering, which is expensive
-                // For non-streaming, most LLM APIs provide token counts in headers
-                // For streaming, we use the accumulated SSE content
-                let empty_body: &[u8] = &[];
+                // A response that is not streamed: its body as kept by
+                // `response_body_filter` (empty when streamed or too large),
+                // for the provider's `usage`.
+                let response_body = if ctx.inference_streaming_response {
+                    Vec::new()
+                } else {
+                    ctx.inference_response_body.take().unwrap_or_default()
+                };
+                let body_usage = crate::inference::usage_from_body(&response_body);
 
                 if let Some(actual_estimate) = self.inference_rate_limit_manager.record_actual(
                     route_id,
                     rate_limit_key,
                     &response_headers,
-                    empty_body,
+                    &response_body,
                     ctx.inference_estimated_tokens,
                 ) {
                     // Use streaming result if available and header extraction failed
@@ -4649,6 +4670,9 @@ impl ProxyHttp for ZentinelProxy {
                                 let input =
                                     streaming.input_tokens.unwrap_or(ctx.inference_input_tokens);
                                 let output = streaming.output_tokens;
+                                (input, output)
+                            } else if let Some((input, output)) = body_usage {
+                                // The provider's own count in the response body
                                 (input, output)
                             } else {
                                 // Fallback: estimate output from total - input

@@ -68,7 +68,7 @@ pub use streaming::{
     is_sse_response, StreamingTokenCounter, StreamingTokenResult, TokenCountSource,
 };
 pub use tiktoken::{tiktoken_manager, TiktokenEncoding, TiktokenManager};
-pub use tokens::{TokenCounter, TokenEstimate, TokenSource};
+pub use tokens::{usage_from_body, TokenCounter, TokenEstimate, TokenSource};
 
 use zentinel_config::{InferenceConfig, InferenceProvider};
 
