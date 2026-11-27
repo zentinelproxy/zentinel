@@ -2521,8 +2521,16 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
-        // Initialize streaming token counter for SSE responses on inference routes
-        if ctx.inference_rate_limit_enabled {
+        // Initialize streaming token counter for SSE responses on inference
+        // routes that count tokens or check responses for PII
+        let checks_response_pii = ctx
+            .route_config
+            .as_ref()
+            .and_then(|r| r.inference.as_ref())
+            .and_then(|i| i.guardrails.as_ref())
+            .and_then(|g| g.pii_detection.as_ref())
+            .is_some_and(|pii| pii.enabled);
+        if ctx.inference_rate_limit_enabled || checks_response_pii {
             // Check if this is an SSE response
             let content_type = upstream_response
                 .headers
@@ -4474,6 +4482,84 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
+        // PII detection guardrail (for streaming inference responses), with
+        // or without a token limit, budget or cost attribution on the route
+        if ctx.inference_streaming_response {
+            if let Some(ref route_config) = ctx.route_config {
+                if let Some(ref inference) = route_config.inference {
+                    if let Some(ref guardrails) = inference.guardrails {
+                        if let Some(ref pii_config) = guardrails.pii_detection {
+                            if pii_config.enabled {
+                                // Get accumulated content from streaming counter
+                                if let Some(ref counter) = ctx.inference_streaming_counter {
+                                    let response_content = counter.content();
+                                    if !response_content.is_empty() {
+                                        let pii_result = self
+                                            .guardrail_processor
+                                            .check_pii(
+                                                pii_config,
+                                                response_content,
+                                                ctx.route_id.as_deref(),
+                                                ctx.agent_correlation_id(),
+                                            )
+                                            .await;
+
+                                        match pii_result {
+                                            crate::inference::PiiCheckResult::Detected {
+                                                detections,
+                                                redacted_content: _,
+                                            } => {
+                                                warn!(
+                                                    correlation_id = %ctx.trace_id,
+                                                    agent_correlation_id = %ctx.agent_correlation_id(),
+                                                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                                                    detection_count = detections.len(),
+                                                    "PII detected in inference response"
+                                                );
+
+                                                // Store detection categories for logging
+                                                ctx.pii_detection_categories = detections
+                                                    .iter()
+                                                    .map(|d| d.category.clone())
+                                                    .collect();
+
+                                                // Record metrics for each category
+                                                for detection in &detections {
+                                                    self.metrics.record_pii_detected(
+                                                        ctx.route_id
+                                                            .as_deref()
+                                                            .unwrap_or("unknown"),
+                                                        &detection.category,
+                                                    );
+                                                }
+                                            }
+                                            crate::inference::PiiCheckResult::Clean => {
+                                                trace!(
+                                                    correlation_id = %ctx.trace_id,
+                                                    "No PII detected in response"
+                                                );
+                                            }
+                                            crate::inference::PiiCheckResult::Error {
+                                                message,
+                                                ..
+                                            } => {
+                                                debug!(
+                                                    correlation_id = %ctx.trace_id,
+                                                    agent_correlation_id = %ctx.agent_correlation_id(),
+                                                    error = %message,
+                                                    "PII detection check failed"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Record actual token usage for inference rate limiting
         // This adjusts the token bucket based on actual vs estimated tokens
         if ctx.inference_rate_limit_enabled {
@@ -4506,78 +4592,6 @@ impl ProxyHttp for ZentinelProxy {
                         content_length = result.content_length,
                         "Finalized streaming token count"
                     );
-                }
-
-                // PII detection guardrail (for streaming inference responses)
-                if ctx.inference_streaming_response {
-                    if let Some(ref route_config) = ctx.route_config {
-                        if let Some(ref inference) = route_config.inference {
-                            if let Some(ref guardrails) = inference.guardrails {
-                                if let Some(ref pii_config) = guardrails.pii_detection {
-                                    if pii_config.enabled {
-                                        // Get accumulated content from streaming counter
-                                        if let Some(ref counter) = ctx.inference_streaming_counter {
-                                            let response_content = counter.content();
-                                            if !response_content.is_empty() {
-                                                let pii_result = self
-                                                    .guardrail_processor
-                                                    .check_pii(
-                                                        pii_config,
-                                                        response_content,
-                                                        ctx.route_id.as_deref(),
-                                                        ctx.agent_correlation_id(),
-                                                    )
-                                                    .await;
-
-                                                match pii_result {
-                                                    crate::inference::PiiCheckResult::Detected {
-                                                        detections,
-                                                        redacted_content: _,
-                                                    } => {
-                                                        warn!(
-                                                            correlation_id = %ctx.trace_id,
-                                                            agent_correlation_id = %ctx.agent_correlation_id(),
-                                                            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                                                            detection_count = detections.len(),
-                                                            "PII detected in inference response"
-                                                        );
-
-                                                        // Store detection categories for logging
-                                                        ctx.pii_detection_categories = detections
-                                                            .iter()
-                                                            .map(|d| d.category.clone())
-                                                            .collect();
-
-                                                        // Record metrics for each category
-                                                        for detection in &detections {
-                                                            self.metrics.record_pii_detected(
-                                                                ctx.route_id.as_deref().unwrap_or("unknown"),
-                                                                &detection.category,
-                                                            );
-                                                        }
-                                                    }
-                                                    crate::inference::PiiCheckResult::Clean => {
-                                                        trace!(
-                                                            correlation_id = %ctx.trace_id,
-                                                            "No PII detected in response"
-                                                        );
-                                                    }
-                                                    crate::inference::PiiCheckResult::Error { message, .. } => {
-                                                        debug!(
-                                                            correlation_id = %ctx.trace_id,
-                                                            agent_correlation_id = %ctx.agent_correlation_id(),
-                                                            error = %message,
-                                                            "PII detection check failed"
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
 
                 // A response that is not streamed: its body as kept by
