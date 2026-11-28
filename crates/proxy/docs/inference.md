@@ -568,6 +568,25 @@ route "/v1/chat/completions" {
 }
 ```
 
+The model is the one the request names: the `x-model` / `x-model-id` header,
+else the `model` field of the JSON request body, which is read before the
+upstream is chosen on any route whose fallback has a `model-mapping` (with or
+without token limits). Keys are exact names or `*` glob patterns, exact names
+first.
+
+When the request falls back to an upstream whose mapping matches, the body
+sent to that upstream names the mapped model: the string value of the body's
+top-level `model` is replaced, and every other byte of the body is forwarded
+as the client sent it. `Content-Length` is set to the new length. The response
+carries `X-Model-Mapping: <original> -> <mapped>`, and
+`zentinel_fallback_model_mapping_total` counts it.
+
+The body is not rewritten (and is forwarded unchanged) when it has a
+`Content-Encoding` (it is not decompressed), is not a JSON object, or has no
+top-level `model` string naming the original model (e.g. the model was named
+only in a header). A retry of a fallback attempt is sent the rewritten body
+again.
+
 ## Streaming Support
 
 Token counting for Server-Sent Event (SSE) streaming responses.
@@ -610,29 +629,34 @@ Special load balancing algorithm for LLM endpoints.
 
 ### Least Tokens Queued
 
-```rust
-pub struct LeastTokensQueuedBalancer {
-    targets: Vec<InferenceTarget>,
-}
+An upstream with `load-balancing "least_tokens_queued"` sends each request to
+the target with the shortest estimated queue: the tokens of the requests it is
+working on, divided by its measured throughput (tokens per second, a moving
+average, 100 to start with).
 
-pub struct InferenceTarget {
-    address: SocketAddr,
-    queued_tokens: AtomicU64,
-    processing_tokens: AtomicU64,
-    max_tokens: u64,
-}
-
-impl LeastTokensQueuedBalancer {
-    pub fn select(&self, estimated_tokens: u64) -> Option<&InferenceTarget> {
-        // Find target with lowest (queued + processing) tokens
-        // that has capacity for the estimated tokens
-        self.targets
-            .iter()
-            .filter(|t| t.has_capacity(estimated_tokens))
-            .min_by_key(|t| t.total_tokens())
-    }
+```kdl
+upstream "llm" {
+    target "gpu-1:8000"
+    target "gpu-2:8000"
+    load-balancing "least_tokens_queued"
 }
 ```
+
+A request's tokens are the estimate of its body: the one the token rate limit,
+budget or cost attribution makes, or, on a route without them, one made the
+same way (four characters a token) for this balancer. The tokens are queued on
+the chosen target when it is selected, and taken off when the request ends,
+whichever way: answered, failed, retried on another target (where they move
+with it), or abandoned by the client. An answered request also updates the
+target's throughput. A request with no body queues nothing, and
+targets with equal queues go to the first.
+
+`zentinel_least_tokens_queued_tokens{target}` shows the tokens queued on each
+target. The queues are kept per configured target (`gpu-1:8000`), not per
+address it resolves to.
+
+The route-level `inference { routing { strategy ... } }` block plays no part:
+an upstream's strategy is its `load-balancing` setting.
 
 ### Inference Health Checks
 

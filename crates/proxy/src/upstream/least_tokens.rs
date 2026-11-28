@@ -7,14 +7,34 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use prometheus::{register_int_gauge_vec, IntGaugeVec};
 use tokio::sync::RwLock;
 use tracing::{debug, trace};
 
 use zentinel_common::errors::{ZentinelError, ZentinelResult};
 
 use super::{LoadBalancer, RequestContext, TargetSelection, UpstreamTarget};
+
+/// `zentinel_least_tokens_queued_tokens{target}`: the estimated tokens of the
+/// requests a `least_tokens_queued` balancer has sent to a target and that
+/// have not ended yet (summed over the pools that share the target).
+static QUEUED_TOKENS: LazyLock<Option<IntGaugeVec>> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "zentinel_least_tokens_queued_tokens",
+        "Estimated tokens of in-flight requests queued on a least_tokens_queued target",
+        &["target"]
+    )
+    .ok()
+});
+
+fn record_queued(target: &str, delta: i64) {
+    if let Some(gauge) = QUEUED_TOKENS.as_ref() {
+        gauge.with_label_values(&[target]).add(delta);
+    }
+}
 
 /// Configuration for the least tokens queued balancer
 #[derive(Debug, Clone)]
@@ -76,11 +96,17 @@ impl TargetMetrics {
         self.queued_requests.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Remove tokens from the queue of a request that was not served (it
+    /// failed, or ended before an answer): no throughput is measured.
+    fn cancel(&self, tokens: u64) {
+        self.queued_tokens.fetch_saturating_sub(tokens);
+        self.queued_requests.fetch_saturating_sub(1);
+    }
+
     /// Remove tokens from queue and update TPS (when request completes)
     fn dequeue(&self, tokens: u64, duration: Duration, ewma_alpha: f64) {
         // Remove from queue
-        self.queued_tokens.fetch_saturating_sub(tokens);
-        self.queued_requests.fetch_saturating_sub(1);
+        self.cancel(tokens);
 
         // Update totals
         self.total_tokens.fetch_add(tokens, Ordering::Relaxed);
@@ -218,6 +244,43 @@ pub struct LeastTokensQueuedTargetStats {
 
 #[async_trait]
 impl LoadBalancer for LeastTokensQueuedBalancer {
+    fn queues_tokens(&self) -> bool {
+        true
+    }
+
+    fn enqueue_request_tokens(&self, address: &str, tokens: u64) {
+        if self.metrics.contains_key(address) {
+            record_queued(address, tokens as i64);
+        }
+        self.enqueue_tokens(address, tokens);
+    }
+
+    fn queued_tokens(&self, address: &str) -> Option<u64> {
+        self.metrics
+            .get(address)
+            .map(|m| m.queued_tokens.load(Ordering::Relaxed))
+    }
+
+    fn dequeue_request_tokens(&self, address: &str, tokens: u64, served_in: Option<Duration>) {
+        if self.metrics.contains_key(address) {
+            record_queued(address, -(tokens as i64));
+        }
+        match served_in {
+            Some(duration) => self.dequeue_tokens(address, tokens, duration),
+            None => {
+                if let Some(metrics) = self.metrics.get(address) {
+                    metrics.cancel(tokens);
+                    trace!(
+                        target = address,
+                        tokens = tokens,
+                        queued = metrics.queued_tokens.load(Ordering::Relaxed),
+                        "Dequeued tokens of an unserved request"
+                    );
+                }
+            }
+        }
+    }
+
     async fn select(&self, _context: Option<&RequestContext>) -> ZentinelResult<TargetSelection> {
         trace!(
             total_targets = self.targets.len(),

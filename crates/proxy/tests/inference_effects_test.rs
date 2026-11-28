@@ -48,7 +48,8 @@ const SSN: &str = "123-45-6789";
 /// - `x-test-stream: 1`: an SSE stream instead of a JSON body;
 /// - `x-test-format: anthropic`: the Anthropic shape instead of OpenAI's;
 /// - `x-test-content: <text>`: the answer's text;
-/// - `x-test-delay-ms: <ms>`: wait that long before answering.
+/// - `x-test-delay-ms: <ms>`: wait that long before answering;
+/// - `x-test-drop: 1`: close the connection without answering.
 ///
 /// `GET /v1/models` lists `models`. Every answer carries `X-Backend: <name>`.
 struct Provider {
@@ -306,6 +307,11 @@ fn spawn_provider(name: &'static str, models: &'static [&'static str]) -> (u16, 
                 provider.in_flight.fetch_add(1, Ordering::SeqCst);
                 if let Some(ms) = header(&head, "x-test-delay-ms").and_then(|d| d.parse().ok()) {
                     std::thread::sleep(Duration::from_millis(ms));
+                }
+                if header(&head, "x-test-drop") == Some("1") {
+                    // Close the connection without an answer.
+                    provider.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
                 }
                 let _ = write!(
                     stream,
@@ -714,6 +720,25 @@ routes {{
                 tokens-per-minute 1000000
                 burst-tokens 1000000
             }}
+        }}
+        fallback {{
+            triggers {{
+                on-health-failure #true
+            }}
+            fallback-upstream "second" {{
+                provider "anthropic"
+                model-mapping {{
+                    "gpt-4" "claude-3-opus"
+                }}
+            }}
+        }}
+    }}
+    route "mapped-plain" {{
+        matches {{ path-prefix "/mapped-plain/" }}
+        upstream "dead"
+        service-type "inference"
+        inference {{
+            provider "openai"
         }}
         fallback {{
             triggers {{
@@ -1317,13 +1342,18 @@ fn pii_in_a_streamed_response_is_counted() {
 /// Send `/mapped/` requests until the route falls back to `second` (its
 /// primary's health check fails), and return that response.
 fn fall_back(setup: &Setup) -> Response {
+    fall_back_on(setup, "mapped")
+}
+
+/// [`fall_back`] on the route at `/<route>/`.
+fn fall_back_on(setup: &Setup, route: &str) -> Response {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut n = 0;
     loop {
         n += 1;
         let response = send(
             setup.port,
-            &format!("/mapped/{n}"),
+            &format!("/{route}/{n}"),
             Some(&chat("gpt-4", "hello")),
             &[],
         );
@@ -1363,11 +1393,29 @@ fn fallback_reports_the_model_mapping() {
 
 /// The fallback upstream is sent the mapped model.
 #[test]
-#[ignore = "the mapped model is only reported (X-Model-Mapping); the request body still names the original model"]
 fn fallback_sends_the_mapped_model_upstream() {
     let setup = setup();
     fall_back(&setup);
     let sent = setup.second.requests_to("/mapped/");
+    let (_, last) = sent.last().unwrap();
+    let body: serde_json::Value = serde_json::from_slice(last).unwrap();
+    assert_eq!(body["model"], "claude-3-opus", "{body}");
+}
+
+/// The mapping applies on a route without a token limit, budget or cost
+/// attribution too: the model is read from the body wherever a fallback maps
+/// models.
+#[test]
+fn fallback_maps_the_model_on_a_route_without_token_limits() {
+    let setup = setup();
+    let response = fall_back_on(&setup, "mapped-plain");
+    assert_eq!(
+        response.header("x-model-mapping"),
+        Some("gpt-4 -> claude-3-opus"),
+        "{:?}",
+        response.headers
+    );
+    let sent = setup.second.requests_to("/mapped-plain/");
     let (_, last) = sent.last().unwrap();
     let body: serde_json::Value = serde_json::from_slice(last).unwrap();
     assert_eq!(body["model"], "claude-3-opus", "{body}");
@@ -1434,7 +1482,6 @@ fn streamed_and_json_responses_count_the_same_tokens() {
 /// queued: while the first target works on a large prompt, the next request
 /// goes to the second.
 #[test]
-#[ignore = "the balancer's token queues are never filled: every target looks idle and the first is always chosen"]
 fn least_tokens_prefers_the_less_loaded_target() {
     let setup = setup();
     let large = chat("gpt-4", &"a".repeat(40_000));
@@ -1473,6 +1520,91 @@ fn least_tokens_prefers_the_less_loaded_target() {
         "the small prompt was queued behind the large one"
     );
     assert_eq!(slow.join().unwrap().status, 200);
+}
+
+/// The tokens queued on a `least_tokens_queued` target are taken off again
+/// however the request ends: answered, failed by the upstream (which closes
+/// the connection without an answer), or abandoned by the client.
+#[test]
+fn least_tokens_queues_drain_when_requests_end() {
+    let setup = setup();
+    let large = chat("gpt-4", &"a".repeat(40_000));
+    // The queued tokens summed over the targets.
+    let total = |setup: &Setup| {
+        let response = send(setup.metrics_port, "/metrics", None, &[]);
+        response
+            .body
+            .lines()
+            .filter(|line| line.starts_with("zentinel_least_tokens_queued_tokens{"))
+            .map(|line| {
+                line.rsplit(' ')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+            .sum::<f64>()
+    };
+
+    // Queued while the target works on it.
+    let port = setup.port;
+    let request = large.clone();
+    let slow = std::thread::spawn(move || {
+        send(
+            port,
+            "/balanced/answered",
+            Some(&request),
+            &[("x-test-delay-ms", "1000")],
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while setup.first.in_flight.load(Ordering::SeqCst) == 0
+        && setup.second.in_flight.load(Ordering::SeqCst) == 0
+    {
+        assert!(Instant::now() < deadline, "the large prompt never arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(total(&setup) >= 10_000.0, "nothing was queued");
+    assert_eq!(slow.join().unwrap().status, 200);
+    settle();
+    assert_eq!(total(&setup), 0.0, "after an answered request");
+
+    // Failed by the upstream.
+    let response = send(
+        setup.port,
+        "/balanced/errored",
+        Some(&large),
+        &[("x-test-drop", "1")],
+    );
+    assert!(response.status >= 500, "{}", response.status);
+    settle();
+    assert_eq!(total(&setup), 0.0, "after an upstream error");
+
+    // Abandoned by the client while the target works on it.
+    let mut client = TcpStream::connect(("127.0.0.1", setup.port)).unwrap();
+    write!(
+        client,
+        "POST /balanced/abandoned HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nx-test-delay-ms: 1000\r\n\
+         Content-Length: {}\r\n\r\n{large}",
+        large.len()
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while setup.first.in_flight.load(Ordering::SeqCst) == 0
+        && setup.second.in_flight.load(Ordering::SeqCst) == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned prompt never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(total(&setup) >= 10_000.0, "nothing was queued");
+    drop(client);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(total(&setup), 0.0, "after the client went away");
 }
 
 /// The inference health check takes a provider out of rotation when its

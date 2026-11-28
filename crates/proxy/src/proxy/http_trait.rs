@@ -1121,8 +1121,19 @@ impl ProxyHttp for ZentinelProxy {
             // Check if budget is exhausted (for inference routes)
             let is_budget_exhausted = ctx.inference_budget_exhausted;
 
-            // Get model name for model mapping (inference routes)
-            let current_model = ctx.inference_model.as_deref();
+            // The model the request names, for the model mapping: as the
+            // token limits read it, else the `x-model` / `x-model-id`
+            // header, else the body's `model` (read in `request_filter`
+            // wherever a fallback maps models).
+            let current_model = ctx
+                .inference_model
+                .clone()
+                .or_else(|| model_routing::extract_model_from_headers(&req_header.headers))
+                .or_else(|| ctx.inference_body_model.clone());
+            let current_model = current_model.as_deref();
+            // A body rewritten for an earlier attempt's fallback is not this
+            // attempt's.
+            ctx.fallback_request_body = None;
 
             // Create fallback evaluator
             let evaluator = FallbackEvaluator::new(
@@ -1169,6 +1180,27 @@ impl ProxyHttp for ZentinelProxy {
                             route_match.route_id.as_str(),
                             &original,
                             &mapped,
+                        );
+                    }
+
+                    // Send the fallback the mapped model: rewrite the
+                    // `model` of the body read in `request_filter`. A body
+                    // with a Content-Encoding is not decoded, so not
+                    // rewritten.
+                    if !has_content_encoding(&req_header.headers) {
+                        if let Some(body) = ctx.validated_request_body.as_deref() {
+                            ctx.fallback_request_body =
+                                super::fallback::rewrite_body_model(body, &original, &mapped)
+                                    .map(Bytes::from);
+                        }
+                    }
+                    if ctx.fallback_request_body.is_none() {
+                        debug!(
+                            correlation_id = %ctx.trace_id,
+                            original_model = %original,
+                            mapped_model = %mapped,
+                            "Model mapping not applied to the request body \
+                             (not read, encoded, or no top-level model naming it)"
                         );
                     }
 
@@ -1301,6 +1333,15 @@ impl ProxyHttp for ZentinelProxy {
         let mut last_error = None;
         let selection_start = std::time::Instant::now();
 
+        // The tokens an earlier attempt queued are off its target's queue
+        // once this attempt starts: they move to the target chosen below.
+        ctx.token_queue = None;
+        let estimated_tokens = if ctx.inference_estimated_tokens > 0 {
+            ctx.inference_estimated_tokens
+        } else {
+            ctx.inference_queue_estimate
+        };
+
         for attempt in 1..=max_retries {
             ctx.upstream_attempts = attempt;
 
@@ -1312,8 +1353,14 @@ impl ProxyHttp for ZentinelProxy {
                 "Attempting to select upstream peer"
             );
 
-            match pool.select_peer_with_metadata(Some(&selection_ctx)).await {
-                Ok((mut peer, metadata, trial, target)) => {
+            match pool
+                .select_peer_queuing_tokens(Some(&selection_ctx), estimated_tokens)
+                .await
+            {
+                Ok((mut peer, metadata, trial, target, queued)) => {
+                    // `least_tokens_queued`: the request's tokens are queued
+                    // on the target until the request ends (see `logging`).
+                    ctx.token_queue = queued;
                     let selection_duration = selection_start.elapsed();
                     // Track active request for drain lifecycle. Once per
                     // request: Pingora re-enters upstream_peer on a retry, and
@@ -2015,7 +2062,17 @@ impl ProxyHttp for ZentinelProxy {
 
         // A body consumed for API schema validation is forwarded from here, in
         // one piece at end of stream; everything below then sees it as usual.
-        if ctx.validated_request_body.is_some() {
+        //
+        // A fallback with a model mapping is sent the body with the mapped
+        // model instead. The body as read is kept then, so that a retry
+        // through `upstream_peer` can rewrite it again for its upstream.
+        if let Some(mapped) = ctx.fallback_request_body.as_ref() {
+            *body = if end_of_stream {
+                Some(mapped.clone())
+            } else {
+                None
+            };
+        } else if ctx.validated_request_body.is_some() {
             *body = if end_of_stream {
                 ctx.validated_request_body.take()
             } else {
@@ -2884,6 +2941,15 @@ impl ProxyHttp for ZentinelProxy {
                     upstream_request.remove_header("mcp-session-id");
                 }
             }
+        }
+
+        // A body rewritten for a fallback's model mapping announces its own
+        // length.
+        if let Some(mapped) = ctx.fallback_request_body.as_ref() {
+            upstream_request
+                .insert_header("Content-Length", mapped.len().to_string())
+                .ok();
+            upstream_request.remove_header("transfer-encoding");
         }
 
         // Add trace ID header for upstream correlation
@@ -4436,6 +4502,22 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
+        // Take the request's tokens off the queue of its target
+        // (`least_tokens_queued`); an answered request also feeds the
+        // target's throughput estimate. Every other way a request ends drops
+        // the guard with the context, which takes them off as well.
+        if let Some(queued) = ctx.token_queue.take() {
+            let answered = target_outcome(error, status, false) == TargetOutcome::Success;
+            trace!(
+                correlation_id = %ctx.trace_id,
+                target = %queued.target(),
+                tokens = queued.tokens(),
+                answered = answered,
+                "Dequeued the request's tokens"
+            );
+            queued.finish(answered);
+        }
+
         // Report result to load balancer for adaptive LB feedback
         // This enables latency-aware weight adjustment
         if let (Some(ref peer_addr), Some(ref upstream_id)) =
@@ -5007,6 +5089,41 @@ fn header_fields_too_large(reason: &'static str) -> Box<Error> {
 }
 
 /// Whether a request declares a `Content-Encoding` other than `identity`.
+/// Whether an upstream the route can send a request to (its own, a model
+/// routing target or a fallback) balances by queued tokens.
+fn route_balances_by_tokens(
+    config: &zentinel_config::Config,
+    route: &zentinel_config::RouteConfig,
+) -> bool {
+    let model_routes = route
+        .inference
+        .as_ref()
+        .and_then(|i| i.model_routing.as_ref())
+        .into_iter()
+        .flat_map(|m| {
+            m.mappings
+                .iter()
+                .map(|mapping| &mapping.upstream)
+                .chain(m.default_upstream.as_ref())
+        });
+    let fallbacks = route
+        .fallback
+        .as_ref()
+        .into_iter()
+        .flat_map(|f| f.upstreams.iter().map(|u| &u.upstream));
+    route
+        .upstream
+        .iter()
+        .chain(model_routes)
+        .chain(fallbacks)
+        .any(|id| {
+            config.upstreams.get(id).is_some_and(|u| {
+                u.load_balancing
+                    == zentinel_common::types::LoadBalancingAlgorithm::LeastTokensQueued
+            })
+        })
+}
+
 fn has_content_encoding(headers: &http::HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
@@ -6331,7 +6448,9 @@ impl ZentinelProxy {
     /// The token rate limit, the token budget and cost attribution estimate
     /// the request's tokens from its body, and model routing reads the model
     /// from the body's `model` field when no `x-model` / `x-model-id` header
-    /// names one. The body is read once, through the same path as the prompt
+    /// names one. A fallback with a `model-mapping` reads the model from it
+    /// and rewrites it in the body sent to the fallback (also on a route
+    /// that is not an inference route). The body is read once, through the same path as the prompt
     /// check (bounded by the route's body-size limit, 413 above it), and kept
     /// in `validated_request_body`, from which the prompt check, API schema
     /// validation and `inspect-first` take it and `request_body_filter`
@@ -6347,9 +6466,16 @@ impl ZentinelProxy {
         let Some(route_config) = ctx.route_config.as_ref() else {
             return Ok(());
         };
-        let Some(inference) = route_config.inference.as_ref() else {
+        // A fallback that maps models needs the model the request names, and
+        // the body to rewrite it in.
+        let maps_models = route_config
+            .fallback
+            .as_ref()
+            .is_some_and(|f| f.upstreams.iter().any(|u| !u.model_mapping.is_empty()));
+        let inference = route_config.inference.as_ref();
+        if inference.is_none() && !maps_models {
             return Ok(());
-        };
+        }
         if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
             return Ok(());
         }
@@ -6362,9 +6488,22 @@ impl ZentinelProxy {
                 .as_deref()
                 .is_some_and(|route_id| self.inference_rate_limit_manager.has_route(route_id));
         // Model routing needs the body only when no header names the model.
-        let routes_by_body = inference.model_routing.is_some()
+        let routes_by_body = inference.is_some_and(|i| i.model_routing.is_some())
             && model_routing::extract_model_from_headers(headers).is_none();
-        if !counts_tokens && !routes_by_body {
+        // A `least_tokens_queued` upstream queues the request's estimated
+        // tokens; the token limits estimate them, and without limits they are
+        // estimated here.
+        let queue_provider = inference
+            .filter(|_| !counts_tokens)
+            .filter(|_| {
+                let config = ctx
+                    .config
+                    .clone()
+                    .unwrap_or_else(|| self.config_manager.current());
+                route_balances_by_tokens(&config, route_config)
+            })
+            .map(|i| i.provider);
+        if !counts_tokens && !routes_by_body && !maps_models && queue_provider.is_none() {
             return Ok(());
         }
         // A body with a `Content-Encoding` is not decompressed here, so its
@@ -6383,6 +6522,15 @@ impl ZentinelProxy {
         }
         if !encoded {
             ctx.inference_body_model = model_routing::extract_model_from_body(&body);
+        }
+        if let Some(provider) = queue_provider {
+            let counter = crate::inference::TokenCounter::new(
+                crate::inference::create_provider(&provider),
+                zentinel_config::TokenEstimation::Chars,
+            );
+            ctx.inference_queue_estimate = counter
+                .estimate_request(&session.req_header().headers, &body)
+                .tokens;
         }
         trace!(
             correlation_id = %ctx.trace_id,
