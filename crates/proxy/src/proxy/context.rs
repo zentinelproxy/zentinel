@@ -653,6 +653,20 @@ pub struct RequestContext {
     pub(crate) original_upstream: Option<String>,
     /// Model mapping applied: (original_model, mapped_model)
     pub(crate) model_mapping_applied: Option<(String, String)>,
+    /// The request body sent to a fallback upstream with a model mapping:
+    /// the read body with its top-level `model` rewritten (see
+    /// `fallback::rewrite_body_model`). Forwarded by `request_body_filter`
+    /// in place of `validated_request_body`, with its own Content-Length.
+    pub(crate) fallback_request_body: Option<bytes::Bytes>,
+    /// The estimated tokens of a request on an inference route whose limits
+    /// do not estimate them (`inference_estimated_tokens` is then 0), for a
+    /// `least_tokens_queued` upstream.
+    pub(crate) inference_queue_estimate: u64,
+    /// This request's tokens in the queue of the target a
+    /// `least_tokens_queued` balancer chose. Replaced on a retry (which takes
+    /// them off the earlier target), finished in `logging`, and taken off in
+    /// any case when the context is dropped.
+    pub(crate) token_queue: Option<crate::upstream::TokenQueueGuard>,
     /// Whether fallback should be retried after response
     pub(crate) should_retry_with_fallback: bool,
 
@@ -836,6 +850,9 @@ impl RequestContext {
             fallback_reason: None,
             original_upstream: None,
             model_mapping_applied: None,
+            fallback_request_body: None,
+            inference_queue_estimate: 0,
+            token_queue: None,
             should_retry_with_fallback: false,
             guardrails_enabled: false,
             guardrail_warning: false,

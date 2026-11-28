@@ -435,6 +435,12 @@ and a detection is only logged and counted. See
 | `triggers` | `FallbackTriggers` | `{}` | Conditions that trigger fallback |
 | `max-attempts` | `u32` | `3` | Max fallback attempts |
 
+A `fallback-upstream`'s `model-mapping` maps the model the request names (the
+`x-model` / `x-model-id` header, else the body's `model`) to the model sent to
+that upstream: the top-level `model` of the JSON request body is rewritten,
+the rest of the body forwarded byte for byte. A body with a `Content-Encoding`
+is not rewritten. The mapping is reported in `X-Model-Mapping`.
+
 ### McpConfig
 
 The route's `mcp` block. Method and tool policy is resolved from the JSON-RPC
@@ -607,6 +613,7 @@ Intervals are in seconds and must be greater than zero.
 | `random` | Random selection |
 | `least-connections` | Least connections |
 | `ip-hash` | Client IP hash |
+| `least_tokens_queued` | Inference: the target with the fewest estimated tokens queued (relative to its throughput). A request's tokens are estimated from its body, queued on the target while the request is in flight, and taken off when it ends |
 
 ### HealthCheck
 

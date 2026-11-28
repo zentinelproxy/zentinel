@@ -9,7 +9,7 @@ use rand::seq::IndexedRandom;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, trace, warn};
 
@@ -150,6 +150,27 @@ pub trait LoadBalancer: Send + Sync {
         None
     }
 
+    /// Whether this balancer keeps a queue of the tokens each target is
+    /// working on (`least_tokens_queued`). Only then does
+    /// [`UpstreamPool::select_peer_queuing_tokens`] queue a request's tokens.
+    fn queues_tokens(&self) -> bool {
+        false
+    }
+
+    /// Add a request's estimated tokens to the queue of the target it was
+    /// sent to.
+    fn enqueue_request_tokens(&self, _address: &str, _tokens: u64) {}
+
+    /// Take a request's tokens off its target's queue again. `served_in` is
+    /// how long the target took when it answered the request (which feeds the
+    /// throughput estimate); `None` when it did not.
+    fn dequeue_request_tokens(&self, _address: &str, _tokens: u64, _served_in: Option<Duration>) {}
+
+    /// The tokens queued on a target, for a balancer that queues them.
+    fn queued_tokens(&self, _address: &str) -> Option<u64> {
+        None
+    }
+
     /// Report target health status
     async fn report_health(&self, address: &str, healthy: bool);
 
@@ -194,6 +215,70 @@ pub trait LoadBalancer: Send + Sync {
 pub struct TrialTicket {
     target: String,
     slot: TrialSlot,
+}
+
+/// A request's estimated tokens in the queue of the target a
+/// `least_tokens_queued` balancer chose for it.
+///
+/// Dropping it takes the tokens off that queue again, so the queue cannot
+/// leak whichever way the request ends (answered, failed, retried on another
+/// target, abandoned by the client). [`finish`](Self::finish) with `answered`
+/// also feeds the time the target took into its throughput estimate.
+///
+/// The target is the configured one the balancer selected
+/// ([`TargetSelection::address`], e.g. `localhost:8080`), which the
+/// balancer's queues are keyed by, not the address it resolved to.
+pub struct TokenQueueGuard {
+    balancer: Arc<dyn LoadBalancer>,
+    target: String,
+    tokens: u64,
+    started: Instant,
+    answered: bool,
+}
+
+impl TokenQueueGuard {
+    fn new(balancer: Arc<dyn LoadBalancer>, target: String, tokens: u64) -> Self {
+        balancer.enqueue_request_tokens(&target, tokens);
+        Self {
+            balancer,
+            target,
+            tokens,
+            started: Instant::now(),
+            answered: false,
+        }
+    }
+
+    /// The configured target the tokens are queued on.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// The tokens queued.
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    /// Take the tokens off the queue; `answered` when the target answered.
+    pub fn finish(mut self, answered: bool) {
+        self.answered = answered;
+    }
+}
+
+impl Drop for TokenQueueGuard {
+    fn drop(&mut self) {
+        let served_in = self.answered.then(|| self.started.elapsed());
+        self.balancer
+            .dequeue_request_tokens(&self.target, self.tokens, served_in);
+    }
+}
+
+impl std::fmt::Debug for TokenQueueGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenQueueGuard")
+            .field("target", &self.target)
+            .field("tokens", &self.tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Selected upstream target
@@ -1582,6 +1667,29 @@ impl UpstreamPool {
         Option<TrialTicket>,
         String,
     )> {
+        let (peer, metadata, ticket, target, _queued) =
+            self.select_peer_queuing_tokens(context, 0).await?;
+        Ok((peer, metadata, ticket, target))
+    }
+
+    /// [`select_peer_with_metadata`](Self::select_peer_with_metadata), which
+    /// also queues the request's `estimated_tokens` on the selected target
+    /// when the pool balances by queued tokens (`least_tokens_queued`), so
+    /// that the next selection sees them.
+    ///
+    /// The tokens stay queued while the returned guard lives: keep it for as
+    /// long as the request is with the target.
+    pub async fn select_peer_queuing_tokens(
+        &self,
+        context: Option<&RequestContext>,
+        estimated_tokens: u64,
+    ) -> ZentinelResult<(
+        HttpPeer,
+        HashMap<String, String>,
+        Option<TrialTicket>,
+        String,
+        Option<TokenQueueGuard>,
+    )> {
         let request_num = self.stats.requests.fetch_add(1, Ordering::Relaxed) + 1;
 
         trace!(
@@ -1628,6 +1736,17 @@ impl UpstreamPool {
                 attempt = attempts,
                 "Load balancer selected target"
             );
+
+            // Queued at once, so a selection running alongside this one sees
+            // the tokens. Dropped (and so taken off again) if the target is
+            // not used after all.
+            let queued = (estimated_tokens > 0 && self.load_balancer.queues_tokens()).then(|| {
+                TokenQueueGuard::new(
+                    self.load_balancer.clone(),
+                    selection.address.clone(),
+                    estimated_tokens,
+                )
+            });
 
             // Check circuit breaker. A request let through as a half-open
             // trial holds a slot, which its ticket gives back.
@@ -1680,7 +1799,7 @@ impl UpstreamPool {
             );
 
             self.stats.successes.fetch_add(1, Ordering::Relaxed);
-            return Ok((peer, selection.metadata, ticket, selection.address));
+            return Ok((peer, selection.metadata, ticket, selection.address, queued));
         }
 
         self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -1699,6 +1818,12 @@ impl UpstreamPool {
             self.id.to_string(),
             "Failed to select upstream after max attempts",
         ))
+    }
+
+    /// The tokens queued on a configured target (e.g. `localhost:8080`) of a
+    /// pool that balances by queued tokens; `None` for any other pool.
+    pub fn queued_tokens(&self, target: &str) -> Option<u64> {
+        self.load_balancer.queued_tokens(target)
     }
 
     /// Select next upstream peer
@@ -2316,6 +2441,54 @@ mod target_resolution_tests {
             .expect("pool");
         let peer: SocketAddr = selected(&pool).await.parse().expect("socket address");
         assert!(peer.ip().is_loopback() && peer.port() == 19538);
+    }
+
+    /// `least_tokens_queued` queues a request's tokens on the configured
+    /// target the balancer chose (a hostname here, not the address it
+    /// resolved to), so the next request goes to the other target, and the
+    /// queue is empty again once the requests are over, answered or not.
+    #[tokio::test]
+    async fn least_tokens_queues_on_the_configured_target_until_the_request_ends() {
+        let mut config = config("localhost:19541");
+        config.targets.push(zentinel_config::UpstreamTarget {
+            address: "localhost:19542".to_string(),
+            weight: 1,
+            max_requests: None,
+            metadata: HashMap::new(),
+        });
+        config.load_balancing = LoadBalancingAlgorithm::LeastTokensQueued;
+        let pool = UpstreamPool::new(config).await.expect("pool");
+
+        let (_, _, _, _, large) = pool
+            .select_peer_queuing_tokens(None, 10_000)
+            .await
+            .expect("a peer");
+        let large = large.expect("tokens queued");
+        assert_eq!(large.target(), "localhost:19541");
+        assert_eq!(pool.queued_tokens("localhost:19541"), Some(10_000));
+
+        let (_, _, _, _, small) = pool
+            .select_peer_queuing_tokens(None, 10)
+            .await
+            .expect("a peer");
+        let small = small.expect("tokens queued");
+        assert_eq!(
+            small.target(),
+            "localhost:19542",
+            "queued behind the large one"
+        );
+
+        large.finish(true);
+        drop(small); // e.g. failed, or abandoned by the client
+        assert_eq!(pool.queued_tokens("localhost:19541"), Some(0));
+        assert_eq!(pool.queued_tokens("localhost:19542"), Some(0));
+
+        // No estimate, nothing queued.
+        let (_, _, _, _, none) = pool
+            .select_peer_queuing_tokens(None, 0)
+            .await
+            .expect("a peer");
+        assert!(none.is_none());
     }
 
     /// An unresolvable name is an upstream error, as before.
