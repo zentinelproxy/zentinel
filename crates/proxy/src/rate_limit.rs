@@ -423,6 +423,29 @@ impl RateLimitBackendType {
     }
 }
 
+/// What the request body named, for the limiters keyed on it.
+///
+/// Each limiter reads the one value its key is about: `mcp-tool` the tool,
+/// `a2a-method` the method. Both are resolved from the body by the policy
+/// engine, never from a header.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BodyKeys<'a> {
+    /// MCP tool or resource named in the body.
+    pub mcp_tool: Option<&'a str>,
+    /// A2A method named in the body.
+    pub a2a_method: Option<&'a str>,
+}
+
+impl<'a> BodyKeys<'a> {
+    /// The keys of an MCP call to `tool`.
+    pub fn mcp(tool: Option<&'a str>) -> Self {
+        Self {
+            mcp_tool: tool,
+            a2a_method: None,
+        }
+    }
+}
+
 /// Thread-safe rate limiter pool managing multiple rate limiters by key
 pub struct RateLimiterPool {
     /// Backend for rate limiting
@@ -589,15 +612,28 @@ impl RateLimiterPool {
     pub fn needs_request_body(&self) -> bool {
         matches!(
             self.config.read().key,
-            RateLimitKey::McpTool | RateLimitKey::ClientIpAndMcpTool
+            RateLimitKey::McpTool
+                | RateLimitKey::ClientIpAndMcpTool
+                | RateLimitKey::A2aMethod
+                | RateLimitKey::ClientIpAndA2aMethod
         )
+    }
+
+    /// The value from `body` this limiter is keyed on, if it is keyed on one.
+    fn body_key<'a>(&self, body: BodyKeys<'a>) -> Option<&'a str> {
+        match self.config.read().key {
+            RateLimitKey::McpTool | RateLimitKey::ClientIpAndMcpTool => body.mcp_tool,
+            RateLimitKey::A2aMethod | RateLimitKey::ClientIpAndA2aMethod => body.a2a_method,
+            _ => None,
+        }
     }
 
     /// Get the rate limit key from request context.
     ///
-    /// `mcp_tool` is the tool or resource resolved **from the request body** by
-    /// the MCP policy engine, and is `None` before the body has been read. Only
-    /// the MCP-keyed variants consult it; see [`Self::needs_request_body`].
+    /// `body_key` is the MCP tool or A2A method resolved **from the request
+    /// body** by the policy engine, and is `None` before the body has been
+    /// read. Only the body-keyed variants consult it; see
+    /// [`Self::needs_request_body`].
     ///
     /// `client_ip` is the client as it is to be counted, from
     /// [`RateLimitManager::client_key`], not the raw address.
@@ -607,7 +643,7 @@ impl RateLimiterPool {
         path: &str,
         route_id: &str,
         headers: Option<&impl HeaderAccessor>,
-        mcp_tool: Option<&str>,
+        body_key: Option<&str>,
     ) -> String {
         let config = self.config.read();
         match &config.key {
@@ -621,9 +657,13 @@ impl RateLimiterPool {
             // A request that names no tool -- `initialize`, `tools/list`, or a
             // body that could not be parsed -- shares one bucket rather than
             // escaping the limit.
-            RateLimitKey::McpTool => mcp_tool.unwrap_or("unknown").to_string(),
-            RateLimitKey::ClientIpAndMcpTool => {
-                format!("{}:{}", client_ip, mcp_tool.unwrap_or("unknown"))
+            //
+            // The same holds for an A2A body whose method could not be read.
+            RateLimitKey::McpTool | RateLimitKey::A2aMethod => {
+                body_key.unwrap_or("unknown").to_string()
+            }
+            RateLimitKey::ClientIpAndMcpTool | RateLimitKey::ClientIpAndA2aMethod => {
+                format!("{}:{}", client_ip, body_key.unwrap_or("unknown"))
             }
         }
     }
@@ -983,9 +1023,9 @@ impl RateLimitManager {
     /// Evaluate the limiters that key on something only the body supplies.
     ///
     /// The counterpart to [`Self::check`], which skips these. Called once the
-    /// MCP policy engine has resolved the tool **from the request body** --
-    /// never from the mirrored `Mcp-Name` header, which a client can set to
-    /// anything while the body calls something else.
+    /// policy engine has resolved the MCP tool or A2A method **from the
+    /// request body** -- never from the mirrored `Mcp-Name` header, which a
+    /// client can set to anything while the body calls something else.
     ///
     /// Returns `None` when this route has no body-keyed limiter, which is the
     /// common case and stays free.
@@ -994,17 +1034,18 @@ impl RateLimitManager {
         route_id: &str,
         client_ip: &str,
         path: &str,
-        mcp_tool: Option<&str>,
+        body: BodyKeys<'_>,
     ) -> Option<RateLimitResult> {
         let pool = self.route(route_id).filter(|p| p.needs_request_body())?;
 
         let client_key = self.client_key(client_ip);
+        let body_key = pool.body_key(body);
         let key = pool.extract_key(
             &client_key,
             path,
             route_id,
             Option::<&NoHeaders>::None,
-            mcp_tool,
+            body_key,
         );
         let check_info = pool.check_async(&key).await;
 
@@ -1013,9 +1054,9 @@ impl RateLimitManager {
                 route_id = route_id,
                 client_ip = client_ip,
                 key = key,
-                mcp_tool = ?mcp_tool,
+                body_key = ?body_key,
                 count = check_info.current_count,
-                "Request rate limited by MCP tool limiter"
+                "Request rate limited by body-keyed limiter"
             );
             return Some(limited_result(&pool, route_id, &check_info));
         }
@@ -1023,9 +1064,9 @@ impl RateLimitManager {
         trace!(
             route_id = route_id,
             key = key,
-            mcp_tool = ?mcp_tool,
+            body_key = ?body_key,
             remaining = check_info.remaining,
-            "Request allowed by MCP tool limiter"
+            "Request allowed by body-keyed limiter"
         );
         None
     }
@@ -1703,8 +1744,13 @@ mod mcp_tool_key_tests {
     }
 
     #[test]
-    fn only_the_mcp_keys_need_the_body() {
-        for key in [RateLimitKey::McpTool, RateLimitKey::ClientIpAndMcpTool] {
+    fn only_the_body_keys_need_the_body() {
+        for key in [
+            RateLimitKey::McpTool,
+            RateLimitKey::ClientIpAndMcpTool,
+            RateLimitKey::A2aMethod,
+            RateLimitKey::ClientIpAndA2aMethod,
+        ] {
             assert!(pool_keyed(key, 10).needs_request_body());
         }
         for key in [
@@ -1774,7 +1820,7 @@ mod mcp_tool_key_tests {
             let manager = &manager;
             async move {
                 manager
-                    .check_body_keyed("api", ip, "/mcp", Some(tool))
+                    .check_body_keyed("api", ip, "/mcp", BodyKeys::mcp(Some(tool)))
                     .await
                     .is_some_and(|result| !result.allowed)
             }
@@ -1798,6 +1844,69 @@ mod mcp_tool_key_tests {
         let pool = pool_keyed(RateLimitKey::McpTool, 10);
         let key = pool.extract_key("10.0.0.1", "/mcp", "api", Option::<&NoHeaders>::None, None);
         assert_eq!(key, "unknown");
+    }
+
+    /// Each body key reads its own value: an A2A limiter never keys on an MCP
+    /// tool, and the other way round.
+    #[test]
+    fn each_body_key_reads_its_own_value() {
+        let body = BodyKeys {
+            mcp_tool: Some("search"),
+            a2a_method: Some("SendMessage"),
+        };
+        assert_eq!(
+            pool_keyed(RateLimitKey::McpTool, 10).body_key(body),
+            Some("search")
+        );
+        assert_eq!(
+            pool_keyed(RateLimitKey::A2aMethod, 10).body_key(body),
+            Some("SendMessage")
+        );
+        assert_eq!(
+            pool_keyed(RateLimitKey::ClientIpAndA2aMethod, 10).body_key(body),
+            Some("SendMessage")
+        );
+        assert_eq!(pool_keyed(RateLimitKey::ClientIp, 10).body_key(body), None);
+    }
+
+    #[tokio::test]
+    async fn an_a2a_method_limit_counts_each_method_on_its_own() {
+        let manager = RateLimitManager::new();
+        manager.register_route(
+            "agent",
+            RateLimitConfig {
+                max_rps: 1,
+                burst: 1,
+                key: RateLimitKey::A2aMethod,
+                ..Default::default()
+            },
+        );
+        let limited = |method: &'static str| {
+            let manager = &manager;
+            async move {
+                manager
+                    .check_body_keyed(
+                        "agent",
+                        "10.0.0.1",
+                        "/",
+                        BodyKeys {
+                            mcp_tool: None,
+                            a2a_method: Some(method),
+                        },
+                    )
+                    .await
+                    .is_some_and(|result| !result.allowed)
+            }
+        };
+        assert!(!limited("SendMessage").await);
+        assert!(
+            limited("SendMessage").await,
+            "the second call was let through"
+        );
+        assert!(
+            !limited("GetTask").await,
+            "another method has its own quota"
+        );
     }
 
     #[test]

@@ -449,6 +449,15 @@ pub enum RateLimitKey {
     McpTool,
     /// Combination of client IP and the MCP tool named in the request body.
     ClientIpAndMcpTool,
+    /// Rate limit by the A2A method named in the request body.
+    ///
+    /// A2A has no header mirroring the method, so the body is the only source
+    /// for it; like the MCP keys, limits keyed this way are evaluated once the
+    /// body has been read, and only on routes carrying an `a2a` block. A
+    /// request whose method could not be read counts against `unknown`.
+    A2aMethod,
+    /// Combination of client IP and the A2A method named in the request body.
+    ClientIpAndA2aMethod,
 }
 
 /// Action to take when rate limit is exceeded

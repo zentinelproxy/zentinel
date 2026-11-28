@@ -234,6 +234,21 @@ pub enum HealthCheckType {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         expected_tools: Vec<String>,
     },
+    /// Agent2Agent health check.
+    ///
+    /// Fetches the agent card and requires it to be one: a JSON object with a
+    /// `name` and a `skills` array. With `expected_skills` set, those skill
+    /// ids must be listed. An agent that answers but no longer offers the
+    /// skills a route depends on is marked unhealthy instead of being left in
+    /// rotation to fail real calls.
+    A2a {
+        /// Path of the agent card (default: "/.well-known/agent-card.json").
+        path: String,
+        /// Skill ids that must be present. Empty checks only that a card is
+        /// served.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected_skills: Vec<String>,
+    },
 }
 
 /// Retry policy

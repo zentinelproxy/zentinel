@@ -462,3 +462,78 @@ fn a_spoofed_header_denial_attributes_no_call() {
         other => panic!("expected Deny, got {other:?}"),
     }
 }
+
+/// An A2A refusal names the method it refused and is answered as a JSON-RPC
+/// error, which is where an A2A client looks for one.
+#[test]
+fn an_a2a_denial_names_the_method_and_answers_in_jsonrpc() {
+    let config = a2a_config(
+        r#"
+                a2a {
+                    methods {
+                        deny "SendMessage"
+                    }
+                }
+"#,
+    );
+    match decide(route(&config, "mcp"), &[], &a2a_call("SendMessage")) {
+        Some(Outcome::Deny {
+            method,
+            target,
+            jsonrpc_code,
+            ..
+        }) => {
+            assert_eq!(method.as_deref(), Some("SendMessage"));
+            assert_eq!(target, None);
+            assert_eq!(jsonrpc_code, Some(-32600));
+        }
+        other => panic!("expected Deny, got {other:?}"),
+    }
+}
+
+/// A plain MCP route keeps its HTTP refusal.
+#[test]
+fn an_mcp_denial_is_not_answered_in_jsonrpc() {
+    let config = config_with(TOOLS_BLOCK);
+    match decide(
+        route(&config, "mcp"),
+        &mcp_headers("delete_everything"),
+        &call("delete_everything"),
+    ) {
+        Some(Outcome::Deny { jsonrpc_code, .. }) => assert_eq!(jsonrpc_code, None),
+        other => panic!("expected Deny, got {other:?}"),
+    }
+}
+
+/// `on-uninspectable-body` is spelt and defaulted as on an `mcp` block.
+#[test]
+fn a2a_on_uninspectable_body_reaches_the_evaluator() {
+    let denied = a2a_config(
+        r#"
+                a2a {
+                    methods {
+                        deny "SendMessage"
+                    }
+                }
+"#,
+    );
+    match decide(route(&denied, "mcp"), &[], b"{not json") {
+        Some(Outcome::Deny { jsonrpc_code, .. }) => assert_eq!(jsonrpc_code, Some(-32700)),
+        other => panic!("expected Deny by default, got {other:?}"),
+    }
+
+    let allowed = a2a_config(
+        r#"
+                a2a {
+                    on-uninspectable-body "allow"
+                }
+"#,
+    );
+    assert!(
+        matches!(
+            decide(route(&allowed, "mcp"), &[], b"{not json"),
+            Some(Outcome::Allow { .. })
+        ),
+        "on-uninspectable-body \"allow\" must forward an unreadable body"
+    );
+}

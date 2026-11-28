@@ -805,19 +805,41 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
 /// ```kdl
 /// a2a {
 ///     unknown-methods "allow"
-///     deny-uninspectable-body #true
+///     on-uninspectable-body "deny"
+///     filter-agent-card #true
+///     agent-card-url "https://agents.example.com/a2a"
 ///     methods {
 ///         allow "GetTask" "ListTasks"
 ///         deny "CancelTask"
 ///     }
 /// }
 /// ```
+///
+/// `deny-uninspectable-body #true|#false`, the earlier spelling of
+/// `on-uninspectable-body`, is still read; writing both is an error.
 fn parse_a2a_config(node: &kdl::KdlNode) -> Result<A2aConfig> {
     let mut config = A2aConfig::default();
 
-    if let Some(value) = get_bool_entry(node, "deny-uninspectable-body")? {
-        config.deny_uninspectable_body = value;
-    }
+    let on_uninspectable = get_string_entry(node, "on-uninspectable-body")?;
+    let deny_uninspectable = get_bool_entry(node, "deny-uninspectable-body")?;
+    config.on_uninspectable_body = match (on_uninspectable.as_deref(), deny_uninspectable) {
+        (Some(_), Some(_)) => {
+            return Err(anyhow::anyhow!(
+                "a2a block sets both on-uninspectable-body and deny-uninspectable-body; \
+                 keep on-uninspectable-body"
+            ))
+        }
+        (None, None) => UninspectableBody::default(),
+        (None, Some(true)) => UninspectableBody::Deny,
+        (None, Some(false)) => UninspectableBody::Allow,
+        (Some("deny"), None) => UninspectableBody::Deny,
+        (Some("allow"), None) => UninspectableBody::Allow,
+        (Some(other), None) => {
+            return Err(anyhow::anyhow!(
+                "Unknown on-uninspectable-body '{other}'. Valid values: deny, allow"
+            ))
+        }
+    };
 
     config.unknown_methods = match get_string_entry(node, "unknown-methods")?.as_deref() {
         None => UnknownMethods::default(),
@@ -830,6 +852,25 @@ fn parse_a2a_config(node: &kdl::KdlNode) -> Result<A2aConfig> {
         }
     };
 
+    if let Some(value) = get_bool_entry(node, "filter-agent-card")? {
+        config.filter_agent_card = value;
+    }
+
+    if let Some(url) = get_string_entry(node, "agent-card-url")? {
+        // The card is read by clients to learn where to send requests, so a
+        // value that is not an absolute http(s) URL would break every client
+        // that trusts it. Better refused at load than discovered in traffic.
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://"))
+            || url.len() <= "https://".len()
+        {
+            return Err(anyhow::anyhow!(
+                "a2a agent-card-url '{url}' is not an absolute http:// or https:// URL"
+            ));
+        }
+        config.agent_card_url = Some(url);
+    }
+
     if let Some(children) = node.children() {
         reject_repeated(children, |name| name == "methods")?;
         for child in children.nodes() {
@@ -839,11 +880,16 @@ fn parse_a2a_config(node: &kdl::KdlNode) -> Result<A2aConfig> {
                     config.allowed_methods = allow;
                     config.denied_methods = deny;
                 }
-                "unknown-methods" | "deny-uninspectable-body" => {}
+                "unknown-methods"
+                | "on-uninspectable-body"
+                | "deny-uninspectable-body"
+                | "filter-agent-card"
+                | "agent-card-url" => {}
                 other => {
                     return Err(anyhow::anyhow!(
                         "Unknown setting '{other}' in a2a block. Valid settings: \
-                         unknown-methods, deny-uninspectable-body, methods"
+                         unknown-methods, on-uninspectable-body, filter-agent-card, \
+                         agent-card-url, methods"
                     ))
                 }
             }
@@ -2898,10 +2944,82 @@ mod tests {
             );
         }
 
+        /// The earlier spelling still reaches the same setting.
         #[test]
         fn a2a_deny_uninspectable_body_is_read() {
             let route = route_with("    a2a {\n      deny-uninspectable-body #false\n    }");
-            assert!(!route.a2a.expect("parsed").deny_uninspectable_body);
+            assert_eq!(
+                route.a2a.expect("parsed").on_uninspectable_body,
+                UninspectableBody::Allow
+            );
+        }
+
+        #[test]
+        fn a2a_on_uninspectable_body_is_read() {
+            let route = route_with("    a2a {\n      on-uninspectable-body \"allow\"\n    }");
+            assert_eq!(
+                route.a2a.expect("parsed").on_uninspectable_body,
+                UninspectableBody::Allow
+            );
+            let route =
+                route_with("    a2a {\n      methods {\n        deny \"x\"\n      }\n    }");
+            assert_eq!(
+                route.a2a.expect("parsed").on_uninspectable_body,
+                UninspectableBody::Deny
+            );
+        }
+
+        /// Two spellings of one setting that could disagree are refused rather
+        /// than resolved by an order the operator cannot see.
+        #[test]
+        fn a2a_both_uninspectable_spellings_are_rejected() {
+            let kdl = "routes {\n  route \"r\" {\n    matches {\n      path-prefix \"/\"\n    }\n\
+                       \x20   upstream \"b\"\n    a2a {\n      on-uninspectable-body \"allow\"\n\
+                       \x20     deny-uninspectable-body #true\n    }\n  }\n}\n";
+            let doc: kdl::KdlDocument = kdl.parse().unwrap();
+            let err = parse_routes(doc.nodes().first().unwrap())
+                .expect_err("conflicting spellings must be refused");
+            assert!(
+                err.to_string().contains("deny-uninspectable-body"),
+                "got: {err}"
+            );
+        }
+
+        #[test]
+        fn a2a_agent_card_settings_are_read() {
+            let route = route_with(
+                "    a2a {\n      filter-agent-card #false\n      \
+                 agent-card-url \"https://gw.example.com/a2a\"\n    }",
+            );
+            let a2a = route.a2a.expect("parsed");
+            assert!(!a2a.filter_agent_card);
+            assert_eq!(
+                a2a.agent_card_url.as_deref(),
+                Some("https://gw.example.com/a2a")
+            );
+        }
+
+        #[test]
+        fn a2a_agent_card_defaults() {
+            let route =
+                route_with("    a2a {\n      methods {\n        deny \"x\"\n      }\n    }");
+            let a2a = route.a2a.expect("parsed");
+            assert!(a2a.filter_agent_card);
+            assert!(a2a.agent_card_url.is_none());
+        }
+
+        #[test]
+        fn a2a_agent_card_url_must_be_absolute() {
+            for bad in ["/a2a", "gw.example.com/a2a", "ftp://gw/a2a", "https://"] {
+                let kdl = format!(
+                    "routes {{\n  route \"r\" {{\n    matches {{\n      path-prefix \"/\"\n    }}\n\
+                     \x20   upstream \"b\"\n    a2a {{\n      agent-card-url \"{bad}\"\n    }}\n  }}\n}}\n"
+                );
+                let doc: kdl::KdlDocument = kdl.parse().unwrap();
+                let err = parse_routes(doc.nodes().first().unwrap())
+                    .expect_err("a relative or non-http URL must be refused");
+                assert!(err.to_string().contains("agent-card-url"), "{bad}: {err}");
+            }
         }
 
         #[test]

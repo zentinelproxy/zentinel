@@ -2479,6 +2479,8 @@ impl ProxyHttp for ZentinelProxy {
         // Decide, before any of the body arrives, whether this response is an
         // MCP listing that has to be cut down to what the route permits.
         self.prepare_mcp_listing_rewrite(upstream_response, ctx)?;
+        // Likewise for an agent card that advertises what the route refuses.
+        self.prepare_a2a_card_rewrite(upstream_response, ctx)?;
 
         // Add GeoIP country header if geo lookup was performed
         if let Some(ref country_code) = ctx.geo_country_code {
@@ -3230,6 +3232,9 @@ impl ProxyHttp for ZentinelProxy {
         // receive rather than a surface the client is not allowed to know.
         if ctx.mcp_listing.is_some() {
             self.rewrite_mcp_listing(body, end_of_stream, ctx)?;
+        }
+        if ctx.a2a_card.is_some() {
+            self.rewrite_a2a_card(body, end_of_stream, ctx)?;
         }
 
         // Process response body through agents (for agents that subscribe to ResponseBody events)
@@ -4203,10 +4208,16 @@ impl ProxyHttp for ZentinelProxy {
             .agent_block
             .take()
             .filter(|block| block.status == error_code);
+        // A refused A2A call is answered as a JSON-RPC error, which is where
+        // its client looks for one.
+        let default_body = match ctx.jsonrpc_refusal.take() {
+            Some((status, body)) if status == error_code => body,
+            _ => Bytes::from(proxy_error_body(error_code, &ctx.trace_id)),
+        };
         let refusal = handlers::ProxyError {
             status: error_code,
             message: None,
-            default_body: Bytes::from(proxy_error_body(error_code, &ctx.trace_id)),
+            default_body,
             default_content_type: "application/json",
             headers: Vec::new(),
         }
@@ -5033,6 +5044,26 @@ impl ReplayCheck<'_> {
     }
 }
 
+/// Whether this request fetches the A2A agent card: a `GET` or `HEAD` of the
+/// well-known path.
+fn is_agent_card_fetch(session: &Session) -> bool {
+    let req = session.req_header();
+    (req.method == http::Method::GET || req.method == http::Method::HEAD)
+        && crate::agentic::a2a::is_agent_card_path(req.uri.path())
+}
+
+/// Answer this request's refusal with a JSON-RPC error rather than an error
+/// page, echoing the request's `id` as JSON-RPC requires (type included).
+fn set_jsonrpc_refusal(ctx: &mut RequestContext, status: u16, code: i64, message: &str) {
+    let id = serde_json::from_slice::<serde_json::Value>(&ctx.agentic_body)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(serde_json::Value::Null);
+    let doc = crate::agentic::gateway::error_response(&id, code, message);
+    let body = serde_json::to_vec(&doc).unwrap_or_default();
+    ctx.jsonrpc_refusal = Some((status, Bytes::from(body)));
+}
+
 /// Whether a request that has made `attempts` attempts, the first one
 /// included, has used up the route's `max-attempts`. A route without a
 /// `retry-policy` has no such limit.
@@ -5400,7 +5431,12 @@ impl ZentinelProxy {
                     if let Some(route_id) = ctx.route_id.clone() {
                         if let Some(result) = self
                             .rate_limit_manager
-                            .check_body_keyed(&route_id, &ctx.client_ip, &ctx.path, Some(target))
+                            .check_body_keyed(
+                                &route_id,
+                                &ctx.client_ip,
+                                &ctx.path,
+                                crate::rate_limit::BodyKeys::mcp(Some(target)),
+                            )
                             .await
                         {
                             if !result.allowed
@@ -5936,6 +5972,151 @@ impl ZentinelProxy {
         Ok(())
     }
 
+    /// Decide whether this response is an agent card the route rewrites, and
+    /// prepare its headers if so.
+    ///
+    /// The plan was made on the request (a `GET` of the card, or an allowed
+    /// `GetExtendedAgentCard`); here it is dropped for a response that carries
+    /// no card, and refused for one that carries a card it cannot rewrite --
+    /// on the same grounds as an MCP listing: forwarding it would advertise
+    /// what the route refuses.
+    fn prepare_a2a_card_rewrite(
+        &self,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut RequestContext,
+    ) -> Result<(), Box<Error>> {
+        if ctx.a2a_card.is_none() {
+            return Ok(());
+        }
+        if !upstream_response.status.is_success() {
+            ctx.a2a_card = None;
+            return Ok(());
+        }
+
+        match response_mime(upstream_response).as_deref() {
+            // No type, or a JSON one: a card a client will read.
+            None | Some("application/json") | Some(crate::agentic::a2a::MEDIA_TYPE) => {}
+            Some(mime) if mime.ends_with("+json") => {}
+            Some("text/event-stream") => {
+                ctx.a2a_card = None;
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(502),
+                    "A2A agent card arrived as an event stream and cannot be rewritten to the \
+                     route's policy. Serve it as JSON, or set `filter-agent-card #false` and \
+                     unset `agent-card-url` on this route.",
+                ));
+            }
+            // Not a document an A2A client reads a card out of.
+            Some(_) => {
+                ctx.a2a_card = None;
+                return Ok(());
+            }
+        }
+
+        let encoding = upstream_response
+            .headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = ?ctx.route_id,
+                content_encoding = encoding,
+                "A2A agent card arrived compressed and cannot be rewritten"
+            );
+            ctx.a2a_card = None;
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(502),
+                format!(
+                    "A2A agent card is {encoding}-encoded and cannot be rewritten to the route's \
+                     policy. Serve it uncompressed, or set `filter-agent-card #false` and unset \
+                     `agent-card-url` on this route."
+                ),
+            ));
+        }
+
+        // The rewritten card has a different length.
+        upstream_response.remove_header("content-length");
+        Ok(())
+    }
+
+    /// Rewrite an agent card as the route asks, once all of it has arrived.
+    fn rewrite_a2a_card(
+        &self,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut RequestContext,
+    ) -> Result<(), Box<Error>> {
+        use crate::agentic::a2a::{self, CardRewritten};
+        use crate::agentic::listing::MAX_LISTING_BYTES;
+
+        if let Some(chunk) = body.take() {
+            if ctx.a2a_card_body.len() + chunk.len() > MAX_LISTING_BYTES {
+                ctx.a2a_card = None;
+                ctx.a2a_card_body = Vec::new();
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ?ctx.route_id,
+                    limit = MAX_LISTING_BYTES,
+                    "A2A agent card exceeded the size the proxy will rewrite"
+                );
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(502),
+                    "A2A agent card is larger than the proxy will buffer to rewrite it, and \
+                     forwarding it would advertise what this route refuses.",
+                ));
+            }
+            ctx.a2a_card_body.extend_from_slice(&chunk);
+        }
+        if !end_of_stream {
+            return Ok(());
+        }
+
+        let card = std::mem::take(&mut ctx.a2a_card_body);
+        let Some((document, rewrite)) = ctx.a2a_card.take() else {
+            return Ok(());
+        };
+        match a2a::rewrite_card(&card, document, &rewrite) {
+            CardRewritten::Unchanged => *body = Some(Bytes::from(card)),
+            CardRewritten::Rewritten {
+                body: rewritten,
+                hidden,
+            } => {
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ?ctx.route_id,
+                    hidden = hidden,
+                    "Rewrote the A2A agent card to the route's policy"
+                );
+                if hidden > 0 {
+                    self.metrics.record_a2a_card_filtered(
+                        ctx.route_id.as_deref().unwrap_or("unknown"),
+                        hidden as u64,
+                    );
+                }
+                *body = Some(Bytes::from(rewritten));
+            }
+            CardRewritten::Unrewritable(why) => {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ?ctx.route_id,
+                    reason = why,
+                    "A2A agent card could not be rewritten"
+                );
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(502),
+                    format!(
+                        "A2A agent card could not be rewritten to the route's policy ({why}), \
+                         and forwarding it would advertise what this route refuses."
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce a route's MCP or A2A policy against the request body.
     ///
     /// Policy is resolved from the JSON-RPC envelope, never from the mirrored
@@ -5959,6 +6140,20 @@ impl ZentinelProxy {
             return Ok(());
         };
         if route.mcp.is_none() && route.a2a.is_none() {
+            return Ok(());
+        }
+
+        // Fetching the agent card is not a JSON-RPC call, and judging its
+        // empty body as one would refuse it as uninspectable. The card is its
+        // own policy surface, handled on the response.
+        if route.a2a.is_some() && route.mcp.is_none() && is_agent_card_fetch(session) {
+            if end_of_stream && session.req_header().method == http::Method::GET {
+                ctx.a2a_card = route
+                    .a2a
+                    .as_ref()
+                    .and_then(agentic::a2a::CardRewrite::for_route)
+                    .map(|rewrite| (agentic::a2a::CardDocument::Card, rewrite));
+            }
             return Ok(());
         }
 
@@ -6010,11 +6205,12 @@ impl ZentinelProxy {
                 );
                 self.record_mcp_call(&route, ctx, &mcp_method, &mcp_target, "allowed");
 
-                // Rate limits keyed on the MCP tool are evaluated here rather
-                // than on headers, because only now is the tool known from the
-                // body. The mirrored `Mcp-Name` header cannot be used for this:
-                // a client may set it to a cheap tool while the body calls an
-                // expensive one, and the limit would apply to the wrong thing.
+                // Rate limits keyed on the MCP tool or the A2A method are
+                // evaluated here rather than on headers, because only now is
+                // the tool or method known from the body. The mirrored
+                // `Mcp-Name` header cannot be used for this: a client may set it
+                // to a cheap tool while the body calls an expensive one, and the
+                // limit would apply to the wrong thing.
                 if let Some(route_id) = ctx.route_id.as_deref() {
                     if let Some(result) = self
                         .rate_limit_manager
@@ -6022,7 +6218,10 @@ impl ZentinelProxy {
                             route_id,
                             &ctx.client_ip,
                             &ctx.path,
-                            mcp_target.as_deref(),
+                            crate::rate_limit::BodyKeys {
+                                mcp_tool: mcp_target.as_deref(),
+                                a2a_method: a2a_method.as_deref(),
+                            },
                         )
                         .await
                     {
@@ -6033,8 +6232,9 @@ impl ZentinelProxy {
                                 correlation_id = %ctx.trace_id,
                                 route_id = route_id,
                                 mcp_target = ?mcp_target,
+                                a2a_method = ?a2a_method,
                                 limit = result.limit,
-                                "MCP tool call rate limited"
+                                "Agentic call rate limited"
                             );
                             self.metrics.record_blocked_request("rate_limited");
                             self.record_mcp_call(
@@ -6044,16 +6244,31 @@ impl ZentinelProxy {
                                 &mcp_target,
                                 "rate_limited",
                             );
+                            self.record_a2a_call(&route, ctx, &a2a_method, "rate_limited");
+                            let message = result
+                                .message
+                                .unwrap_or_else(|| "Rate limit exceeded".to_string());
+                            if route.a2a.is_some() && route.mcp.is_none() {
+                                set_jsonrpc_refusal(ctx, result.status_code, -32000, &message);
+                            }
                             return Err(Error::explain(
                                 ErrorType::HTTPStatus(result.status_code),
-                                result
-                                    .message
-                                    .unwrap_or_else(|| "Rate limit exceeded".to_string()),
+                                message,
                             ));
                         }
                     }
                 }
 
+                // Counted once the limits have passed, so each call lands in
+                // exactly one decision.
+                self.record_a2a_call(&route, ctx, &a2a_method, "allowed");
+                if a2a_method.as_deref() == Some("GetExtendedAgentCard") {
+                    ctx.a2a_card = route
+                        .a2a
+                        .as_ref()
+                        .and_then(agentic::a2a::CardRewrite::for_route)
+                        .map(|rewrite| (agentic::a2a::CardDocument::ExtendedCardResult, rewrite));
+                }
                 ctx.mcp_method = mcp_method;
                 ctx.mcp_target = mcp_target;
                 ctx.a2a_method = a2a_method;
@@ -6063,6 +6278,7 @@ impl ZentinelProxy {
                 kind,
                 method,
                 target,
+                jsonrpc_code,
             }) => {
                 warn!(
                     correlation_id = %ctx.trace_id,
@@ -6071,13 +6287,48 @@ impl ZentinelProxy {
                     reason = %reason,
                     "Agentic request denied"
                 );
-                self.record_mcp_call(&route, ctx, &method, &target, "denied");
+                if kind == "a2a_policy" {
+                    self.record_a2a_call(&route, ctx, &method, "denied");
+                } else {
+                    self.record_mcp_call(&route, ctx, &method, &target, "denied");
+                }
                 self.metrics.record_blocked_request(kind);
+                if let Some(code) = jsonrpc_code {
+                    set_jsonrpc_refusal(ctx, 403, code, &reason);
+                }
                 return Err(Error::explain(ErrorType::HTTPStatus(403), reason));
             }
         }
 
         Ok(())
+    }
+
+    /// Count one A2A call, bounding the client-supplied method first.
+    ///
+    /// Only routes carrying an `a2a` block are counted, for the reason
+    /// [`Self::record_mcp_call`] gives. A call whose method could not be read
+    /// is counted as `<other>`.
+    fn record_a2a_call(
+        &self,
+        route: &zentinel_config::RouteConfig,
+        ctx: &RequestContext,
+        method: &Option<String>,
+        decision: &str,
+    ) {
+        use crate::agentic::a2a;
+
+        let Some(cfg) = route.a2a.as_ref() else {
+            return;
+        };
+        let route_id = ctx.route_id.as_deref().unwrap_or("unknown");
+        let label = match method.as_deref() {
+            None => a2a::METHOD_OTHER,
+            Some(m) => match a2a::method_label(m, &cfg.allowed_methods) {
+                a2a::METHOD_OTHER => a2a::method_label(m, &cfg.denied_methods),
+                label => label,
+            },
+        };
+        self.metrics.record_a2a_call(route_id, label, decision);
     }
 
     /// Count one MCP call, bounding the client-supplied labels first.

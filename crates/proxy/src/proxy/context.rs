@@ -452,6 +452,20 @@ pub struct RequestContext {
     pub(crate) mcp_target: Option<String>,
     /// A2A method resolved from the body.
     pub(crate) a2a_method: Option<String>,
+    /// A JSON-RPC error document to answer a refused A2A call with, in place
+    /// of the HTTP error page, paired with the status it goes with.
+    ///
+    /// A2A clients read errors from the JSON-RPC body; the status is kept so
+    /// that a refusal is still one at the HTTP level.
+    pub(crate) jsonrpc_refusal: Option<(u16, bytes::Bytes)>,
+    /// Set when the response to this request is an agent card the route
+    /// rewrites. See [`crate::agentic::a2a::rewrite_card`].
+    pub(crate) a2a_card: Option<(
+        crate::agentic::a2a::CardDocument,
+        crate::agentic::a2a::CardRewrite,
+    )>,
+    /// The agent card held back for that rewrite.
+    pub(crate) a2a_card_body: Vec<u8>,
     /// Set when the response to this request is an MCP listing whose entries
     /// the route's tool policy governs, and must be rewritten before it
     /// reaches the client. See [`crate::agentic::listing`].
@@ -779,6 +793,9 @@ impl RequestContext {
             response_blocked: false,
             request_refused_by_agent: false,
             a2a_method: None,
+            jsonrpc_refusal: None,
+            a2a_card: None,
+            a2a_card_body: Vec::new(),
             body_inspection_agents: Vec::new(),
             agent_response_headers: Vec::new(),
             request_body_held: Vec::new(),

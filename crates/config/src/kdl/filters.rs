@@ -129,6 +129,8 @@ fn parse_rate_limit_filter(node: &kdl::KdlNode) -> Result<Filter> {
             "client-ip-and-path" => RateLimitKey::ClientIpAndPath,
             "mcp-tool" => RateLimitKey::McpTool,
             "client-ip-and-mcp-tool" => RateLimitKey::ClientIpAndMcpTool,
+            "a2a-method" => RateLimitKey::A2aMethod,
+            "client-ip-and-a2a-method" => RateLimitKey::ClientIpAndA2aMethod,
             header if header.starts_with("header:") => {
                 RateLimitKey::Header(header.trim_start_matches("header:").to_string())
             }
@@ -851,6 +853,28 @@ mod tests {
                 assert_eq!(rl.max_keys, 5000);
             }
             other => panic!("expected rate-limit filter, got {other:?}"),
+        }
+    }
+
+    /// The A2A keys sit beside the MCP ones: both resolve from the body.
+    #[test]
+    fn rate_limit_filter_reads_the_body_keys() {
+        for (written, expected) in [
+            ("mcp-tool", RateLimitKey::McpTool),
+            ("client-ip-and-mcp-tool", RateLimitKey::ClientIpAndMcpTool),
+            ("a2a-method", RateLimitKey::A2aMethod),
+            (
+                "client-ip-and-a2a-method",
+                RateLimitKey::ClientIpAndA2aMethod,
+            ),
+        ] {
+            let filter = parse_filter(&format!(
+                "filter \"rl\" {{\n    type \"rate-limit\"\n    max-rps 5\n    key \"{written}\"\n}}"
+            ));
+            match filter {
+                Filter::RateLimit(rl) => assert_eq!(rl.key, expected, "{written}"),
+                other => panic!("expected rate-limit filter, got {other:?}"),
+            }
         }
     }
 

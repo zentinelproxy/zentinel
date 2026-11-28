@@ -87,6 +87,10 @@ pub struct RequestMetrics {
     /// MCP tool and resource calls, by route, method and target
     mcp_calls: IntCounterVec,
     mcp_listing_filtered: IntCounterVec,
+    /// A2A calls, by route, method and decision
+    a2a_calls: IntCounterVec,
+    /// Agent-card capabilities turned off because the route refuses them
+    a2a_card_filtered: IntCounterVec,
     /// Request body size histogram
     request_body_size: HistogramVec,
     /// Response body size histogram
@@ -279,6 +283,24 @@ impl RequestMetrics {
             &["route", "method"]
         )
         .context("Failed to register mcp_listing_filtered metric")?;
+
+        // The A2A counterpart of `zentinel_mcp_calls_total`. The method comes
+        // from the request body; the caller bounds it to the specification's
+        // methods and those the route names, so series count is bounded by
+        // the spec and config rather than by traffic.
+        let a2a_calls = register_int_counter_vec!(
+            "zentinel_a2a_calls_total",
+            "A2A calls by route, JSON-RPC method and decision",
+            &["route", "method", "decision"]
+        )
+        .context("Failed to register a2a_calls metric")?;
+
+        let a2a_card_filtered = register_int_counter_vec!(
+            "zentinel_a2a_card_capabilities_hidden_total",
+            "Agent-card capabilities turned off in a response because the route refuses the method behind them",
+            &["route"]
+        )
+        .context("Failed to register a2a_card_filtered metric")?;
 
         let request_body_size = register_histogram_vec!(
             "zentinel_request_body_size_bytes",
@@ -479,6 +501,8 @@ impl RequestMetrics {
             blocked_requests,
             mcp_calls,
             mcp_listing_filtered,
+            a2a_calls,
+            a2a_card_filtered,
             request_body_size,
             response_body_size,
             tls_handshake_duration,
@@ -646,6 +670,25 @@ impl RequestMetrics {
     pub fn record_mcp_listing_filtered(&self, route: &str, method: &str, hidden: u64) {
         self.mcp_listing_filtered
             .with_label_values(&[route, method])
+            .inc_by(hidden);
+    }
+
+    /// Record an A2A call.
+    ///
+    /// `method` comes from the request body and must already be bounded (the
+    /// proxy's `agentic::a2a::method_label`). `decision` is `allowed`,
+    /// `denied` or `rate_limited`.
+    pub fn record_a2a_call(&self, route: &str, method: &str, decision: &str) {
+        self.a2a_calls
+            .with_label_values(&[route, method, decision])
+            .inc();
+    }
+
+    /// Count agent-card capabilities turned off because the route refuses the
+    /// method a client would use them through.
+    pub fn record_a2a_card_filtered(&self, route: &str, hidden: u64) {
+        self.a2a_card_filtered
+            .with_label_values(&[route])
             .inc_by(hidden);
     }
 

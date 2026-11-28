@@ -167,9 +167,36 @@ pub struct A2aConfig {
     /// What to do with methods the proxy does not recognise.
     #[serde(default)]
     pub unknown_methods: UnknownMethods,
-    /// Refuse bodies that cannot be inspected.
+    /// What to do with a body that cannot be inspected.
+    ///
+    /// The same setting, with the same default, as on an `mcp` block. The
+    /// KDL spelling `deny-uninspectable-body #true|#false` is still read and
+    /// sets this.
+    #[serde(default)]
+    pub on_uninspectable_body: UninspectableBody,
+    /// Rewrite the agent card so it does not advertise what the route refuses.
+    ///
+    /// Defaults to true, and does nothing unless a method allow or deny list
+    /// is set. The card at `/.well-known/agent-card.json`, and the result of
+    /// `GetExtendedAgentCard`, have the capabilities the route refuses turned
+    /// off: `streaming` when `SendStreamingMessage` is refused,
+    /// `pushNotifications` when `CreateTaskPushNotificationConfig` is, and the
+    /// extended card when `GetExtendedAgentCard` is.
+    ///
+    /// As with `filter-tool-list` on an `mcp` route, a card that cannot be
+    /// rewritten (compressed, oversized, not JSON) is refused rather than
+    /// forwarded.
     #[serde(default = "default_true")]
-    pub deny_uninspectable_body: bool,
+    pub filter_agent_card: bool,
+    /// The URL the agent card advertises for the JSON-RPC interface.
+    ///
+    /// Unset leaves the card's URLs alone. Set, every JSON-RPC interface the
+    /// card lists (and its top-level `url`, where the card's preferred
+    /// transport is JSON-RPC) is rewritten to this, so a client that read the
+    /// card through the gateway keeps talking through the gateway instead of
+    /// going around it to the agent's own address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_card_url: Option<String>,
 }
 
 impl Default for A2aConfig {
@@ -178,7 +205,9 @@ impl Default for A2aConfig {
             allowed_methods: Vec::new(),
             denied_methods: Vec::new(),
             unknown_methods: UnknownMethods::Allow,
-            deny_uninspectable_body: true,
+            on_uninspectable_body: UninspectableBody::Deny,
+            filter_agent_card: true,
+            agent_card_url: None,
         }
     }
 }
