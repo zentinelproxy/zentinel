@@ -254,6 +254,130 @@ impl<'a> FallbackEvaluator<'a> {
     }
 }
 
+/// The request body with the model a fallback maps rewritten: the string
+/// value of each top-level `model` key that names `original` is replaced by
+/// `mapped`, and every other byte is kept as the client sent it (key order,
+/// whitespace, number formatting, escapes elsewhere).
+///
+/// Returns `None` when the body is not a JSON object or names no top-level
+/// `model` equal to `original`; the body is then forwarded unchanged.
+pub fn rewrite_body_model(body: &[u8], original: &str, mapped: &str) -> Option<Vec<u8>> {
+    // Only valid JSON is edited, so the scan below can trust its structure.
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+    let spans: Vec<(usize, usize)> = top_level_model_values(body)?
+        .into_iter()
+        .filter(|&(start, end)| {
+            serde_json::from_slice::<String>(&body[start..end]).is_ok_and(|m| m == original)
+        })
+        .collect();
+    if spans.is_empty() {
+        return None;
+    }
+    let replacement = serde_json::to_string(mapped).ok()?;
+    let mut out = Vec::with_capacity(body.len() + replacement.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        out.extend_from_slice(&body[at..start]);
+        out.extend_from_slice(replacement.as_bytes());
+        at = end;
+    }
+    out.extend_from_slice(&body[at..]);
+    Some(out)
+}
+
+/// The byte ranges (quotes included) of the string values of the top-level
+/// `model` keys of a JSON object. `body` must be valid JSON.
+fn top_level_model_values(body: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let mut i = skip_whitespace(body, 0);
+    if body.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut spans = Vec::new();
+    loop {
+        i = skip_whitespace(body, i);
+        match body.get(i)? {
+            b'}' => return Some(spans),
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let key_end = json_string_end(body, i)?;
+        let is_model =
+            serde_json::from_slice::<String>(&body[i..key_end]).is_ok_and(|k| k == "model");
+        i = skip_whitespace(body, key_end);
+        if body.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_whitespace(body, i + 1);
+        let value_end = json_value_end(body, i)?;
+        if is_model && body[i] == b'"' {
+            spans.push((i, value_end));
+        }
+        i = value_end;
+    }
+}
+
+fn skip_whitespace(body: &[u8], mut i: usize) -> usize {
+    while body.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    i
+}
+
+/// The index just past the string that starts (with its quote) at `start`.
+fn json_string_end(body: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    loop {
+        match body.get(i)? {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+}
+
+/// The index just past the value that starts at `start`.
+fn json_value_end(body: &[u8], start: usize) -> Option<usize> {
+    match body.get(start)? {
+        b'"' => json_string_end(body, start),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            loop {
+                match body.get(i)? {
+                    b'"' => {
+                        i = json_string_end(body, i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        _ => {
+            let mut i = start;
+            while body
+                .get(i)
+                .is_some_and(|b| !matches!(b, b',' | b'}' | b']') && !b.is_ascii_whitespace())
+            {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
 /// Simple glob pattern matching for model names.
 ///
 /// Supports:
@@ -579,5 +703,38 @@ mod tests {
         );
 
         assert!(decision.is_none());
+    }
+
+    #[test]
+    fn test_rewrite_body_model_changes_only_the_model() {
+        let body = br#"{ "temperature":1.50, "model" : "gpt-4",
+  "messages":[{"role":"user","content":"say \"model\": \"gpt-4\"","model":"gpt-4"}],
+  "max_tokens":1e3,"stream":false}"#;
+        let rewritten = rewrite_body_model(body, "gpt-4", "claude-3-opus").unwrap();
+        let expected = String::from_utf8_lossy(body).replacen(
+            r#""model" : "gpt-4""#,
+            r#""model" : "claude-3-opus""#,
+            1,
+        );
+        assert_eq!(String::from_utf8(rewritten).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_rewrite_body_model_escapes_the_mapped_name() {
+        let rewritten = rewrite_body_model(br#"{"model":"gpt-4"}"#, "gpt-4", r#"a"b"#).unwrap();
+        assert_eq!(rewritten, br#"{"model":"a\"b"}"#);
+        // An escaped original is matched by its value.
+        let rewritten = rewrite_body_model(br#"{"model":"gpt\u002d4"}"#, "gpt-4", "x").unwrap();
+        assert_eq!(rewritten, br#"{"model":"x"}"#);
+    }
+
+    #[test]
+    fn test_rewrite_body_model_leaves_other_bodies_alone() {
+        // Another model, a nested model only, no model, not an object, not JSON.
+        assert!(rewrite_body_model(br#"{"model":"gpt-3.5"}"#, "gpt-4", "x").is_none());
+        assert!(rewrite_body_model(br#"{"a":{"model":"gpt-4"}}"#, "gpt-4", "x").is_none());
+        assert!(rewrite_body_model(br#"{"model":4}"#, "gpt-4", "x").is_none());
+        assert!(rewrite_body_model(br#"["model","gpt-4"]"#, "gpt-4", "x").is_none());
+        assert!(rewrite_body_model(br#"{"model":"gpt-4""#, "gpt-4", "x").is_none());
     }
 }

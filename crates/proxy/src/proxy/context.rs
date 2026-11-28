@@ -639,6 +639,11 @@ pub struct RequestContext {
     pub(crate) original_upstream: Option<String>,
     /// Model mapping applied: (original_model, mapped_model)
     pub(crate) model_mapping_applied: Option<(String, String)>,
+    /// The request body sent to a fallback upstream with a model mapping:
+    /// the read body with its top-level `model` rewritten (see
+    /// `fallback::rewrite_body_model`). Forwarded by `request_body_filter`
+    /// in place of `validated_request_body`, with its own Content-Length.
+    pub(crate) fallback_request_body: Option<bytes::Bytes>,
     /// Whether fallback should be retried after response
     pub(crate) should_retry_with_fallback: bool,
 
@@ -819,6 +824,7 @@ impl RequestContext {
             fallback_reason: None,
             original_upstream: None,
             model_mapping_applied: None,
+            fallback_request_body: None,
             should_retry_with_fallback: false,
             guardrails_enabled: false,
             guardrail_warning: false,

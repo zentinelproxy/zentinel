@@ -727,6 +727,25 @@ routes {{
             }}
         }}
     }}
+    route "mapped-plain" {{
+        matches {{ path-prefix "/mapped-plain/" }}
+        upstream "dead"
+        service-type "inference"
+        inference {{
+            provider "openai"
+        }}
+        fallback {{
+            triggers {{
+                on-health-failure #true
+            }}
+            fallback-upstream "second" {{
+                provider "anthropic"
+                model-mapping {{
+                    "gpt-4" "claude-3-opus"
+                }}
+            }}
+        }}
+    }}
     route "balanced" {{
         matches {{ path-prefix "/balanced/" }}
         upstream "least-tokens"
@@ -1317,13 +1336,18 @@ fn pii_in_a_streamed_response_is_counted() {
 /// Send `/mapped/` requests until the route falls back to `second` (its
 /// primary's health check fails), and return that response.
 fn fall_back(setup: &Setup) -> Response {
+    fall_back_on(setup, "mapped")
+}
+
+/// [`fall_back`] on the route at `/<route>/`.
+fn fall_back_on(setup: &Setup, route: &str) -> Response {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut n = 0;
     loop {
         n += 1;
         let response = send(
             setup.port,
-            &format!("/mapped/{n}"),
+            &format!("/{route}/{n}"),
             Some(&chat("gpt-4", "hello")),
             &[],
         );
@@ -1363,11 +1387,29 @@ fn fallback_reports_the_model_mapping() {
 
 /// The fallback upstream is sent the mapped model.
 #[test]
-#[ignore = "the mapped model is only reported (X-Model-Mapping); the request body still names the original model"]
 fn fallback_sends_the_mapped_model_upstream() {
     let setup = setup();
     fall_back(&setup);
     let sent = setup.second.requests_to("/mapped/");
+    let (_, last) = sent.last().unwrap();
+    let body: serde_json::Value = serde_json::from_slice(last).unwrap();
+    assert_eq!(body["model"], "claude-3-opus", "{body}");
+}
+
+/// The mapping applies on a route without a token limit, budget or cost
+/// attribution too: the model is read from the body wherever a fallback maps
+/// models.
+#[test]
+fn fallback_maps_the_model_on_a_route_without_token_limits() {
+    let setup = setup();
+    let response = fall_back_on(&setup, "mapped-plain");
+    assert_eq!(
+        response.header("x-model-mapping"),
+        Some("gpt-4 -> claude-3-opus"),
+        "{:?}",
+        response.headers
+    );
+    let sent = setup.second.requests_to("/mapped-plain/");
     let (_, last) = sent.last().unwrap();
     let body: serde_json::Value = serde_json::from_slice(last).unwrap();
     assert_eq!(body["model"], "claude-3-opus", "{body}");

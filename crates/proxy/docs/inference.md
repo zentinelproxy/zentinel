@@ -568,6 +568,25 @@ route "/v1/chat/completions" {
 }
 ```
 
+The model is the one the request names: the `x-model` / `x-model-id` header,
+else the `model` field of the JSON request body, which is read before the
+upstream is chosen on any route whose fallback has a `model-mapping` (with or
+without token limits). Keys are exact names or `*` glob patterns, exact names
+first.
+
+When the request falls back to an upstream whose mapping matches, the body
+sent to that upstream names the mapped model: the string value of the body's
+top-level `model` is replaced, and every other byte of the body is forwarded
+as the client sent it. `Content-Length` is set to the new length. The response
+carries `X-Model-Mapping: <original> -> <mapped>`, and
+`zentinel_fallback_model_mapping_total` counts it.
+
+The body is not rewritten (and is forwarded unchanged) when it has a
+`Content-Encoding` (it is not decompressed), is not a JSON object, or has no
+top-level `model` string naming the original model (e.g. the model was named
+only in a header). A retry of a fallback attempt is sent the rewritten body
+again.
+
 ## Streaming Support
 
 Token counting for Server-Sent Event (SSE) streaming responses.
