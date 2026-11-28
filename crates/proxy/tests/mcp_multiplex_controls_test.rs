@@ -2,6 +2,11 @@
 //! call on a plain MCP route gets: the route's body agents inspect it, and
 //! rate limits keyed on the MCP tool apply. The call used to be rewritten and
 //! forwarded before either ran.
+//!
+//! The route's header agents decide before the gateway answers a request
+//! itself (`initialize`, a merged listing) or contacts an upstream for it:
+//! an agent that refuses a request leaves the MCP servers untouched.
+//!
 //! Runs the real binary with a v2 agent and an MCP server stub.
 
 #![cfg(unix)]
@@ -9,6 +14,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,22 +104,37 @@ impl Drop for Proxy {
     }
 }
 
-/// Status of a `tools/call` for `tool` with `argument`.
-fn call_tool(port: u16, tool: &str, argument: &str) -> (u16, String) {
-    let body = serde_json::json!({
+/// The body of a `tools/call` for `tool` with `argument`.
+fn tool_call(tool: &str, argument: &str) -> String {
+    serde_json::json!({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
         "params": {"name": tool, "arguments": {"q": argument}}
     })
-    .to_string();
+    .to_string()
+}
+
+/// The body of a JSON-RPC request for `method`, without parameters.
+fn rpc(method: &str) -> String {
+    serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method}).to_string()
+}
+
+/// Status of a `tools/call` for `tool` with `argument`.
+fn call_tool(port: u16, tool: &str, argument: &str) -> (u16, String) {
+    send(port, "POST", &tool_call(tool, argument), "")
+}
+
+/// Status and raw response of a `method` request to `/mcp` with `body` and
+/// the `extra` header lines (each ending in CRLF).
+fn send(port: u16, method: &str, body: &str, extra: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     write!(
         stream,
-        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+        "{method} /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
-         MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{body}",
+         MCP-Protocol-Version: 2026-07-28\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -156,36 +177,82 @@ impl AgentHandlerV2 for Inspector {
     }
 }
 
+/// Refuses (401) a request without `X-Auth: let-me-in`, and counts the
+/// request headers it is sent.
+struct Auth {
+    calls: Arc<AtomicUsize>,
+}
+
+const AUTH_HEADER: &str = "X-Auth: let-me-in\r\n";
+
+#[async_trait::async_trait]
+impl AgentHandlerV2 for Auth {
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::new("inspector", "Auth", "0.1.0").with_event(EventType::RequestHeaders)
+    }
+
+    async fn on_request_headers(&self, event: RequestHeadersEvent) -> AgentResponse {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let authorised = event.headers.iter().any(|(name, values)| {
+            name.eq_ignore_ascii_case("x-auth") && values.iter().any(|v| v == "let-me-in")
+        });
+        if authorised {
+            AgentResponse::default_allow()
+        } else {
+            AgentResponse::block(401, Some("authentication required".to_string()))
+        }
+    }
+}
+
 struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
+    other_seen: Arc<Mutex<Vec<String>>>,
     _proxy: Proxy,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
 /// A route fronting two MCP servers under the prefixes `a` and `b` (a route
-/// with one is a plain MCP route), with `filters`.
+/// with one is a plain MCP route), with `filters`, and the `Inspector` agent.
 fn setup(ports: std::ops::Range<u16>, filters: &str, filter_blocks: &str) -> Setup {
+    setup_with(ports, filters, filter_blocks, Some(Box::new(Inspector)), "")
+}
+
+/// As [`setup`], with `agent` behind the `inspector` agent (none: nothing
+/// listens on its socket), warmed up with a tool call carrying the `warm_up`
+/// header lines. Without an agent there is no warm-up. What the warm-up sent
+/// the MCP servers is forgotten.
+fn setup_with(
+    ports: std::ops::Range<u16>,
+    filters: &str,
+    filter_blocks: &str,
+    agent: Option<Box<dyn AgentHandlerV2>>,
+    warm_up: &str,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("inspector.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let server = UdsAgentServerV2::new("inspector", socket.clone(), Box::new(Inspector));
-    rt.spawn(async move {
-        let _ = server.run().await;
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "the agent never listened");
-        std::thread::sleep(Duration::from_millis(50));
+    let warm = agent.is_some();
+    if let Some(agent) = agent {
+        let server = UdsAgentServerV2::new("inspector", socket.clone(), agent);
+        rt.spawn(async move {
+            let _ = server.run().await;
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the agent never listened");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     let port = free_port(ports.clone());
     let mcp_port = free_port(port + 1..ports.end);
     let other_port = free_port(mcp_port + 1..ports.end);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let other_seen = Arc::new(Mutex::new(Vec::new()));
     spawn_mcp_server(mcp_port, seen.clone());
-    spawn_mcp_server(other_port, Arc::new(Mutex::new(Vec::new())));
+    spawn_mcp_server(other_port, other_seen.clone());
     let config = format!(
         r#"
 system {{ worker-threads 2 }}
@@ -252,20 +319,25 @@ observability {{
     }
     // The agent connects in the background: wait until a call goes through.
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (status, _) = call_tool(port, "a.warmup", "fine");
-        if status == 200 {
-            break;
+    if warm {
+        loop {
+            let (status, _) = send(port, "POST", &tool_call("a.warmup", "fine"), warm_up);
+            if status == 200 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the route never answered 200: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
         }
-        assert!(
-            Instant::now() < deadline,
-            "the route never answered 200: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(200));
     }
+    seen.lock().unwrap().clear();
+    other_seen.lock().unwrap().clear();
     Setup {
         port,
         seen,
+        other_seen,
         _proxy: proxy,
         _rt: rt,
         _dir: dir,
@@ -321,5 +393,127 @@ fn a_per_tool_rate_limit_applies_to_a_multiplexed_tool_call() {
     assert!(
         !seen.iter().any(|b| b.contains("\"two\"")),
         "the rate-limited call reached the MCP server: {seen:?}"
+    );
+}
+
+impl Setup {
+    /// Every request either MCP server has been sent.
+    fn upstream_requests(&self) -> Vec<String> {
+        let mut all = self.seen.lock().unwrap().clone();
+        all.extend(self.other_seen.lock().unwrap().iter().cloned());
+        all
+    }
+}
+
+/// A header agent decides before the gateway answers a request itself or
+/// contacts an upstream for it. Without the header it asks for, nothing on
+/// the route reaches an MCP server: not `initialize`, not a listing (which
+/// asks every upstream), not a tool call (whose upstream is initialised
+/// first), not a notification, `GET` or `DELETE`. Each request is sent to the
+/// agent exactly once, a proxied tool call included.
+#[test]
+fn a_header_agent_decides_before_the_multiplexing_route_answers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let setup = setup_with(
+        20440..20460,
+        "\"inspector\"",
+        INSPECTOR,
+        Some(Box::new(Auth {
+            calls: calls.clone(),
+        })),
+        AUTH_HEADER,
+    );
+    let notification =
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
+    let refused = [
+        ("POST", rpc("initialize")),
+        ("POST", rpc("tools/list")),
+        ("POST", rpc("prompts/list")),
+        ("POST", tool_call("a.search", "anything")),
+        ("POST", tool_call("b.search", "anything")),
+        ("POST", notification),
+        ("GET", String::new()),
+        ("DELETE", String::new()),
+    ];
+    for (method, body) in &refused {
+        calls.store(0, Ordering::SeqCst);
+        let (status, raw) = send(setup.port, method, body, "");
+        assert_eq!(status, 401, "{method} {body}: {raw}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{method} {body}: the agent was not asked exactly once"
+        );
+    }
+    assert_eq!(
+        setup.upstream_requests(),
+        Vec::<String>::new(),
+        "a refused request reached an MCP server"
+    );
+
+    // With the header, the gateway answers and the servers are asked.
+    calls.store(0, Ordering::SeqCst);
+    let (status, raw) = send(setup.port, "POST", &rpc("initialize"), AUTH_HEADER);
+    assert_eq!(status, 200, "{raw}");
+    assert!(raw.contains("zentinel-gateway"), "{raw}");
+    let (status, raw) = send(setup.port, "POST", &rpc("tools/list"), AUTH_HEADER);
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        setup
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("tools/list"))
+            && setup
+                .other_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.contains("tools/list")),
+        "the allowed listing was not asked of every upstream: {:?}",
+        setup.upstream_requests()
+    );
+    let (status, raw) = send(
+        setup.port,
+        "POST",
+        &tool_call("a.search", "allowed-call"),
+        AUTH_HEADER,
+    );
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        setup
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("allowed-call")),
+        "the allowed call did not reach its server: {:?}",
+        setup.upstream_requests()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "each allowed request is sent to the agent exactly once"
+    );
+}
+
+/// A fail-closed agent that cannot be reached refuses the requests the
+/// gateway would otherwise answer itself, and no MCP server is asked.
+#[test]
+fn a_dead_fail_closed_agent_refuses_multiplexed_requests() {
+    let setup = setup_with(20460..20480, "\"inspector\"", INSPECTOR, None, "");
+    for body in [
+        rpc("initialize"),
+        rpc("tools/list"),
+        tool_call("a.search", "x"),
+    ] {
+        let (status, raw) = send(setup.port, "POST", &body, "");
+        assert!(status >= 500, "{body}: {raw}");
+    }
+    assert_eq!(
+        setup.upstream_requests(),
+        Vec::<String>::new(),
+        "a refused request reached an MCP server"
     );
 }

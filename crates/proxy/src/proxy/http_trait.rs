@@ -1995,10 +1995,15 @@ impl ProxyHttp for ZentinelProxy {
             correlation_id = %ctx.trace_id,
             "Processing request through agents"
         );
-        let agents = match self
-            .process_agents(session, ctx, &client_addr, client_port)
-            .await
-        {
+        // A tool call proxied by a multiplexing MCP route has been through
+        // the agents already, in `serve_mcp_multiplex`.
+        let header_agents = if ctx.request_agents_processed {
+            Ok(())
+        } else {
+            self.process_agents(session, ctx, &client_addr, client_port)
+                .await
+        };
+        let agents = match header_agents {
             // `request-body-mode "inspect-first"`: the whole body is
             // decided on here, before any upstream is chosen (#608).
             Ok(()) => self.inspect_request_body_first(session, ctx).await,
@@ -5251,7 +5256,9 @@ impl ZentinelProxy {
     ) -> Result<bool, Box<Error>> {
         use crate::agentic::{gateway, jsonrpc, listing, multiplex::Multiplexer, namespace};
 
-        let Some(mcp) = ctx.route_config.as_ref().and_then(|r| r.mcp.as_ref()) else {
+        // Held apart from `ctx`, which the agents below need mutably.
+        let route_config = ctx.route_config.clone();
+        let Some(mcp) = route_config.as_deref().and_then(|r| r.mcp.as_ref()) else {
             return Ok(false);
         };
         let mux = match Multiplexer::from_config(mcp) {
@@ -5270,6 +5277,30 @@ impl ZentinelProxy {
                 return Err(Error::explain(ErrorType::HTTPStatus(500), e.to_string()));
             }
         };
+
+        // The route's agent filters decide first, as they do on every other
+        // request: before anything below answers the request or contacts an
+        // upstream for it (a listing asks every upstream, a tool call may
+        // initialise its upstream's session). They see what they see on a
+        // proxied request: the request headers, with the correlation ID and
+        // `X-Forwarded-By` added and the header limits enforced.
+        // `request_filter` does not run them again for a call proxied below;
+        // the body agents decide on such a call in
+        // `inspect_request_body_first`.
+        {
+            let (client_addr, client_port) = Self::agent_client(session, ctx);
+            let req_header = session.req_header_mut();
+            set_correlation_header(req_header, &ctx.trace_id);
+            req_header.insert_header("X-Forwarded-By", "Zentinel").ok();
+            self.enforce_header_limits(session, ctx)?;
+            ctx.request_agents_processed = true;
+            if let Err(e) = self
+                .process_agents(session, ctx, &client_addr, client_port)
+                .await
+            {
+                return self.answer_agent_refusal(session, ctx, e).await;
+            }
+        }
 
         // Buffer the body as it is read.
         //

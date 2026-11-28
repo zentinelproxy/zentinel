@@ -483,6 +483,13 @@ pub struct RequestContext {
     /// downstream body has been consumed by then and pingora has nothing left
     /// to forward.
     pub(crate) mcp_proxied_call: Option<crate::agentic::multiplex::ProxiedCall>,
+    /// The route's agent filters have decided on the request headers.
+    ///
+    /// Set by `serve_mcp_multiplex`, which runs them before it answers a
+    /// request itself or contacts an upstream for it, so that
+    /// `request_filter` does not run them a second time for a tool call it
+    /// goes on to proxy.
+    pub(crate) request_agents_processed: bool,
 
     /// A request body read whole in `request_filter`, waiting to be handed
     /// back to pingora. It is read there by an inference route's prompt
@@ -787,6 +794,7 @@ impl RequestContext {
             mcp_listing: None,
             mcp_listing_body: Vec::new(),
             mcp_proxied_call: None,
+            request_agents_processed: false,
             validated_request_body: None,
             error_page_body: None,
             agent_block: None,
