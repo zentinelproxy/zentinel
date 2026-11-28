@@ -552,6 +552,7 @@ Intervals are in seconds and must be greater than zero.
 | `random` | Random selection |
 | `least-connections` | Least connections |
 | `ip-hash` | Client IP hash |
+| `least_tokens_queued` | Inference: the target with the fewest estimated tokens queued (relative to its throughput). A request's tokens are estimated from its body, queued on the target while the request is in flight, and taken off when it ends |
 
 ### HealthCheck
 

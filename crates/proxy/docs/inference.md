@@ -629,29 +629,34 @@ Special load balancing algorithm for LLM endpoints.
 
 ### Least Tokens Queued
 
-```rust
-pub struct LeastTokensQueuedBalancer {
-    targets: Vec<InferenceTarget>,
-}
+An upstream with `load-balancing "least_tokens_queued"` sends each request to
+the target with the shortest estimated queue: the tokens of the requests it is
+working on, divided by its measured throughput (tokens per second, a moving
+average, 100 to start with).
 
-pub struct InferenceTarget {
-    address: SocketAddr,
-    queued_tokens: AtomicU64,
-    processing_tokens: AtomicU64,
-    max_tokens: u64,
-}
-
-impl LeastTokensQueuedBalancer {
-    pub fn select(&self, estimated_tokens: u64) -> Option<&InferenceTarget> {
-        // Find target with lowest (queued + processing) tokens
-        // that has capacity for the estimated tokens
-        self.targets
-            .iter()
-            .filter(|t| t.has_capacity(estimated_tokens))
-            .min_by_key(|t| t.total_tokens())
-    }
+```kdl
+upstream "llm" {
+    target "gpu-1:8000"
+    target "gpu-2:8000"
+    load-balancing "least_tokens_queued"
 }
 ```
+
+A request's tokens are the estimate of its body: the one the token rate limit,
+budget or cost attribution makes, or, on a route without them, one made the
+same way (four characters a token) for this balancer. The tokens are queued on
+the chosen target when it is selected, and taken off when the request ends,
+whichever way: answered, failed, retried on another target (where they move
+with it), or abandoned by the client. An answered request also updates the
+target's throughput. A request with no body queues nothing, and
+targets with equal queues go to the first.
+
+`zentinel_least_tokens_queued_tokens{target}` shows the tokens queued on each
+target. The queues are kept per configured target (`gpu-1:8000`), not per
+address it resolves to.
+
+The route-level `inference { routing { strategy ... } }` block plays no part:
+an upstream's strategy is its `load-balancing` setting.
 
 ### Inference Health Checks
 
