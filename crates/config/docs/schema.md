@@ -37,7 +37,7 @@ Global server configuration.
 | `trace-id-format` | `string` | `"tinyflake"` | Trace ID format (`tinyflake` or `uuid`) |
 | `auto-reload` | `bool` | `false` | Auto-reload config on file changes |
 | `route-cache-size` | `u32` | `1000` | Max entries in the route-match cache (per route set); must be > 0. Evictions counted in `zentinel_route_cache_evictions_total` |
-| `client-ipv6-prefix-length` | `u8` | `64` | How many leading bits of an IPv6 client address identify one client in the per-client limits: `max-connections-per-client` (global, namespace and service) and every rate limit keyed on the client's address (`client-ip`, `client-ip-and-path`, `client-ip-and-mcp-tool`, and the per-client token rate limit and token budget of inference routes). The addresses of one prefix are counted as one client. A whole number from 1 to 128; anything else is a configuration error. `128` counts each IPv6 address on its own, which suits unrelated hosts that share one `/64` (a LAN, a hosting provider's subnet). IPv4 addresses, and IPv4-mapped IPv6 addresses (which are the IPv4 client), are always counted one by one. Read at startup |
+| `client-ipv6-prefix-length` | `u8` | `64` | How many leading bits of an IPv6 client address identify one client in the per-client limits: `max-connections-per-client` (global, namespace and service) and every rate limit keyed on the client's address (`client-ip`, `client-ip-and-path`, `client-ip-and-mcp-tool`, `client-ip-and-a2a-method`, and the per-client token rate limit and token budget of inference routes). The addresses of one prefix are counted as one client. A whole number from 1 to 128; anything else is a configuration error. `128` counts each IPv6 address on its own, which suits unrelated hosts that share one `/64` (a LAN, a hosting provider's subnet). IPv4 addresses, and IPv4-mapped IPv6 addresses (which are the IPv4 client), are always counted one by one. Read at startup |
 
 > **Hot reload caveat:** routes, upstreams, filters, and agents are applied by
 > hot reload (SIGHUP / auto-reload). Listener bindings and `system` settings
@@ -189,6 +189,7 @@ Request routing configuration.
 | `shadow` | `ShadowConfig` | - | Traffic mirroring config |
 | `fallback` | `FallbackConfig` | - | Fallback routing config. A block of the route itself, beside `inference`; inside `inference` it is not read |
 | `mcp` | `McpConfig` | - | Model Context Protocol policy (see [McpConfig](#mcpconfig)) |
+| `a2a` | `A2aConfig` | - | Agent2Agent policy (see [A2aConfig](#a2aconfig)) |
 
 ### RetryPolicy
 
@@ -474,6 +475,66 @@ since the version is negotiated in its body.
 Set `#true` to accept only clients on `2026-07-28` and later. A refused request
 gets `403`, or a JSON-RPC error on a route with `upstreams`.
 
+### A2aConfig
+
+The route's `a2a` block, for an Agent2Agent agent on the v1.0 JSON-RPC
+binding. The method is resolved from the JSON-RPC request body; A2A mirrors
+nothing into headers. One `a2a` route fronts one agent: several agents behind
+one endpoint are not supported, because a task id only means something to the
+agent that issued it and there is nothing else in a `GetTask` to route by.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `methods` | block | - | `allow "<method>" ...` and `deny "<method>" ...`. An empty allow list means all methods; the deny list applies after it |
+| `unknown-methods` | `string` | `"allow"` | A method that is not an A2A v1.0 method: `allow` or `deny` |
+| `on-uninspectable-body` | `string` | `"deny"` | A body that cannot be parsed: `deny` or `allow`. `deny-uninspectable-body #true`/`#false`, the earlier spelling, is still read; writing both is an error |
+| `filter-agent-card` | `bool` | `#true` | Turn off, in the agent card, the capabilities whose method the route refuses: `streaming` (`SendStreamingMessage`), `pushNotifications` (`CreateTaskPushNotificationConfig`), the extended card (`GetExtendedAgentCard`; `capabilities.extendedAgentCard`, or `supportsAuthenticatedExtendedCard` on a v0.3 card). Does nothing unless a method allow or deny list is set |
+| `agent-card-url` | `string` | - | Absolute `http://` or `https://` URL the card advertises for the JSON-RPC interface: every `supportedInterfaces` (and v0.3 `additionalInterfaces`) entry with the JSON-RPC binding, and the top-level v0.3 `url` when the preferred transport is JSON-RPC. Other bindings are left as the agent published them |
+
+A refused call gets `403` with a JSON-RPC error body carrying the request's
+`id` (`-32600`, or `-32700` for a body that could not be parsed). A call over a
+rate limit keyed on the method (`a2a-method`, `client-ip-and-a2a-method`) gets
+the limit's status, `429` by default, with a JSON-RPC error (`-32000`) body.
+A route's error page for that status, if it has one, is sent instead.
+
+A `GET` of `/.well-known/agent-card.json` is not a JSON-RPC call and is not
+judged as one. When `filter-agent-card` has something to do or
+`agent-card-url` is set, the card, and the `result` of an allowed
+`GetExtendedAgentCard`, are rewritten on their way to the client. A rewritten
+card loses its `signatures`, which no longer verify. A card that cannot be
+rewritten (compressed, an event stream, larger than 1 MiB, or not a JSON
+object) is refused with `502` rather than forwarded.
+
+Policy and method-keyed rate limits are decided on the request, before
+anything is forwarded, so they apply to `SendStreamingMessage` and
+`SubscribeToTask` as to any other call; a stream that was let through is not
+cut later by a limit. The upstream read timeout (`timeouts { read-secs }`, or
+the route's `policies { timeout-secs }`) applies to each read, not to the
+whole response: a stream stays open as long as the agent sends something at
+least that often.
+
+Calls are counted in `zentinel_a2a_calls_total{route,method,decision}`, with
+`decision` one of `allowed`, `denied`, `rate_limited`; each call is counted
+once (unlike `zentinel_mcp_calls_total`, where a rate-limited call is also
+counted as `allowed`). `method` is the A2A
+method, or a method the route's `methods` block names; anything else is
+`<other>`. Capabilities turned off in a card are counted in
+`zentinel_a2a_card_capabilities_hidden_total{route}`.
+
+```kdl
+route "agent" {
+    matches { path-prefix "/" }
+    upstream "travel-agent"
+    filters "per-method"          // a rate-limit filter with key "a2a-method"
+    a2a {
+        agent-card-url "https://agents.example.com/travel"
+        methods {
+            deny "CancelTask" "CreateTaskPushNotificationConfig"
+        }
+    }
+}
+```
+
 ---
 
 ## Upstreams
@@ -551,12 +612,18 @@ Intervals are in seconds and must be greater than zero.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `type` | `string` | **required** | Check type: `tcp`, `http`, `https`, `grpc`, `inference` |
+| `type` | `string` | **required** | Check type: `tcp`, `http`, `https`, `grpc`, `inference`, `mcp`, `a2a` |
 | `path` | `string` | - | HTTP path (for http/https) |
 | `interval-secs` | `u64` | `10` | Check interval |
 | `timeout-secs` | `u64` | `5` | Check timeout |
 | `healthy-threshold` | `u32` | `2` | Successes to mark healthy |
 | `unhealthy-threshold` | `u32` | `3` | Failures to mark unhealthy |
+
+`type "a2a" { path "<path>" expected-skills "<id>" ... }` fetches the agent
+card (`path` defaults to `/.well-known/agent-card.json`) and requires `200`
+with a JSON object carrying a `name` and a `skills` array, and with
+`expected-skills` set, a skill of each listed `id`. It sends no JSON-RPC call,
+so it costs the agent no work.
 
 ### ConnectionPoolConfig
 
@@ -598,7 +665,7 @@ Reusable filter definitions.
 |----------|------|---------|-------------|
 | `max-rps` | `u32` | **required** | Max requests per second |
 | `burst` | `u32` | `10` | Burst size |
-| `key` | `string` | `"client-ip"` | Rate limit key |
+| `key` | `string` | `"client-ip"` | Rate limit key: `client-ip`, `path`, `route`, `client-ip-and-path`, `header:<name>`, `mcp-tool`, `client-ip-and-mcp-tool`, `a2a-method`, `client-ip-and-a2a-method`. The `mcp-*` and `a2a-*` keys are read from the JSON-RPC request body of a route with an `mcp` or `a2a` block, once the body has arrived; a request naming no tool or method counts against `unknown` |
 | `on-limit` | `string` | `"reject"` | Action: `reject`, `delay`, `log-only` |
 | `status-code` | `u16` | `429` | Response status when limited (100 to 599) |
 | `backend` | `string` | `"local"` | Storage: `local`, `redis`, `memcached` |

@@ -65,6 +65,13 @@ pub enum Outcome {
         method: Option<String>,
         /// Tool or resource the refusal concerned, where it named one.
         target: Option<String>,
+        /// JSON-RPC error code to refuse with, for a refusal answered as a
+        /// JSON-RPC error rather than an HTTP error page.
+        ///
+        /// Set for A2A, whose clients read errors from the JSON-RPC body. A
+        /// plain MCP route keeps its `403` page; a multiplexing one answers
+        /// with a JSON-RPC error of its own.
+        jsonrpc_code: Option<i64>,
     },
 }
 
@@ -98,6 +105,7 @@ pub fn decide(route: &RouteConfig, headers: &[(String, String)], body: &[u8]) ->
                     target: reason.target().map(str::to_owned),
                     reason: reason.to_string(),
                     kind: "mcp_policy",
+                    jsonrpc_code: None,
                 })
             }
         }
@@ -107,13 +115,14 @@ pub fn decide(route: &RouteConfig, headers: &[(String, String)], body: &[u8]) ->
         match a2a::evaluate(&a2a::Policy::from(cfg), body) {
             a2a::Decision::Allow { method } => a2a_method = method,
             a2a::Decision::Deny { reason } => {
+                // A2A carries no mirrored header to reconcile, so a method
+                // named in the body is the one being refused.
                 return Some(Outcome::Deny {
+                    method: reason.method().map(str::to_owned),
+                    target: None,
+                    jsonrpc_code: Some(reason.jsonrpc_code()),
                     reason: reason.to_string(),
                     kind: "a2a_policy",
-                    // A2A carries no mirrored header to reconcile and this
-                    // metric is MCP's; nothing to attribute.
-                    method: None,
-                    target: None,
                 });
             }
         }
@@ -156,7 +165,7 @@ impl From<&A2aConfig> for a2a::Policy {
                 ConfigUnknown::Allow => a2a::UnknownMethods::Allow,
                 ConfigUnknown::Deny => a2a::UnknownMethods::Deny,
             },
-            deny_uninspectable: c.deny_uninspectable_body,
+            deny_uninspectable: c.on_uninspectable_body == ConfigUninspectable::Deny,
         }
     }
 }
@@ -228,7 +237,10 @@ mod conversion_tests {
             allowed_methods: vec!["GetTask".into()],
             denied_methods: vec!["SendMessage".into()],
             unknown_methods: ConfigUnknown::Deny,
-            deny_uninspectable_body: false,
+            on_uninspectable_body: ConfigUninspectable::Allow,
+            // Read on the response path, from the route's config.
+            filter_agent_card: false,
+            agent_card_url: Some("https://gw.example.com/a2a".into()),
         };
         let p = a2a::Policy::from(&cfg);
 

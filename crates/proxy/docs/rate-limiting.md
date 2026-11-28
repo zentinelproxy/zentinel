@@ -67,6 +67,16 @@ filters {
 | `path` | Request path | `/api/v1/users` |
 | `route` | Route ID | `api` |
 | `composite` | Multiple keys combined | `ip:header:path` |
+| `mcp-tool` | MCP tool or resource named in the request body (filter `rate-limit` only) | `search_docs` |
+| `client-ip-and-mcp-tool` | Client IP and that tool | `192.168.1.100:search_docs` |
+| `a2a-method` | A2A method named in the request body (filter `rate-limit` only) | `SendMessage` |
+| `client-ip-and-a2a-method` | Client IP and that method | `192.168.1.100:SendMessage` |
+
+The `mcp-*` and `a2a-*` keys are read from the JSON-RPC body on a route with
+an `mcp` or `a2a` block, after the body has arrived and the route's policy
+has allowed the call; never from a header. A request that names no tool or
+method counts against one shared `unknown` bucket. A refused A2A call is
+answered with a JSON-RPC error body.
 
 ```kdl
 policies {
@@ -88,7 +98,8 @@ policies {
 
 The addresses of one IPv6 prefix usually belong to the same subscriber or
 site, so the prefix is counted as one client. A key that contains the client's
-address (`client-ip`, `client-ip-and-path`, `client-ip-and-mcp-tool`) uses the
+address (`client-ip`, `client-ip-and-path`, `client-ip-and-mcp-tool`,
+`client-ip-and-a2a-method`) uses the
 address truncated to its first `client-ipv6-prefix-length` bits (the `system`
 block; default `64`), so the addresses of one `/64` share one bucket. IPv4
 addresses, and IPv4-mapped IPv6 addresses, are keyed as the full IPv4 address.

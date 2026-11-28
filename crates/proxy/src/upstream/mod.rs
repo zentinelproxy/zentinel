@@ -90,6 +90,7 @@ impl UpstreamTarget {
 // ============================================================================
 
 // Load balancing algorithm implementations
+pub mod a2a_health;
 pub mod active_health;
 pub mod adaptive;
 pub mod consistent_hash;

@@ -393,6 +393,14 @@ const CLOSED_BLOCKS: &[ClosedBlock] = &[
         keys: crate::kdl::upstreams::RECOGNIZED_MCP_CHECK_KEYS,
     },
     ClosedBlock {
+        name: "type",
+        nesting: Nesting::InWithArg {
+            parent: "health-check",
+            arg: "a2a",
+        },
+        keys: crate::kdl::upstreams::RECOGNIZED_A2A_CHECK_KEYS,
+    },
+    ClosedBlock {
         name: "readiness",
         nesting: Nesting::Anywhere,
         keys: crate::kdl::upstreams::RECOGNIZED_READINESS_KEYS,

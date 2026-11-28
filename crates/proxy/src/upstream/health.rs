@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, trace, warn};
 
 use crate::grpc_health::GrpcHealthCheck;
+use crate::upstream::a2a_health::A2aHealthCheck;
 use crate::upstream::active_health::{ActiveHealthView, HostResolutions, ViewDiscovery};
 use crate::upstream::inference_health::InferenceHealthCheck;
 use crate::upstream::mcp_health::McpHealthCheck;
@@ -277,6 +278,27 @@ impl ActiveHealthChecker {
                     consecutive_success = hc.consecutive_success,
                     consecutive_failure = hc.consecutive_failure,
                     "Created MCP health check"
+                );
+
+                Box::new(hc)
+            }
+            HealthCheckType::A2a {
+                path,
+                expected_skills,
+            } => {
+                let timeout = Duration::from_secs(config.timeout_secs);
+                let mut hc = A2aHealthCheck::new(path.clone(), expected_skills.clone(), timeout);
+                hc.consecutive_success = config.healthy_threshold as usize;
+                hc.consecutive_failure = config.unhealthy_threshold as usize;
+
+                info!(
+                    upstream_id = %upstream_id,
+                    path = %path,
+                    expected_skills = ?expected_skills,
+                    timeout_secs = config.timeout_secs,
+                    consecutive_success = hc.consecutive_success,
+                    consecutive_failure = hc.consecutive_failure,
+                    "Created A2A health check"
                 );
 
                 Box::new(hc)

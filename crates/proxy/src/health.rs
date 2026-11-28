@@ -134,6 +134,24 @@ impl HealthCheckImpl for McpProtocolCheck {
     }
 }
 
+/// A2A health check: the agent card is served, and lists the expected skills.
+struct A2aProtocolCheck {
+    inner: crate::upstream::a2a_health::A2aHealthCheck,
+}
+
+#[async_trait]
+impl HealthCheckImpl for A2aProtocolCheck {
+    async fn check(&self, target: &str) -> Result<Duration, String> {
+        let start = Instant::now();
+        self.inner.check_backend(target).await?;
+        Ok(start.elapsed())
+    }
+
+    fn check_type(&self) -> &str {
+        "a2a"
+    }
+}
+
 /// Inference probe health check - sends minimal completion request
 ///
 /// Verifies model can actually process requests, not just that server is running.
@@ -290,6 +308,23 @@ impl ActiveHealthChecker {
                     inner: crate::upstream::mcp_health::McpHealthCheck::new(
                         path.clone(),
                         expected_tools.clone(),
+                        Duration::from_secs(config.timeout_secs),
+                    ),
+                })
+            }
+            HealthCheckType::A2a {
+                path,
+                expected_skills,
+            } => {
+                trace!(
+                    path = %path,
+                    expected_skills = ?expected_skills,
+                    "Configuring A2A health check"
+                );
+                Arc::new(A2aProtocolCheck {
+                    inner: crate::upstream::a2a_health::A2aHealthCheck::new(
+                        path.clone(),
+                        expected_skills.clone(),
                         Duration::from_secs(config.timeout_secs),
                     ),
                 })

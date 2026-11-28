@@ -247,7 +247,7 @@ impl McpHealthCheck {
 /// Returns false while the headers are still arriving, and for a response that
 /// announces neither a length nor chunked encoding -- there, only the peer
 /// closing marks the end.
-fn is_complete(buf: &[u8]) -> bool {
+pub(super) fn is_complete(buf: &[u8]) -> bool {
     let text = String::from_utf8_lossy(buf);
     let Some(head_end) = text.find("\r\n\r\n") else {
         return false;
@@ -277,7 +277,7 @@ fn is_complete(buf: &[u8]) -> bool {
 }
 
 /// The status code from a response's first line.
-fn status_code(response: &str) -> std::result::Result<u16, String> {
+pub(super) fn status_code(response: &str) -> std::result::Result<u16, String> {
     response
         .lines()
         .next()
@@ -339,7 +339,7 @@ fn body_of(response: &[u8]) -> std::result::Result<String, String> {
 }
 
 /// The offset of the first occurrence of `needle` in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
@@ -349,7 +349,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 ///
 /// A chunk that is cut short, or a size line that is not a hexadecimal number,
 /// ends the body there.
-fn dechunk(body: &[u8]) -> Vec<u8> {
+pub(super) fn dechunk(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = body;
     while let Some(line_end) = find(rest, b"\r\n") {
@@ -391,7 +391,7 @@ fn result_of(doc: &Value) -> std::result::Result<&Value, String> {
         .ok_or_else(|| "response carries neither result nor error".to_string())
 }
 
-fn preview(body: &str) -> String {
+pub(super) fn preview(body: &str) -> String {
     let trimmed = body.trim();
     let end = trimmed
         .char_indices()

@@ -97,6 +97,9 @@ pub(crate) const RECOGNIZED_TCP_CHECK_KEYS: &[&str] = &[];
 /// Settings accepted inside `type "mcp" { ... }`.
 pub(crate) const RECOGNIZED_MCP_CHECK_KEYS: &[&str] = &["path", "expected-tools"];
 
+/// Settings accepted inside `type "a2a" { ... }`.
+pub(crate) const RECOGNIZED_A2A_CHECK_KEYS: &[&str] = &["path", "expected-skills"];
+
 /// Sub-blocks accepted inside a `readiness` block.
 ///
 /// `readiness` holds nothing but these four; it has no settings of its own.
@@ -970,7 +973,7 @@ pub(crate) fn parse_discovery(node: &kdl::KdlNode, upstream_id: &str) -> Result<
 }
 
 /// Every health-check type `parse_health_check` reads settings for.
-const HEALTH_CHECK_TYPES: &[&str] = &["tcp", "http", "grpc", "inference", "mcp"];
+const HEALTH_CHECK_TYPES: &[&str] = &["tcp", "http", "grpc", "inference", "mcp", "a2a"];
 
 /// Whether a health check's `type` value is ignored, as a message.
 ///
@@ -1097,6 +1100,17 @@ fn parse_health_check_type(type_node: &kdl::KdlNode) -> Result<HealthCheckType> 
             HealthCheckType::Mcp {
                 path,
                 expected_tools,
+            }
+        }
+        "a2a" => {
+            let path = get_string_entry(type_node, "path")?
+                .unwrap_or_else(|| "/.well-known/agent-card.json".to_string());
+
+            let expected_skills = string_arguments(type_node, "expected-skills")?;
+
+            HealthCheckType::A2a {
+                path,
+                expected_skills,
             }
         }
         _ => HealthCheckType::Tcp,
@@ -1271,6 +1285,58 @@ mod tests {
     /// Read the struct back rather than trusting that the block parsed. An
     /// unrecognised `type` falls back to TCP here, so a check that "parsed"
     /// can silently be probing something else entirely.
+    mod a2a_health_check {
+        use super::*;
+
+        fn check_of(body: &str) -> HealthCheck {
+            parse_kdl_upstreams(&format!(
+                r#"upstreams {{
+                    upstream "backend" {{
+                        target "127.0.0.1:9000"
+                        health-check {{ {body} }}
+                    }}
+                }}"#
+            ))
+            .unwrap()
+            .get("backend")
+            .unwrap()
+            .health_check
+            .clone()
+            .expect("health check parsed")
+        }
+
+        #[test]
+        fn path_and_expected_skills_are_read() {
+            let hc = check_of(
+                "type \"a2a\" {\n  path \"/agent/card.json\"\n  expected-skills \"search\" \"book\"\n}",
+            );
+            match hc.check_type {
+                HealthCheckType::A2a {
+                    path,
+                    expected_skills,
+                } => {
+                    assert_eq!(path, "/agent/card.json");
+                    assert_eq!(expected_skills, ["search", "book"]);
+                }
+                other => panic!("expected an A2A check, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn path_defaults_to_the_well_known_card() {
+            match check_of("type \"a2a\"").check_type {
+                HealthCheckType::A2a {
+                    path,
+                    expected_skills,
+                } => {
+                    assert_eq!(path, "/.well-known/agent-card.json");
+                    assert!(expected_skills.is_empty());
+                }
+                other => panic!("expected an A2A check, got {other:?}"),
+            }
+        }
+    }
+
     mod mcp_health_check {
         use super::*;
 
@@ -1982,7 +2048,7 @@ mod tests {
 
         #[test]
         fn known_health_check_types_are_not_reported() {
-            for name in ["tcp", "http", "HTTP", "grpc", "inference", "mcp"] {
+            for name in ["tcp", "http", "HTTP", "grpc", "inference", "mcp", "a2a"] {
                 let doc = upstream_node(&format!("health-check {{ type \"{name}\" }}"));
                 let check = doc.nodes()[0]
                     .children()
