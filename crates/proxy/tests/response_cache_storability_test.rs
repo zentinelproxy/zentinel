@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,10 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, HeaderOp, RequestHeadersEvent};
 
-/// How long to wait for the proxy to listen, or for a response to appear in the cache.
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
+/// How long to wait for an agent to listen, or for a response to appear in the cache.
 const DEADLINE: Duration = Duration::from_secs(30);
 
 const AUTH: (&str, &str) = ("Authorization", "Bearer token.example");
@@ -189,28 +191,11 @@ struct Proxy {
     port: u16,
     /// The disk cache directory, when the disk backend is in use.
     disk: Option<PathBuf>,
-    child: Child,
+    process: ProxyProcess,
     // Held so the config (and any disk cache directory) outlives the process.
     _dir: tempfile::TempDir,
     // Runs the agent, when there is one.
     _runtime: Option<tokio::runtime::Runtime>,
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// A free port picked by the OS. The proxy's listener port has to be named in
-/// its config, so it is released here and bound again by the proxy.
-fn os_picked_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// An agent that removes `Authorization` from every request headers event.
@@ -243,11 +228,9 @@ fn start_with_agent() -> (Proxy, Backend) {
 }
 
 fn launch(storage: &str, with_agent: bool) -> (Proxy, Backend) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = listener.local_addr().unwrap().port();
+    let (listener, backend_port) = listen_local();
     let backend = Backend::spawn(listener);
 
-    let port = os_picked_port();
     let dir = tempfile::tempdir().unwrap();
     let disk = (storage != "memory").then(|| dir.path().join("cache"));
     let cache_block = match &disk {
@@ -303,8 +286,10 @@ filters {{
     } else {
         (String::new(), "")
     };
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 {cache_block}
 {agents_block}
@@ -339,28 +324,16 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        )
+    };
+    let (process, ports) = start_proxy(dir.path(), 1, config);
     let proxy = Proxy {
-        port,
+        port: ports[0],
         disk,
-        child,
+        process,
         _dir: dir,
         _runtime: runtime,
     };
-    let deadline = Instant::now() + DEADLINE;
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
     (proxy, backend)
 }
 
@@ -657,7 +630,7 @@ fn a_very_long_cache_lifetime_does_not_stop_the_proxy(storage: &str) {
 
     // The proxy is still running and answers other requests.
     assert!(
-        proxy.child.try_wait().unwrap().is_none(),
+        proxy.process.child().try_wait().unwrap().is_none(),
         "the proxy exited"
     );
     assert_eq!(get(&proxy, "/plain", &[]), "plain");

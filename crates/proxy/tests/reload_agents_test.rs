@@ -14,7 +14,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use zentinel_agent_protocol::v2::server::AgentHandlerV2;
@@ -22,9 +21,8 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, RequestHeadersEvent};
 
-/// The proxy's port is released just before it binds it, so the tests run one
-/// at a time.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// The status the agent behind the first config blocks with.
 const FIRST_AGENT_STATUS: u16 = 403;
@@ -70,13 +68,6 @@ fn spawn_agent(socket: &Path, status: u16) {
                         .await;
             });
     });
-}
-
-/// `n` listeners on ports the OS picked, kept bound.
-fn free_ports(n: usize) -> Vec<TcpListener> {
-    (0..n)
-        .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("bind"))
-        .collect()
 }
 
 /// A backend answering 200 `ok` to every request.
@@ -132,20 +123,13 @@ fn post(port: u16, block: bool) -> u16 {
         .unwrap_or(0)
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+struct Proxy(ProxyProcess);
 
 impl Proxy {
-    fn sighup(&self) {
+    fn sighup(&mut self) {
         // SAFETY: plain kill(2) on our own child's pid.
         assert_eq!(
-            unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGHUP) },
+            unsafe { libc::kill(self.0.child().id() as libc::pid_t, libc::SIGHUP) },
             0
         );
     }
@@ -222,23 +206,14 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-fn start(path: &Path, listen: u16) -> Proxy {
-    let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let proxy = Proxy(child);
-    wait_for("the proxy to serve", || {
-        TcpStream::connect(("127.0.0.1", listen)).is_ok()
-    });
-    proxy
+/// Start the proxy with `config(listen)` in `dir`: the proxy and its port.
+fn start(dir: &Path, config: impl Fn(u16) -> String) -> (Proxy, u16) {
+    let (proxy, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+    (Proxy(proxy), ports[0])
 }
 
 /// Rewrite the config and SIGHUP, then wait for `ready` to hold.
-fn reload(proxy: &Proxy, path: &Path, new_config: &str, ready: impl FnMut() -> bool) {
+fn reload(proxy: &mut Proxy, path: &Path, new_config: &str, ready: impl FnMut() -> bool) {
     std::fs::write(path, new_config).unwrap();
     proxy.sighup();
     wait_for("the reloaded config", ready);
@@ -246,21 +221,16 @@ fn reload(proxy: &Proxy, path: &Path, new_config: &str, ready: impl FnMut() -> b
 
 #[test]
 fn reload_that_adds_an_agent_inspects_requests() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ports = free_ports(2);
-    let backend = backend(ports.pop().unwrap());
-    let listen = ports.pop().unwrap().local_addr().unwrap().port();
+    let backend = backend(listen_local().0);
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent.sock");
     spawn_agent(&socket, FIRST_AGENT_STATUS);
     wait_for("the agent socket", || socket.exists());
 
+    let (mut proxy, listen) = start(dir.path(), |listen| config(listen, backend, &socket, None));
+    // Where the proxy's config was written, for the reload to rewrite.
     let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(listen, backend, &socket, None)).unwrap();
-    let proxy = start(&path, listen);
 
     // No agent yet: the request the agent would block goes through.
     assert_eq!(post(listen, true), 200);
@@ -268,7 +238,7 @@ fn reload_that_adds_an_agent_inspects_requests() {
     // The reload adds the agent, its filter and the route's `filters`. The
     // POST it blocks must now be blocked; an ordinary POST still goes through.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(listen, backend, &socket, Some("inspect-agent")),
         || post(listen, true) == FIRST_AGENT_STATUS,
@@ -278,12 +248,7 @@ fn reload_that_adds_an_agent_inspects_requests() {
 
 #[test]
 fn reload_that_renames_an_agent_keeps_inspecting_requests() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ports = free_ports(2);
-    let backend = backend(ports.pop().unwrap());
-    let listen = ports.pop().unwrap().local_addr().unwrap().port();
+    let backend = backend(listen_local().0);
 
     // Two agents, each blocking with a status of its own. The reload swaps the
     // config from one to the other, so a 451 can only come from the agent the
@@ -297,9 +262,11 @@ fn reload_that_renames_an_agent_keeps_inspecting_requests() {
         first_socket.exists() && second_socket.exists()
     });
 
+    let (mut proxy, listen) = start(dir.path(), |listen| {
+        config(listen, backend, &first_socket, Some("first"))
+    });
+    // Where the proxy's config was written, for the reload to rewrite.
     let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(listen, backend, &first_socket, Some("first"))).unwrap();
-    let proxy = start(&path, listen);
 
     wait_for("the first agent to answer", || {
         post(listen, true) == FIRST_AGENT_STATUS

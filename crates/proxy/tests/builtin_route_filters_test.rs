@@ -14,7 +14,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -32,24 +31,14 @@ const DENIED: &str = "DENIED-BY-AGENT";
 const ROOMY: &str = "max-in-flight-requests 1000";
 const TARGET: &str = "https://login.example/start?next=%2F";
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 /// The proxy process, and the directory holding its config (kept alive).
-struct Proxy(Child, #[allow(dead_code)] tempfile::TempDir);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A port the OS chose for 127.0.0.1, free when this returns.
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+struct Proxy(
+    #[allow(dead_code)] ProxyProcess,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -186,25 +175,10 @@ fn get_with(port: u16, path: &str, extra: &str) -> Response {
     }
 }
 
-fn spawn_proxy(dir: tempfile::TempDir, config: &str, port: u16) -> Proxy {
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        dir,
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    proxy
+/// Starts the proxy with `config(port)`; returns it and its port.
+fn spawn_proxy(dir: tempfile::TempDir, config: impl Fn(u16) -> String) -> (Proxy, u16) {
+    let (proxy, ports) = start_proxy(dir.path(), 1, |ports| config(ports[0]));
+    (Proxy(proxy, dir), ports[0])
 }
 
 struct Setup {
@@ -267,11 +241,10 @@ fn setup(limits: &str) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend.local_addr().unwrap().port();
-    let port = free_port();
-    let config = format!(
-        r#"
+    let (backend, backend_port) = listen_local();
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 limits {{
     {limits}
@@ -367,9 +340,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display(),
-    );
-    let proxy = spawn_proxy(dir, &config, port);
+            socket = socket.display(),
+        )
+    };
+    let (proxy, port) = spawn_proxy(dir, config);
     Setup {
         port,
         backend,
@@ -591,9 +565,9 @@ fn builtin_routes_are_not_refused_over_the_in_flight_limit() {
 fn builtin_route_agent_filter_failure_mode_applies() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("gone.sock");
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -639,9 +613,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display(),
-    );
-    let _proxy = spawn_proxy(dir, &config, port);
+            socket = socket.display(),
+        )
+    };
+    let (_proxy, port) = spawn_proxy(dir, config);
 
     let resp = get(port, "/closed/page");
     assert_eq!(resp.status, 503, "{resp:?}");
@@ -656,9 +631,9 @@ observability {{
 /// proxied route; one without filters is answered first and is not.
 fn builtin_routes_under_rate_limits(rate_limits: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -695,8 +670,9 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-    );
-    let _proxy = spawn_proxy(dir, &config, port);
+        )
+    };
+    let (_proxy, port) = spawn_proxy(dir, config);
 
     let plain: Vec<u16> = (0..10).map(|_| get(port, "/health").status).collect();
     assert!(plain.iter().all(|s| *s == 200), "{plain:?}");
@@ -756,13 +732,12 @@ fn routes_refuse_headers_over_the_limits_with_431() {
     let root = dir.path().join("www");
     std::fs::create_dir_all(root.join("static")).unwrap();
     std::fs::write(root.join("static/page.html"), FILE).unwrap();
-    let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend.local_addr().unwrap().port();
+    let (backend, backend_port) = listen_local();
     let hits = Arc::new(AtomicUsize::new(0));
     spawn_counting_backend(backend, Arc::clone(&hits));
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 limits {{
     max-header-count 8
@@ -811,9 +786,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        root = root.display()
-    );
-    let _proxy = spawn_proxy(dir, &config, port);
+            root = root.display()
+        )
+    };
+    let (_proxy, port) = spawn_proxy(dir, config);
 
     // Within the limits, each is answered.
     let resp = get(port, "/app/page");

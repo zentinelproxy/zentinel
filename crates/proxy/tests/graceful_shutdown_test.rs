@@ -15,25 +15,25 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod support;
+use support::{listen_local, start_proxy, unused_ports, ProxyProcess};
+
+/// A port for a proxy that is signalled while it starts: started directly,
+/// not by `start_proxy`, since it may never listen.
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    unused_ports(1)[0]
 }
 
 /// A backend that waits `delay` before it answers 200 "ok".
 fn slow_backend(delay: Duration) -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind backend");
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = listen_local();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -81,6 +81,8 @@ fn request_in_background(proxy: u16) -> mpsc::Receiver<Option<(u16, String)>> {
     rx
 }
 
+/// A proxy that is still starting: its log is read line by line, to signal
+/// it at a given point of its startup.
 struct Proxy {
     child: Child,
     lines: mpsc::Receiver<String>,
@@ -88,18 +90,6 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn start(config: &Path, port: u16) -> Self {
-        let mut proxy = Self::spawn(config);
-        proxy.wait_for("Zentinel proxy started successfully");
-        // The line is logged before the listeners are bound.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        proxy
-    }
-
     /// Start the process and return at once, while it is still starting.
     fn spawn(config: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
@@ -157,22 +147,6 @@ impl Proxy {
             0
         );
     }
-
-    /// Wait for the process to exit, returning how it did and when.
-    fn wait_exit(&mut self, within: Duration) -> (ExitStatus, Instant) {
-        let deadline = Instant::now() + within;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return (status, Instant::now());
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the proxy was still running {within:?} after the signal; log:\n{}",
-                self.log.join("\n")
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 }
 
 impl Drop for Proxy {
@@ -182,12 +156,59 @@ impl Drop for Proxy {
     }
 }
 
+/// A proxy that serves, started by `start_proxy` on a fresh port.
+struct Serving(ProxyProcess);
+
+impl Serving {
+    /// Start the proxy with `config(port)` in `dir`: the proxy and its port.
+    fn start(dir: &Path, config: impl Fn(u16) -> String) -> (Self, u16) {
+        let (proxy, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+        (Self(proxy), ports[0])
+    }
+
+    /// Everything the proxy printed so far.
+    fn log(&self) -> String {
+        self.0.output()
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.child().try_wait().unwrap().is_none()
+    }
+
+    fn signal(&mut self, sig: libc::c_int) {
+        // SAFETY: plain kill(2) on our own child's pid.
+        assert_eq!(
+            unsafe { libc::kill(self.0.child().id() as libc::pid_t, sig) },
+            0
+        );
+    }
+
+    /// Wait for the process to exit, returning how it did and when.
+    fn wait_exit(&mut self, within: Duration) -> (ExitStatus, Instant) {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.0.child().try_wait().unwrap() {
+                return (status, Instant::now());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the proxy was still running {within:?} after the signal; log:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn write_config(dir: &Path, proxy: u16, backend: u16, timeout_secs: u64) -> std::path::PathBuf {
-    let config = dir.join("zentinel.kdl");
-    std::fs::write(
-        &config,
-        format!(
-            r#"
+    let path = dir.join("zentinel.kdl");
+    std::fs::write(&path, config(proxy, backend, timeout_secs)).unwrap();
+    path
+}
+
+fn config(proxy: u16, backend: u16, timeout_secs: u64) -> String {
+    format!(
+        r#"
 system {{
     worker-threads 1
     graceful-shutdown-timeout-secs {timeout_secs}
@@ -213,10 +234,7 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-        ),
     )
-    .unwrap();
-    config
 }
 
 /// A request that takes 2 s is half done when the signal arrives. It must
@@ -224,12 +242,8 @@ observability {{
 /// and the process must then exit 0 well before the 20 s timeout.
 fn in_flight_request_finishes(sig: libc::c_int) {
     let backend = slow_backend(Duration::from_secs(2));
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_config(dir.path(), proxy_port, backend, 20),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| config(port, backend, 20));
 
     let response = request_in_background(proxy_port);
     std::thread::sleep(Duration::from_millis(700));
@@ -251,7 +265,7 @@ fn in_flight_request_finishes(sig: libc::c_int) {
         response.recv_timeout(Duration::from_secs(5)).unwrap(),
         Some((200, "ok".to_string())),
         "the request in flight was cut off; log:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
     assert!(status.success(), "{status:?}");
     let took = exited - signalled;
@@ -274,12 +288,8 @@ fn sigint_lets_the_request_in_flight_finish() {
 #[test]
 fn an_idle_proxy_exits_at_once() {
     let backend = slow_backend(Duration::ZERO);
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_config(dir.path(), proxy_port, backend, 30),
-        proxy_port,
-    );
+    let (mut proxy, _) = Serving::start(dir.path(), |port| config(port, backend, 30));
 
     let signalled = Instant::now();
     proxy.signal(libc::SIGTERM);
@@ -295,12 +305,8 @@ fn an_idle_proxy_exits_at_once() {
 #[test]
 fn a_request_that_outlasts_the_timeout_is_cut_off_at_the_timeout() {
     let backend = slow_backend(Duration::from_secs(30));
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_config(dir.path(), proxy_port, backend, 2),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| config(port, backend, 2));
 
     let response = request_in_background(proxy_port);
     std::thread::sleep(Duration::from_millis(500));
@@ -489,12 +495,8 @@ fn sigint_while_startup_waits_on_a_silent_agent_stops_at_once() {
 /// WARN that names how many connections were open.
 fn second_signal_forces_exit(first: libc::c_int, second: libc::c_int, gap: Duration) {
     let backend = slow_backend(Duration::from_secs(30));
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_config(dir.path(), proxy_port, backend, 20),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| config(port, backend, 20));
 
     let response = request_in_background(proxy_port);
     std::thread::sleep(Duration::from_millis(500));
@@ -503,9 +505,9 @@ fn second_signal_forces_exit(first: libc::c_int, second: libc::c_int, gap: Durat
     // Still draining: a request is open and the timeout is 20 s away.
     std::thread::sleep(gap);
     assert!(
-        proxy.child.try_wait().unwrap().is_none(),
+        proxy.running(),
         "the first signal ended the process; log:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
 
     let signalled = Instant::now();
@@ -523,20 +525,12 @@ fn second_signal_forces_exit(first: libc::c_int, second: libc::c_int, gap: Durat
         "the request should have been cut off"
     );
 
-    // Drain the rest of the output, then look for the WARN.
-    while let Ok(line) = proxy.lines.recv_timeout(Duration::from_millis(500)) {
-        proxy.log.push(line);
-    }
-    let warn = proxy
-        .log
-        .iter()
+    // The process has exited: its log is complete. Look for the WARN.
+    let log = proxy.log();
+    let warn = log
+        .lines()
         .find(|line| line.contains("while draining, exiting at once"))
-        .unwrap_or_else(|| {
-            panic!(
-                "no WARN for the second signal; log:\n{}",
-                proxy.log.join("\n")
-            )
-        });
+        .unwrap_or_else(|| panic!("no WARN for the second signal; log:\n{log}"));
     // The log is coloured: drop the escape sequences before matching fields.
     let plain: String = {
         let mut out = String::new();
@@ -576,19 +570,9 @@ fn two_sigints_exit_at_once() {
 /// A config whose access and error logs buffer 1 MiB, so nothing reaches the
 /// files until the process flushes them. `/dead` is routed to a port nobody
 /// listens on, which is what puts a line in the error log.
-fn write_buffered_log_config(
-    dir: &Path,
-    proxy: u16,
-    backend: u16,
-    dead: u16,
-    access: &Path,
-    error: &Path,
-) -> std::path::PathBuf {
-    let config = dir.join("zentinel.kdl");
-    std::fs::write(
-        &config,
-        format!(
-            r#"
+fn buffered_log_config(proxy: u16, backend: u16, dead: u16, access: &Path, error: &Path) -> String {
+    format!(
+        r#"
 system {{
     worker-threads 1
     graceful-shutdown-timeout-secs 20
@@ -634,12 +618,9 @@ observability {{
     }}
 }}
 "#,
-            access = access.display(),
-            error = error.display(),
-        ),
+        access = access.display(),
+        error = error.display(),
     )
-    .unwrap();
-    config
 }
 
 /// The access and error lines of requests served before the signal are still
@@ -648,15 +629,15 @@ observability {{
 /// files only if the process flushed them first.
 fn buffered_logs_are_written_before_exit(sig: libc::c_int) {
     let backend = slow_backend(Duration::ZERO);
+    // Nothing listens here: bound and released, and never used by the proxy
+    // for a listener.
     let dead = free_port();
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
     let access = dir.path().join("access.log");
     let error = dir.path().join("error.log");
-    let mut proxy = Proxy::start(
-        &write_buffered_log_config(dir.path(), proxy_port, backend, dead, &access, &error),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| {
+        buffered_log_config(port, backend, dead, &access, &error)
+    });
 
     for path in ["/served-before-the-signal", "/dead/unreachable"] {
         let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
@@ -686,13 +667,13 @@ fn buffered_logs_are_written_before_exit(sig: libc::c_int) {
         access_log.contains("/served-before-the-signal")
             && access_log.contains("/dead/unreachable"),
         "the access log lost its buffered lines at exit: {access_log:?}; log:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
     let error_log = std::fs::read_to_string(&error).unwrap();
     assert!(
         error_log.contains("Failed to connect to upstream peer"),
         "the error log lost its buffered line at exit: {error_log:?}; log:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
 }
 
@@ -707,13 +688,10 @@ fn sigint_writes_the_buffered_logs_before_exiting() {
 }
 
 /// A TLS listener, with the test CA's server certificate for `localhost`.
-fn write_tls_config(dir: &Path, proxy: u16, backend: u16, timeout_secs: u64) -> std::path::PathBuf {
+fn tls_config(proxy: u16, backend: u16, timeout_secs: u64) -> String {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls");
-    let config = dir.join("zentinel-tls.kdl");
-    std::fs::write(
-        &config,
-        format!(
-            r#"
+    format!(
+        r#"
 system {{
     worker-threads 1
     graceful-shutdown-timeout-secs {timeout_secs}
@@ -743,12 +721,9 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-            cert = fixtures.join("server-default.crt").display(),
-            key = fixtures.join("server-default.key").display(),
-        ),
+        cert = fixtures.join("server-default.crt").display(),
+        key = fixtures.join("server-default.key").display(),
     )
-    .unwrap();
-    config
 }
 
 fn tls_client() -> (rustls::ClientConnection, ()) {
@@ -778,12 +753,8 @@ fn tls_client() -> (rustls::ClientConnection, ()) {
 #[test]
 fn a_tls_handshake_that_straddles_the_signal_is_not_reset() {
     let backend = slow_backend(Duration::ZERO);
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_tls_config(dir.path(), proxy_port, backend, 20),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| tls_config(port, backend, 20));
 
     let tcp = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -791,9 +762,9 @@ fn a_tls_handshake_that_straddles_the_signal_is_not_reset() {
     proxy.signal(libc::SIGTERM);
     std::thread::sleep(Duration::from_millis(1000));
     assert!(
-        proxy.child.try_wait().unwrap().is_none(),
+        proxy.running(),
         "the process ended with a handshake pending; log:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
 
     // The request goes out in the same flight as the client's Finished, as a
@@ -814,13 +785,10 @@ fn a_tls_handshake_that_straddles_the_signal_is_not_reset() {
         rustls::Stream::new(&mut conn, &mut tcp).read_to_string(&mut response)?;
         Ok(())
     })();
-    while let Ok(line) = proxy.lines.recv_timeout(Duration::from_millis(300)) {
-        proxy.log.push(line);
-    }
     assert!(
         response.starts_with("HTTP/1.1 200"),
         "the handshake was reset or the request refused: {response:?} {read:?}\nlog:\n{}",
-        proxy.log.join("\n")
+        proxy.log()
     );
 
     let (status, exited) = proxy.wait_exit(Duration::from_secs(15));
@@ -833,12 +801,8 @@ fn a_tls_handshake_that_straddles_the_signal_is_not_reset() {
 #[test]
 fn a_stalled_tls_connection_does_not_hold_the_shutdown_for_long() {
     let backend = slow_backend(Duration::ZERO);
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_tls_config(dir.path(), proxy_port, backend, 20),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| tls_config(port, backend, 20));
 
     let _stalled = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -858,12 +822,8 @@ fn a_stalled_tls_connection_does_not_hold_the_shutdown_for_long() {
 #[test]
 fn an_abandoned_tls_connection_does_not_delay_the_shutdown() {
     let backend = slow_backend(Duration::ZERO);
-    let proxy_port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let mut proxy = Proxy::start(
-        &write_tls_config(dir.path(), proxy_port, backend, 20),
-        proxy_port,
-    );
+    let (mut proxy, proxy_port) = Serving::start(dir.path(), |port| tls_config(port, backend, 20));
 
     drop(TcpStream::connect(("127.0.0.1", proxy_port)).unwrap());
     std::thread::sleep(Duration::from_millis(300));

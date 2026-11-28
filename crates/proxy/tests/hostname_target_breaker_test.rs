@@ -19,11 +19,13 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod support;
+use support::{start_proxy, ProxyProcess};
 
 const BREAKER_OPENED_LOG: &str = "Circuit breaker opened";
 const BACKEND_FAILURE_BODY: &str = "backend-failed";
@@ -128,44 +130,22 @@ fn serve(mut stream: TcpStream, failure: Failure, received: &AtomicUsize) {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct Proxy {
-    child: Child,
+    process: ProxyProcess,
     port: u16,
-    log: PathBuf,
 }
 
 impl Proxy {
-    fn start(dir: &Path, port: u16, config: &str) -> Proxy {
-        let path = dir.join("zentinel.kdl");
-        std::fs::write(&path, config).unwrap();
-        let log = dir.join("zentinel.log");
-        let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
-        let proxy = Proxy { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(100));
+    fn start(dir: &Path, config: impl Fn(u16) -> String) -> Proxy {
+        let (process, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+        Proxy {
+            process,
+            port: ports[0],
         }
-        proxy
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        self.process.output()
     }
 
     /// Send one request with `method`; the status and body of the answer.
@@ -199,13 +179,6 @@ impl Proxy {
             .unwrap_or(0);
         let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
         (status, body.to_string())
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -256,9 +229,8 @@ observability {{
 fn assert_breaker_opens(failure: Failure, method: &str, target: impl Fn(u16) -> String) {
     let dir = tempfile::tempdir().unwrap();
     let backend = spawn_backend(failure);
-    let port = free_port();
     let target = target(backend.port);
-    let proxy = Proxy::start(dir.path(), port, &config(port, &target));
+    let proxy = Proxy::start(dir.path(), |port| config(port, &target));
 
     for n in 1..=FAILURE_THRESHOLD {
         let (status, body) = proxy.request(method);

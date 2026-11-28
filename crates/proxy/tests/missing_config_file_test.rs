@@ -23,11 +23,14 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+mod support;
+use support::unused_ports;
 
 /// How long a refusal may take before it counts as "did not stop".
 const REFUSAL_DEADLINE: Duration = Duration::from_secs(10);
@@ -287,15 +290,6 @@ fn config_file_that_cannot_be_read_stops_startup() {
     );
 }
 
-/// A port the OS has just handed out and that is free again.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A configuration with one listener on `port`.
 fn listening_config(port: u16) -> String {
     format!(
@@ -322,50 +316,66 @@ observability {{
     )
 }
 
-/// Start the binary on `config_path` and report whether it is running and
-/// accepting connections on `port` before the startup deadline.
-fn starts_and_listens(config_path: &Path, port: u16) -> bool {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("--config")
-        .arg(config_path)
-        .env_remove("ZENTINEL_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+/// Write [`listening_config`] for a fresh port to `file`, start the binary
+/// on `config_path` (`file` or the directory holding it) and wait until it
+/// is running and accepting connections on that port. The port is only free
+/// a moment before the proxy binds it, so a proxy that exits first is tried
+/// again on a new port. The text written, or the proxy's stderr of every
+/// attempt.
+fn starts_and_listens(config_path: &Path, file: &Path) -> Result<String, String> {
+    let mut attempts = String::new();
+    for attempt in 1..=5 {
+        let port = unused_ports(1)[0];
+        let text = listening_config(port);
+        std::fs::write(file, &text).unwrap();
+        // Next to `config_path`, not in a configuration directory.
+        let stderr = config_path.with_extension(format!("{attempt}.stderr"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("--config")
+            .arg(config_path)
+            .env_remove("ZENTINEL_CONFIG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
 
-    let deadline = Instant::now() + STARTUP_DEADLINE;
-    let mut listening = false;
-    while Instant::now() < deadline {
-        if child.try_wait().unwrap().is_some() {
-            break;
+        let deadline = Instant::now() + STARTUP_DEADLINE;
+        let mut listening = false;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                // The port was only free a moment ago, so something else may
+                // have taken it. The answer counts only if the proxy is still up.
+                listening = child.try_wait().unwrap().is_none();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            // The port was only free a moment ago, so something else may
-            // have taken it. The answer counts only if the proxy is still up.
-            listening = child.try_wait().unwrap().is_none();
-            break;
+        let _ = child.kill();
+        let _ = child.wait();
+        // Kept out of the configuration directory, which must hold one file.
+        let output = std::fs::read_to_string(&stderr).unwrap_or_default();
+        let _ = std::fs::remove_file(&stderr);
+        if listening {
+            return Ok(text);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        attempts.push_str(&format!(
+            "--- attempt {attempt}, port {port} ---\n{output}\n"
+        ));
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    listening
+    Err(attempts)
 }
 
 #[test]
 fn config_file_that_exists_is_loaded_and_left_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zentinel.kdl");
-    let port = free_port();
-    let text = listening_config(port);
-    std::fs::write(&path, &text).unwrap();
-
-    assert!(
-        starts_and_listens(&path, port),
-        "the proxy did not listen on the port its configuration names"
-    );
+    let text = starts_and_listens(&path, &path).unwrap_or_else(|stderr| {
+        panic!("the proxy did not listen on the port its configuration names:\n{stderr}")
+    });
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }
 
@@ -375,14 +385,9 @@ fn config_directory_that_exists_is_loaded_and_left_unchanged() {
     let config_dir = dir.path().join("zentinel.d");
     std::fs::create_dir(&config_dir).unwrap();
     let file = config_dir.join("zentinel.kdl");
-    let port = free_port();
-    let text = listening_config(port);
-    std::fs::write(&file, &text).unwrap();
-
-    assert!(
-        starts_and_listens(&config_dir, port),
-        "the proxy did not listen on the port its configuration directory names"
-    );
+    let text = starts_and_listens(&config_dir, &file).unwrap_or_else(|stderr| {
+        panic!("the proxy did not listen on the port its configuration directory names:\n{stderr}")
+    });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     assert_eq!(
         std::fs::read_dir(&config_dir).unwrap().count(),

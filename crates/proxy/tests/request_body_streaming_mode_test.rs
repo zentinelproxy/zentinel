@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,20 +28,12 @@ use zentinel_agent_protocol::{
     AgentResponse, Decision, EventType, HeaderOp, RequestBodyChunkEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MARKER: &str = "UPSTREAM-MARKER-602";
 const REALM: &str = "Basic realm=\"zentinel-stream-test\"";
 const TOKEN: &str = "SECRET-STREAM-TOKEN";
-
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
 
 /// Read an HTTP/1.1 body framed by Content-Length or chunked encoding.
 /// Returns what arrived, also when the connection ends early.
@@ -83,8 +74,7 @@ fn read_body(reader: &mut impl BufRead, length: Option<usize>, chunked: bool) ->
 
 /// A backend answering 200 with [`MARKER`] to everything, recording each
 /// request's line and the body it received in `seen`.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -125,15 +115,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[derive(Debug)]
@@ -260,7 +241,7 @@ struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
     chunks: Arc<Mutex<Vec<Seen>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -271,7 +252,7 @@ impl Setup {
     }
 }
 
-fn setup(ports: std::ops::Range<u16>, mode: &str) -> Setup {
+fn setup(mode: &str) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("streamer.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -292,11 +273,13 @@ fn setup(ports: std::ops::Range<u16>, mode: &str) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -343,24 +326,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -459,7 +429,7 @@ fn first_chunk_reaches_agent_before_body_completes(setup: &Setup, mode: &str) {
 
 #[test]
 fn stream_mode_agent_receives_chunks_before_body_completes() {
-    let setup = setup(19650..19656, "stream");
+    let setup = setup("stream");
     first_chunk_reaches_agent_before_body_completes(&setup, "stream");
 }
 
@@ -467,7 +437,7 @@ fn stream_mode_agent_receives_chunks_before_body_completes() {
 /// chunk's size, the first chunk is sent on as soon as it arrives.
 #[test]
 fn hybrid_mode_agent_receives_chunks_past_its_threshold() {
-    let setup = setup(19656..19662, "hybrid:8");
+    let setup = setup("hybrid:8");
     first_chunk_reaches_agent_before_body_completes(&setup, "hybrid:8");
 }
 
@@ -477,7 +447,7 @@ fn hybrid_mode_agent_receives_chunks_past_its_threshold() {
 /// be reached before #602.
 #[test]
 fn streamed_body_challenges_and_blocks_are_refused() {
-    let setup = setup(19662..19668, "stream");
+    let setup = setup("stream");
 
     let stream = send_first_chunk(&setup, "stream", "{\"first\":\"allowed-auth\",");
     let resp = finish(stream, "\"do\":\"challenge-auth\"}");
@@ -503,7 +473,7 @@ fn streamed_body_challenges_and_blocks_are_refused() {
 /// as on a buffered body (#596).
 #[test]
 fn streamed_body_response_header_changes_reach_the_client() {
-    let setup = setup(19668..19674, "stream");
+    let setup = setup("stream");
     let stream = send_first_chunk(&setup, "stream", "{\"first\":\"plain-602\",");
     let resp = finish(stream, "\"do\":\"annotate\"}");
     assert_eq!(resp.status, 200, "{resp:?}");

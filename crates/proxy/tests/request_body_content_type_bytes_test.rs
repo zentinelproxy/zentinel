@@ -13,7 +13,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,22 +23,13 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MARKER: &str = "UPSTREAM-MARKER-CTBYTES";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 with [`MARKER`], recording each body it gets.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -72,15 +62,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Status and raw response of a request with `body` and one `Content-Type`
@@ -152,12 +133,12 @@ struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
     bodies: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>, waf: &str) -> Setup {
+fn setup(waf: &str) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("inspector.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -178,11 +159,13 @@ fn setup(ports: std::ops::Range<u16>, waf: &str) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -223,24 +206,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -291,7 +261,7 @@ fn assert_inspected(setup: &Setup, content_types: &[&[u8]], body: &str) {
 /// inspected, as the same type without it is.
 #[test]
 fn listed_type_with_non_ascii_parameter_is_inspected() {
-    let setup = setup(20200..20206, WAF);
+    let setup = setup(WAF);
     assert_inspected(
         &setup,
         &[&b"application/json"[..]],
@@ -313,7 +283,7 @@ fn listed_type_with_non_ascii_parameter_is_inspected() {
 /// listed, and one that matches no entry is inspected all the same.
 #[test]
 fn unreadable_content_type_is_inspected() {
-    let setup = setup(20206..20212, WAF);
+    let setup = setup(WAF);
     assert_inspected(
         &setup,
         &[&b"text/plain"[..], b"application/json; x=\xff"],
@@ -330,7 +300,7 @@ fn unreadable_content_type_is_inspected() {
 /// is unchanged for valid headers.
 #[test]
 fn readable_unlisted_type_still_skips_the_agents() {
-    let setup = setup(20212..20218, WAF);
+    let setup = setup(WAF);
     let body = "{\"do\":\"block-me\",\"n\":6}";
     let (status, raw) = send(setup.port, "POST", "/upload", &[&b"text/plain"[..]], body);
     assert_eq!(status, 200, "{raw}");

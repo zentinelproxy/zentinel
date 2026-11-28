@@ -23,7 +23,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,22 +33,10 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, HeaderOp, RequestHeadersEvent, ResponseHeadersEvent,
 };
 
-type Headers = HashMap<String, Vec<String>>;
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
-/// The backend's listener, kept bound so that its port cannot be taken
-/// before the backend uses it, and a free port for the proxy to listen on
-/// (it is written into the configuration, so it can only be checked here).
-fn bind_backend_and_pick_proxy_port(range: std::ops::Range<u16>) -> (TcpListener, u16) {
-    let mut free = range
-        .clone()
-        .filter_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
-    let backend = free.next().expect("a free port");
-    let proxy = free
-        .next()
-        .unwrap_or_else(|| panic!("two free ports in {range:?}"));
-    let proxy_port = proxy.local_addr().unwrap().port();
-    (backend, proxy_port)
-}
+type Headers = HashMap<String, Vec<String>>;
 
 /// Whether `haystack` contains `needle` as a contiguous run of bytes.
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -106,15 +93,6 @@ fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<Vec<u8>>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// A response as raw header lines: the values are bytes.
@@ -236,14 +214,14 @@ struct Setup {
     port: u16,
     recorder: Recorder,
     seen: Arc<Mutex<Vec<Vec<u8>>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
 /// Starts the proxy, a backend and the agent, which writes back the headers
 /// `write_back` names, and nothing else.
-fn setup(ports: std::ops::Range<u16>, write_back: WriteBack<'_>) -> Setup {
+fn setup(write_back: WriteBack<'_>) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("recorder.sock");
     let recorder = Recorder::new(write_back);
@@ -258,12 +236,13 @@ fn setup(ports: std::ops::Range<u16>, write_back: WriteBack<'_>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (backend_listener, port) = bind_backend_and_pick_proxy_port(ports);
-    let backend = backend_listener.local_addr().unwrap().port();
+    let (backend_listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
     spawn_backend(backend_listener, seen.clone());
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -303,24 +282,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted on the response.
     let deadline = Instant::now() + Duration::from_secs(10);
     while recorder.responses.lock().unwrap().is_empty() {
@@ -374,7 +340,7 @@ fn values<'a>(headers: &'a Headers, name: &str) -> &'a [String] {
 /// the original bytes.
 #[test]
 fn agent_receives_request_header_values_with_non_ascii_bytes() {
-    let setup = setup(19770..19775, NO_WRITE_BACK);
+    let setup = setup(NO_WRITE_BACK);
     let resp = request(
         setup.port,
         "/req",
@@ -409,7 +375,7 @@ fn agent_receives_request_header_values_with_non_ascii_bytes() {
 /// receives the original bytes.
 #[test]
 fn agent_receives_response_header_values_with_non_ascii_bytes() {
-    let setup = setup(19775..19780, NO_WRITE_BACK);
+    let setup = setup(NO_WRITE_BACK);
     // `setup` has already consulted the agent on its probes: only the
     // event recorded after this request belongs to it.
     let before = setup.recorder.responses.lock().unwrap().len();
@@ -451,13 +417,10 @@ fn agent_receives_response_header_values_with_non_ascii_bytes() {
 /// original bytes.
 #[test]
 fn agent_writing_back_a_request_header_value_sends_it_upstream_as_utf8() {
-    let setup = setup(
-        19796..19801,
-        WriteBack {
-            set: &["x-latin1", "x-utf8"],
-            add: &[],
-        },
-    );
+    let setup = setup(WriteBack {
+        set: &["x-latin1", "x-utf8"],
+        add: &[],
+    });
     let resp = request(
         setup.port,
         "/write-back",
@@ -509,13 +472,10 @@ fn agent_writing_back_a_request_header_value_sends_it_upstream_as_utf8() {
 /// unchanged.
 #[test]
 fn agent_writing_back_a_response_header_value_sends_it_to_the_client_as_utf8() {
-    let setup = setup(
-        19801..19806,
-        WriteBack {
-            set: &["x-backend-utf8", "x-backend-invalid"],
-            add: &[],
-        },
-    );
+    let setup = setup(WriteBack {
+        set: &["x-backend-utf8", "x-backend-invalid"],
+        add: &[],
+    });
     // `setup` has already consulted the agent on its probes: only the
     // event recorded after this request belongs to it.
     let before = setup.recorder.responses.lock().unwrap().len();
@@ -567,13 +527,10 @@ fn agent_writing_back_a_response_header_value_sends_it_to_the_client_as_utf8() {
 /// after them, the UTF-8 bytes of the string.
 #[test]
 fn agent_adding_a_request_header_value_sends_the_string_as_utf8_beside_the_original() {
-    let setup = setup(
-        19780..19785,
-        WriteBack {
-            set: &[],
-            add: &["x-latin1"],
-        },
-    );
+    let setup = setup(WriteBack {
+        set: &[],
+        add: &["x-latin1"],
+    });
     let resp = request(
         setup.port,
         "/add-back",
@@ -604,13 +561,10 @@ fn agent_adding_a_request_header_value_sends_the_string_as_utf8_beside_the_origi
 /// `a\xffb` as the upstream sent it and, after it, `a\xc3\xbfb`.
 #[test]
 fn agent_adding_a_response_header_value_sends_the_string_as_utf8_beside_the_original() {
-    let setup = setup(
-        19785..19790,
-        WriteBack {
-            set: &[],
-            add: &["x-backend-invalid"],
-        },
-    );
+    let setup = setup(WriteBack {
+        set: &[],
+        add: &["x-backend-invalid"],
+    });
     // `setup` has already consulted the agent on its probes: only the
     // event recorded after this request belongs to it.
     let before = setup.recorder.responses.lock().unwrap().len();

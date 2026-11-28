@@ -11,20 +11,14 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::net::TcpStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// A backend that answers `GET /health` with 200 while `healthy` is set and
 /// with 503 otherwise, and every other request with 200 and `name` as the body.
@@ -36,8 +30,7 @@ struct Backend {
 }
 
 fn spawn_backend(name: &'static str) -> Backend {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = listen_local();
     let healthy = Arc::new(AtomicBool::new(true));
     let served = Arc::new(AtomicUsize::new(0));
     let (healthy_flag, served_counter) = (healthy.clone(), served.clone());
@@ -84,42 +77,21 @@ fn spawn_backend(name: &'static str) -> Backend {
 }
 
 struct Proxy {
-    child: Child,
+    process: ProxyProcess,
     port: u16,
-    log: PathBuf,
 }
 
 impl Proxy {
-    fn start(dir: &Path, port: u16, config: &str) -> Proxy {
-        let path = dir.join("zentinel.kdl");
-        std::fs::write(&path, config).unwrap();
-        let log = dir.join("zentinel.log");
-        let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
-        let proxy = Proxy { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(100));
+    fn start(dir: &Path, config: impl Fn(u16) -> String) -> Proxy {
+        let (process, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+        Proxy {
+            process,
+            port: ports[0],
         }
-        proxy
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.process.output()
     }
 }
 
@@ -198,8 +170,7 @@ fn a_route_falls_back_once_every_target_fails_its_health_check() {
     let dir = tempfile::tempdir().unwrap();
     let primary = spawn_backend("primary");
     let standby = spawn_backend("standby");
-    let port = free_port();
-    let proxy = Proxy::start(dir.path(), port, &config(port, primary.port, standby.port));
+    let proxy = Proxy::start(dir.path(), |port| config(port, primary.port, standby.port));
 
     // The primary answers, so the upstream has served requests by the time
     // its targets start failing their checks.

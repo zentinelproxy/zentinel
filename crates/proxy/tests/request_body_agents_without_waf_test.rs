@@ -12,7 +12,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,22 +22,13 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MARKER: &str = "UPSTREAM-MARKER-NOWAF";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 with [`MARKER`], recording each body it gets.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -71,15 +61,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Status and raw response of a request with `body`.
@@ -147,12 +128,12 @@ struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
     bodies: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>, waf: &str) -> Setup {
+fn setup(waf: &str) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("inspector.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -173,11 +154,13 @@ fn setup(ports: std::ops::Range<u16>, waf: &str) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (backend_listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(backend_listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -218,24 +201,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -269,7 +239,7 @@ impl Setup {
 /// No `waf` block: the agent gets the body, and its block is enforced.
 #[test]
 fn request_body_agent_gets_bodies_without_a_waf_block() {
-    let setup = setup(19720..19726, "");
+    let setup = setup("");
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"do\":\"block-me\"}");
     assert_eq!(status, 403, "{raw}");
     assert!(!raw.contains(MARKER), "{raw}");
@@ -289,7 +259,7 @@ fn request_body_agent_gets_bodies_without_a_waf_block() {
 /// before.
 #[test]
 fn request_body_agent_gets_bodies_with_a_bare_waf_block() {
-    let setup = setup(19726..19732, "waf {\n    mode \"off\"\n}");
+    let setup = setup("waf {\n    mode \"off\"\n}");
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"do\":\"block-me\"}");
     assert_eq!(status, 403, "{raw}");
     assert!(!setup.backend_saw("block-me"));
@@ -298,9 +268,7 @@ fn request_body_agent_gets_bodies_with_a_bare_waf_block() {
 /// `inspect-request-body #false` still keeps bodies from the agents.
 #[test]
 fn inspect_request_body_false_keeps_bodies_from_agents() {
-    let setup = setup(
-        19732..19738,
-        "waf {\n    mode \"off\"\n    body-inspection {\n        inspect-request-body #false\n    }\n}",
+    let setup = setup("waf {\n    mode \"off\"\n    body-inspection {\n        inspect-request-body #false\n    }\n}",
     );
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"do\":\"block-me\"}");
     assert_eq!(status, 200, "{raw}");
