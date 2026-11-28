@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+ [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
  [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits ([GHSA-22x2-x9p8-m3q4](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-22x2-x9p8-m3q4)); inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
 | [26.11_10](#261110---2026-11-26) | 0.6.64 | 2026-11-26 | **Security fixes in two bundled agents: Content Scanner 0.6.0 scans uploads without a `Content-Type`, MQTT Gateway 0.6.0 checks every packet in a WebSocket frame** (read the upgrade notes); `chunk-timeout-ms` applies and new `body-agent-time-ms` bounds agent time per streamed body; streamed-body metrics; a replacement chunk of another length is refused when the length was declared |
 | [26.11_9](#26119---2026-11-26) | 0.6.63 | 2026-11-26 | **Security fixes in two bundled agents: WAF 0.5.0 matches encoded headers and bodies, GraphQL Security 0.6.0 analyzes named fragments** (read the upgrade notes); a streaming request chunk replacement reaches the upstream as its bytes |
@@ -104,6 +105,54 @@ for details.
 ---
 
 ## [Unreleased]
+
+---
+
+## [26.11_12] - 2026-11-28
+
+**Crate version:** 0.6.66
+
+### Upgrade notes
+- **Hostname targets (#864).** For a target written as a hostname
+  (`target "api.internal:8080"`), request results were recorded under the
+  address the name resolved to, so the target's circuit breaker never counted
+  a failure, `adaptive` and `peak_ewma` balancers got no latency, and an
+  upstream whose targets were all held out still looked healthy (a route's
+  `fallback` did not trigger). Results are now recorded under the configured
+  target. The breaker of a hostname target therefore opens as configured; an
+  upstream without a `circuit-breaker` block has the default one (opens after
+  5 failures in a row, a status of 500 or more counts, stays open 30 s). For an
+  upstream with a single hostname target, the proxy refuses requests while it
+  is open. Review `failure-threshold` and `timeout-seconds` on such upstreams.
+  The addresses one name resolves to share that target's breaker. Targets
+  written as addresses are unchanged.
+- **Inference fallback mapping (#865).** When a request falls back to another
+  upstream with a `model-mapping`, the fallback upstream now receives the
+  mapped model in the body; it received the original before. The mapping also
+  applies on routes without token limits.
+- **`least_tokens_queued` (#865).** The balancer now sees the tokens queued
+  on each target and spreads load accordingly; it picked the first target
+  before.
+- **A2A refusals (#866).** A request refused by an `a2a` route's policy gets
+  a JSON-RPC error that echoes the request `id` (`403`, `-32600`; `-32700` for
+  a body that cannot be parsed); a rate-limited call gets `429`, `-32000`.
+
+### Added
+- Inference `rate-limit` and `budget` take `key "header:<name>"` (default
+  `"client-ip"`) and `missing-key "client-ip" | "reject"`; a request without
+  the header falls back to the client address or gets `401`. Header values are
+  hashed before they are used as keys or logged (#863, closes #861).
+- A2A (#866, part of #796): rate-limit filter keys `a2a-method` and
+  `client-ip-and-a2a-method`; `zentinel_a2a_calls_total{route,method,decision}`;
+  `on-uninspectable-body` on `a2a`; `agent-card-url` rewriting and
+  `filter-agent-card` (capabilities the route refuses are turned off); a health
+  check `type "a2a" { path; expected-skills }` that reads the agent card.
+- `zentinel_least_tokens_queued_tokens{target}` (#865).
+
+### Fixed
+- `GET /.well-known/agent-card.json` on an `a2a` route returned `403` (#866).
+- The fallback upstream's body and least-tokens queues are tested end to end;
+  #792 is closed (#865).
 
 ---
 
