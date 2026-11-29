@@ -2454,9 +2454,16 @@ impl ProxyHttp for ZentinelProxy {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
+            // Kept only for an upstream on a revision with sessions: a
+            // 2026-07-28 server should "not mint or echo session IDs", and one
+            // that did would be sent it on every call.
             let mut sessions = call.sessions.clone();
             if let Some(s) = issued {
-                sessions.insert(call.prefix.clone(), s);
+                if let Some(state) = sessions.get_mut(&call.prefix) {
+                    if !state.is_modern() {
+                        state.session = Some(s);
+                    }
+                }
             }
 
             upstream_response.remove_header("mcp-session-id");
@@ -2928,16 +2935,25 @@ impl ProxyHttp for ZentinelProxy {
                 .insert_header("Content-Length", call.body.len().to_string())
                 .ok();
             upstream_request.remove_header("transfer-encoding");
-            match call.session.as_deref() {
-                Some(s) => {
-                    upstream_request
-                        .insert_header(crate::agentic::gateway::SESSION_HEADER, s)
-                        .ok();
-                }
-                // The client's own token is meaningless to an upstream.
-                None => {
-                    upstream_request.remove_header("mcp-session-id");
-                }
+            // The client's MCP headers describe its own request to the
+            // gateway: its revision, the prefixed tool name, the gateway's
+            // token. They are replaced by the ones for the upstream's
+            // revision and the rewritten body (`gateway::request_headers`).
+            // A 2025 server refuses "an invalid or unsupported
+            // `MCP-Protocol-Version`" with `400`, and a 2026-07-28 one
+            // refuses an `Mcp-Name` that disagrees with the body with
+            // `-32020` HeaderMismatch. `Mcp-Param-*` headers mirror the
+            // arguments, which are not rewritten, and pass through.
+            for name in [
+                crate::agentic::mcp::HEADER_PROTOCOL_VERSION,
+                crate::agentic::mcp::HEADER_METHOD,
+                crate::agentic::mcp::HEADER_NAME,
+                "mcp-session-id",
+            ] {
+                upstream_request.remove_header(name);
+            }
+            for (name, value) in &call.headers {
+                upstream_request.insert_header(*name, value.as_str()).ok();
             }
         }
 
@@ -5673,14 +5689,21 @@ impl ZentinelProxy {
         &self,
         mux: &crate::agentic::multiplex::Multiplexer,
         body: &[u8],
-        sessions: &std::collections::BTreeMap<String, String>,
+        sessions: &std::collections::BTreeMap<String, crate::agentic::gateway::UpstreamState>,
         ctx: &RequestContext,
     ) {
         let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else {
             return;
         };
         for up in mux.upstreams() {
-            let Some(upstream_session) = sessions.get(&up.prefix).cloned() else {
+            // Only an upstream holding a session: 2026-07-28 has no
+            // client-to-server notification on Streamable HTTP (closing the
+            // call's stream is the cancellation there).
+            let Some(state) = sessions
+                .get(&up.prefix)
+                .filter(|s| s.session.is_some())
+                .cloned()
+            else {
                 continue;
             };
             let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
@@ -5690,9 +5713,7 @@ impl ZentinelProxy {
             let correlation_id = ctx.trace_id.clone();
             let upstream = up.upstream.clone();
             tokio::spawn(async move {
-                if let Err(e) =
-                    crate::agentic::gateway::notify(&url, &doc, Some(&upstream_session)).await
-                {
+                if let Err(e) = crate::agentic::gateway::notify(&url, &doc, &state).await {
                     warn!(
                         correlation_id = %correlation_id,
                         upstream = %upstream,
@@ -5709,13 +5730,22 @@ impl ZentinelProxy {
     /// An upstream that fails is logged and skipped rather than failing the
     /// whole listing: one unreachable server should cost the client that
     /// server's tools, not all of them.
+    ///
+    /// An upstream the client holds nothing for is connected to first
+    /// ([`crate::agentic::gateway::list`]): a 2025 server may require a
+    /// session for a listing, and a 2026-07-28 one needs the request
+    /// metadata. That gives up some of the laziness of initialising an
+    /// upstream on its first tool call, but only for clients that list,
+    /// and they need every upstream's tools to know what they can call.
+    /// The upstreams are asked concurrently, and what was agreed with them
+    /// goes back to the client in its token.
     async fn mcp_merged_listing(
         &self,
         mux: &crate::agentic::multiplex::Multiplexer,
         method: &str,
         field: &'static str,
         id: &serde_json::Value,
-        sessions: &mut std::collections::BTreeMap<String, String>,
+        sessions: &mut std::collections::BTreeMap<String, crate::agentic::gateway::UpstreamState>,
         allowed: &std::collections::HashSet<String>,
         denied: &std::collections::HashSet<String>,
         ctx: &RequestContext,
@@ -5726,28 +5756,52 @@ impl ZentinelProxy {
             "jsonrpc": "2.0", "id": "zentinel-list", "method": method,
         });
 
-        let mut merged = Vec::new();
-        for up in mux.upstreams() {
-            let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
-                warn!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %up.upstream,
-                    "MCP upstream has no reachable target; its tools are omitted"
-                );
-                continue;
-            };
+        let fetches = mux.upstreams().iter().map(|up| {
+            let known = sessions.get(&up.prefix).cloned();
+            let request = &request;
+            async move {
+                let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        upstream = %up.upstream,
+                        "MCP upstream has no reachable target; its tools are omitted"
+                    );
+                    return (up, known, None);
+                };
+                let (state, reply) = gateway::list(&url, request, known).await;
+                (up, state, Some(reply))
+            }
+        });
+        let answers = futures::future::join_all(fetches).await;
 
-            match gateway::call(&url, &request, sessions.get(&up.prefix).map(String::as_str)).await
-            {
-                Ok(reply) => {
-                    if let Some(s) = reply.session {
-                        sessions.insert(up.prefix.clone(), s);
-                    }
-                    if let Some(entries) = multiplex::entries_of(&reply.doc, field) {
+        // Merged in declaration order, whatever order the answers came in.
+        let mut merged = Vec::new();
+        for (up, state, reply) in answers {
+            match state {
+                Some(s) => {
+                    sessions.insert(up.prefix.clone(), s);
+                }
+                None => {
+                    sessions.remove(&up.prefix);
+                }
+            }
+            match reply {
+                None => {}
+                Some(Ok(doc)) => {
+                    if let Some(entries) = multiplex::entries_of(&doc, field) {
                         multiplex::merge_listing(&mut merged, entries, &up.prefix);
                     }
                 }
-                Err(e) => warn!(
+                // An upstream without prompts, say. 2026-07-28 answers it
+                // with `404` and `-32601`; earlier revisions put the same
+                // error in a `200`, which has no entries either.
+                Some(Err(e)) if e.is_method_not_found() => debug!(
+                    correlation_id = %ctx.trace_id,
+                    upstream = %up.upstream,
+                    method = method,
+                    "MCP upstream does not implement this listing"
+                ),
+                Some(Err(e)) => warn!(
                     correlation_id = %ctx.trace_id,
                     upstream = %up.upstream,
                     error = %e,
@@ -5788,13 +5842,15 @@ impl ZentinelProxy {
     /// path, and has to: lazy initialisation needs a request *before* the
     /// client's, and the proxy forwards exactly the one request it was given.
     /// So the first call to an upstream costs one gateway-originated round trip
-    /// and every call after it is proxied.
+    /// and every call after it is proxied. An upstream on 2026-07-28 has no
+    /// handshake ([`crate::agentic::gateway::connect`]); after the first
+    /// probe of its era, its calls cost nothing extra.
     async fn mcp_prepare_proxied_call(
         &self,
         mux: &crate::agentic::multiplex::Multiplexer,
         target: &str,
         body: &[u8],
-        sessions: &std::collections::BTreeMap<String, String>,
+        sessions: &std::collections::BTreeMap<String, crate::agentic::gateway::UpstreamState>,
         ctx: &RequestContext,
     ) -> Result<Option<crate::agentic::multiplex::ProxiedCall>, String> {
         use crate::agentic::{gateway, multiplex::ProxiedCall};
@@ -5817,128 +5873,43 @@ impl ZentinelProxy {
 
         let mut sessions = sessions.clone();
 
-        if !sessions.contains_key(&up.prefix) {
-            let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
-                return Err("upstream is not reachable".to_string());
-            };
-            match gateway::open_session(&url).await {
-                Ok(issued) => {
-                    if let Some(s) = issued {
-                        sessions.insert(up.prefix.clone(), s);
+        let state = match sessions.get(&up.prefix) {
+            Some(s) => s.clone(),
+            None => {
+                let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+                    return Err("upstream is not reachable".to_string());
+                };
+                match gateway::connect(&url).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(
+                            correlation_id = %ctx.trace_id,
+                            upstream = %up.upstream,
+                            error = %e,
+                            "MCP upstream could not be initialised"
+                        );
+                        return Err("upstream is not reachable".to_string());
                     }
                 }
-                Err(e) => {
-                    warn!(
-                        correlation_id = %ctx.trace_id,
-                        upstream = %up.upstream,
-                        error = %e,
-                        "MCP upstream could not be initialised"
-                    );
-                    return Err("upstream is not reachable".to_string());
-                }
             }
-        }
+        };
+
+        // On the revision agreed with this upstream: its `_meta` on
+        // 2026-07-28, and the headers to replace the client's, which name the
+        // client's revision and the prefixed tool.
+        gateway::prepare_request(&mut outbound, &state);
+        let headers = gateway::request_headers(&outbound, &state);
+        sessions.insert(up.prefix.clone(), state.clone());
 
         Ok(Some(ProxiedCall {
-            session: sessions.get(&up.prefix).cloned(),
             prefix: up.prefix.clone(),
             upstream: up.upstream.clone(),
             path: up.path.clone(),
             body: serde_json::to_vec(&outbound).map_err(|e| e.to_string())?,
+            state,
+            headers,
             sessions,
         }))
-    }
-
-    /// Route one call to the upstream its prefix names.
-    async fn mcp_route_call(
-        &self,
-        mux: &crate::agentic::multiplex::Multiplexer,
-        target: &str,
-        body: &[u8],
-        id: &serde_json::Value,
-        sessions: &mut std::collections::BTreeMap<String, String>,
-        ctx: &RequestContext,
-    ) -> serde_json::Value {
-        use crate::agentic::gateway;
-
-        let Some((up, bare)) = mux.route(target) else {
-            // Not a guess. Picking an upstream for an unqualified name would
-            // send the call somewhere nobody configured.
-            return gateway::error_response(
-                id,
-                -32602,
-                &format!("\"{target}\" does not name a tool on this endpoint"),
-            );
-        };
-
-        let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
-            return gateway::error_response(id, -32603, "upstream is not reachable");
-        };
-
-        // Rewrite the call to the name the upstream knows it by.
-        let mut outbound: serde_json::Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(e) => return gateway::error_response(id, -32700, &e.to_string()),
-        };
-        for field in ["name", "uri"] {
-            if let Some(params) = outbound.get_mut("params").and_then(|p| p.as_object_mut()) {
-                if params.get(field).and_then(|v| v.as_str()) == Some(target) {
-                    params.insert(field.to_string(), serde_json::Value::from(bare.clone()));
-                    break;
-                }
-            }
-        }
-
-        // Lazy initialisation: the session is opened the first time a call
-        // actually routes here, not when the client initialised.
-        if !sessions.contains_key(&up.prefix) {
-            match gateway::call(&url, &gateway::initialize_body(), None).await {
-                Ok(reply) => {
-                    if let Some(s) = reply.session {
-                        sessions.insert(up.prefix.clone(), s);
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        correlation_id = %ctx.trace_id,
-                        upstream = %up.upstream,
-                        error = %e,
-                        "MCP upstream could not be initialised"
-                    );
-                    return gateway::error_response(id, -32603, "upstream is not reachable");
-                }
-            }
-        }
-
-        match gateway::call(
-            &url,
-            &outbound,
-            sessions.get(&up.prefix).map(String::as_str),
-        )
-        .await
-        {
-            Ok(reply) => {
-                if let Some(s) = reply.session {
-                    sessions.insert(up.prefix.clone(), s);
-                }
-                // The upstream answered the id it was given; the client is
-                // owed its own.
-                let mut doc = reply.doc;
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert("id".to_string(), id.clone());
-                }
-                doc
-            }
-            Err(e) => {
-                warn!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %up.upstream,
-                    error = %e,
-                    "MCP upstream did not answer a call"
-                );
-                gateway::error_response(id, -32603, "upstream did not answer")
-            }
-        }
     }
 
     /// Resolve a named upstream to a URL for a gateway-originated call.

@@ -40,6 +40,51 @@ last column).
 | `logging/setLevel` | ≤ 2025-11-25 | Passes through | Not implemented: `-32601` | `methods_the_gateway_does_not_implement` |
 | `completion/complete` | all | Passes through | Not implemented: `-32601` | `methods_the_gateway_does_not_implement` |
 | `resources/subscribe` and all `resources/*` | ≤ 2025-11-25 | Pass through | Refused: `-32601` (a resource URI cannot carry a server prefix) | `methods_the_gateway_does_not_implement` |
+| Caching hints on listings (`resultType`, `ttlMs`, `cacheScope`) | 2026-07-28 | Pass through | Merged listings carry `resultType: "complete"`, `ttlMs: 0`, `cacheScope: "private"` | `a_first_listing_reaches_upstreams_on_both_generations` (in `mcp_upstream_revisions_test.rs`) |
+
+## Servers behind a multiplexed route
+
+The gateway speaks to each server on that server's revision, not the
+client's. The tests are in `crates/proxy/tests/mcp_upstream_revisions_test.rs`,
+against a strict 2025-06-18 server and a server that speaks only 2026-07-28.
+
+| Server speaks | How the gateway finds out | Handshake | Every request carries | Test |
+|---|---|---|---|---|
+| 2025-03-26 to 2025-11-25 | `server/discover` is refused with a `4xx` that is not a 2026-07-28 error, or answered with an error in a `200` | `initialize` (no `MCP-Protocol-Version` header), then `notifications/initialized` | `MCP-Protocol-Version` set to the revision the server answered `initialize` with; its `Mcp-Session-Id` | `a_first_listing_reaches_upstreams_on_both_generations`, `tool_calls_reach_upstreams_on_both_generations` |
+| 2026-07-28 | `server/discover` succeeds, or is refused with a 2026-07-28 error (`-32020`, `-32021`, `-32022` naming 2026-07-28, or `-32601` with `404`) | None | `_meta` with `io.modelcontextprotocol/protocolVersion`, `clientCapabilities` (the client's own on a proxied call from a 2026-07-28 client, otherwise `{}`) and `clientInfo`; `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` for `tools/call` and `prompts/get`; no session | `a_first_listing_reaches_upstreams_on_both_generations`, `tool_calls_reach_upstreams_on_both_generations` |
+
+- **Detection** follows 2026-07-28, Streamable HTTP, Backward Compatibility:
+  a client "MAY detect which era the server implements by attempting a
+  modern request first". On `400` it inspects the body: "If the body contains
+  a recognized modern JSON-RPC error, the server speaks a modern version of
+  MCP [...] If the body is empty or is not a recognized modern JSON-RPC error,
+  fall back to `initialize`". A `-32022` whose `supported` list names only
+  earlier revisions is a dual-era server that does not speak 2026-07-28, and
+  gets `initialize`. A `5xx` or no answer is not cached and fails the request.
+- **The result is cached** per server URL for the life of the process
+  ("Clients SHOULD cache the result for the lifetime of the [...] origin
+  (HTTP) [...] re-probing if the cached assumption later fails"), and what was
+  agreed with each server (revision and session) is kept in the client's
+  session token.
+- **Proxied calls** have the client's `MCP-Protocol-Version`, `Mcp-Method`,
+  `Mcp-Name` and `Mcp-Session-Id` replaced with the ones for the server's
+  revision. `Mcp-Name` then names the tool without its prefix, as the
+  rewritten body does. `Mcp-Param-*` headers pass through: the arguments are
+  not rewritten.
+- **Listings** are sent to every server at once. A server the client holds
+  nothing for is connected to first, because a 2025 server "that require[s] a
+  session ID SHOULD respond to requests without an `MCP-Session-Id` header
+  (other than initialization) with HTTP 400 Bad Request" and some refuse
+  requests before `notifications/initialized`. If a server answers a listing
+  with `400` or `404` (other than `404` with `-32601`), the gateway probes it
+  again, reconnects and asks once more; 2025-11-25: a client receiving `404`
+  for its session "MUST start a new session". The client's response carries
+  the updated token (`a_listing_reopens_a_session_the_upstream_ended`). A
+  server that has no prompts is left out of `prompts/list` without a retry
+  (`a_prompt_listing_skips_an_upstream_without_prompts`).
+- **The session token** records, per server, the revision and the session.
+  A token from before this was recorded is not read, and its servers are
+  initialised again.
 
 ## How the multiplexed route refuses
 
@@ -80,4 +125,9 @@ Each of these is logged and counted in `zentinel_mcp_calls_total` with
 - **Client capabilities on multiplexed routes.** A client on 2025-11-25 or
   earlier declares its capabilities to the gateway, and they are not passed
   to the servers. A client on 2026-07-28 sends them in `_meta` with each
-  request, so the servers see them on every proxied call.
+  request, so the servers see them on every proxied call. A server on
+  2026-07-28 is sent `{}` for a client on an earlier revision and on the
+  gateway's own listings.
+- **`notifications/cancelled`** goes only to servers that hold a session.
+  2026-07-28 "defines no client-to-server notifications over Streamable
+  HTTP"; there, closing the call's stream cancels it.

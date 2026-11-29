@@ -24,8 +24,9 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use zentinel_config::agentic::{McpConfig, McpUpstream};
 
+use super::gateway::UpstreamState;
 use super::namespace;
-use super::session::{SessionCodec, SessionError};
+use super::session::{is_encodable, SessionCodec, SessionError};
 
 /// A route's multiplexing configuration, once validated.
 ///
@@ -112,24 +113,61 @@ impl Multiplexer {
             .map(|u| (u, bare.to_string()))
     }
 
-    /// Read the per-upstream sessions out of a client's `Mcp-Session-Id`.
+    /// Read what the gateway agreed with each upstream out of a client's
+    /// `Mcp-Session-Id`, keyed by prefix.
     ///
     /// A token that does not decrypt yields an empty map rather than an error:
     /// to a client that is the same as not having a session yet, which is a
     /// state MCP already requires servers to handle. Returning an error would
     /// turn a rotated key into a wall of failures rather than a wave of
     /// re-initialisations.
-    pub fn sessions(&self, token: Option<&str>) -> BTreeMap<String, String> {
+    ///
+    /// The same goes for a token in the first format, which held a bare
+    /// session ID per upstream and no revision: without the revision the
+    /// upstream agreed to, the gateway cannot send the `MCP-Protocol-Version`
+    /// a strict server requires, so those upstreams are initialised again.
+    /// See [`TOKEN_ENTRY_PREFIX`].
+    pub fn sessions(&self, token: Option<&str>) -> BTreeMap<String, UpstreamState> {
         token
             .and_then(|t| self.codec.decode(t).ok())
             .unwrap_or_default()
+            .iter()
+            .filter_map(|(k, v)| {
+                let prefix = k.strip_prefix(TOKEN_ENTRY_PREFIX)?;
+                Some((prefix.to_string(), UpstreamState::decode(v)?))
+            })
+            .collect()
     }
 
     /// Build the `Mcp-Session-Id` to hand back to the client.
-    pub fn token(&self, sessions: &BTreeMap<String, String>) -> Result<String, SessionError> {
-        self.codec.encode(sessions)
+    ///
+    /// An upstream whose session ID cannot be carried is left out, and is
+    /// initialised again on its next use.
+    pub fn token(
+        &self,
+        sessions: &BTreeMap<String, UpstreamState>,
+    ) -> Result<String, SessionError> {
+        let map: BTreeMap<String, String> = sessions
+            .iter()
+            .filter(|(_, s)| s.session.as_deref().is_none_or(is_encodable))
+            .map(|(k, s)| (format!("{TOKEN_ENTRY_PREFIX}{k}"), s.encode()))
+            .collect();
+        self.codec.encode(&map)
     }
 }
+
+/// What every entry's key in a session token starts with: the token format.
+///
+/// The first format mapped each prefix to the upstream's bare session ID.
+/// The second maps `2.<prefix>` to [`UpstreamState::encode`]: the revision
+/// the upstream agreed to, then its session if it has one. The `.` keeps the
+/// two apart in both directions, because configuration refuses a prefix
+/// containing one (it separates the prefix from a tool name). This gateway
+/// ignores first-format entries, and a gateway still on the first format
+/// finds no entry under any of its prefixes in a second-format token; either
+/// way the upstreams are initialised again, so mixed versions during a
+/// rolling upgrade cost a handshake, not a failed call.
+pub const TOKEN_ENTRY_PREFIX: &str = "2.";
 
 /// Decode a 64-character hex key into 32 bytes.
 fn decode_key(hex: &str) -> Result<Vec<u8>, ConfigError> {
@@ -173,12 +211,17 @@ pub struct ProxiedCall {
     pub path: String,
     /// The upstream's own prefix, for putting its session back in the token.
     pub prefix: String,
-    /// The body to send, with the prefix stripped from the tool name.
+    /// The body to send, with the prefix stripped from the tool name and,
+    /// on 2026-07-28, the request metadata completed.
     pub body: Vec<u8>,
-    /// That upstream's session, if one is already open.
-    pub session: Option<String>,
-    /// Sessions for every upstream, so the reply can carry an updated token.
-    pub sessions: BTreeMap<String, String>,
+    /// What was agreed with that upstream: the revision and its session.
+    pub state: UpstreamState,
+    /// The MCP headers the upstream is sent, replacing the client's
+    /// ([`super::gateway::request_headers`]).
+    pub headers: Vec<(&'static str, String)>,
+    /// What was agreed with every upstream, so the reply can carry an
+    /// updated token.
+    pub sessions: BTreeMap<String, UpstreamState>,
 }
 
 /// Whether this method's entries can be merged across upstreams.
@@ -278,11 +321,30 @@ pub fn entries_of(doc: &Value, field: &str) -> Option<Vec<Value>> {
 }
 
 /// Build a JSON-RPC response carrying a merged listing.
+///
+/// With the fields 2026-07-28 requires of it. "The `result` MUST include a
+/// `resultType` field" (Base Protocol, Result Responses), `"complete"` here.
+/// And "Servers MUST include caching hints on results with `resultType:
+/// "complete"` returned by" `tools/list` and `prompts/list` (Caching,
+/// Cacheable Results), `ttlMs` and `cacheScope`. Both are the conservative
+/// choice: `ttlMs: 0` ("the response SHOULD be considered immediately
+/// stale"), because the merged list follows the route's configuration and
+/// every upstream's own list, none of which the gateway is told about when
+/// they change; and `cacheScope: "private"`, because the list is filtered by
+/// the route's policy and depends on what each upstream returns to this
+/// caller ("`private` is appropriate [...] for filtered list results that
+/// vary per user"). A client on an earlier revision ignores the extra fields:
+/// a result there "MAY follow any JSON object structure".
 pub fn listing_response(id: &Value, field: &str, entries: Vec<Value>) -> Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": { field: entries },
+        "result": {
+            "resultType": "complete",
+            field: entries,
+            "ttlMs": 0,
+            "cacheScope": "private",
+        },
     })
 }
 
@@ -379,15 +441,64 @@ mod tests {
             .expect("multiplexer");
 
         let mut s = BTreeMap::new();
-        s.insert("docs".to_string(), "sess-a1".to_string());
+        s.insert(
+            "docs".to_string(),
+            UpstreamState {
+                revision: "2025-06-18".to_string(),
+                session: Some("sess-a1".to_string()),
+            },
+        );
+        s.insert("warehouse".to_string(), UpstreamState::modern());
         let token = m.token(&s).expect("encoded");
         assert_eq!(m.sessions(Some(&token)), s);
     }
 
-    /// A client with no session, or one holding a token this gateway cannot
-    /// read, is treated as not having a session yet — a state MCP already
-    /// requires servers to handle. Erroring instead would turn a key rotation
-    /// into a wall of failures rather than a wave of re-initialisations.
+    /// A token from before revisions were recorded holds bare session IDs.
+    /// Read without a revision they would be sent with the wrong
+    /// `MCP-Protocol-Version`, so they read as nothing and the upstreams are
+    /// initialised again.
+    #[test]
+    fn a_first_format_token_reads_as_no_sessions() {
+        let c = cfg(
+            vec![upstream("docs", "docs"), upstream("wh", "warehouse")],
+            Some(KEY),
+        );
+        let m = Multiplexer::from_config(&c)
+            .expect("ok")
+            .expect("multiplexer");
+        let codec = SessionCodec::new(&decode_key(KEY).expect("key")).expect("codec");
+        let mut old = BTreeMap::new();
+        old.insert("docs".to_string(), "sess-a1".to_string());
+        let token = codec.encode(&old).expect("encoded");
+        assert!(m.sessions(Some(&token)).is_empty());
+    }
+
+    /// A gateway on the first format looks entries up by bare prefix and
+    /// finds none in a second-format token, so it initialises again rather
+    /// than sending a revision as a session ID.
+    #[test]
+    fn a_second_format_token_has_no_entry_under_a_bare_prefix() {
+        let c = cfg(
+            vec![upstream("docs", "docs"), upstream("wh", "warehouse")],
+            Some(KEY),
+        );
+        let m = Multiplexer::from_config(&c)
+            .expect("ok")
+            .expect("multiplexer");
+        let mut s = BTreeMap::new();
+        s.insert(
+            "docs".to_string(),
+            UpstreamState {
+                revision: "2025-06-18".to_string(),
+                session: Some("sess-a1".to_string()),
+            },
+        );
+        let token = m.token(&s).expect("encoded");
+        let codec = SessionCodec::new(&decode_key(KEY).expect("key")).expect("codec");
+        let raw = codec.decode(&token).expect("decoded");
+        assert!(!raw.contains_key("docs") && !raw.contains_key("warehouse"));
+    }
+
     #[test]
     fn an_absent_or_unreadable_token_reads_as_no_sessions() {
         let c = cfg(
@@ -560,5 +671,15 @@ mod tests {
         assert_eq!(r["id"], "req-7");
         assert_eq!(r["jsonrpc"], "2.0");
         assert!(r["result"]["tools"].as_array().expect("array").is_empty());
+    }
+
+    /// 2026-07-28 requires `resultType` on every result and caching hints
+    /// on a complete `tools/list` or `prompts/list`.
+    #[test]
+    fn a_merged_response_carries_the_fields_2026_07_28_requires() {
+        let r = listing_response(&Value::from(1), "prompts", vec![]);
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["ttlMs"], 0);
+        assert_eq!(r["result"]["cacheScope"], "private");
     }
 }

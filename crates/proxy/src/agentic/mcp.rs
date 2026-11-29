@@ -370,6 +370,32 @@ pub fn decode_header_value(raw: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Encode a value for the `Mcp-Name` header the way a client must.
+///
+/// 2026-07-28, Streamable HTTP, Value Encoding: a value that "cannot be
+/// safely represented as a plain ASCII header value (e.g., it contains
+/// non-ASCII characters, control characters, or has leading/trailing
+/// whitespace)" is sent as `=?base64?{Base64EncodedValue}?=`, and "clients
+/// MUST also Base64-encode any plain-ASCII value that matches the sentinel
+/// pattern". The inverse of [`decode_header_value`].
+pub fn encode_header_value(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b))
+        && !value.starts_with([' ', '\t'])
+        && !value.ends_with([' ', '\t'])
+        && !(value.starts_with(BASE64_SENTINEL_PREFIX) && value.ends_with(BASE64_SENTINEL_SUFFIX));
+    if plain {
+        return value.to_string();
+    }
+    use base64::Engine;
+    format!(
+        "{BASE64_SENTINEL_PREFIX}{}{BASE64_SENTINEL_SUFFIX}",
+        base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+    )
+}
+
 /// Minimal standard-alphabet Base64 decoder.
 ///
 /// Hand-rolled to avoid a dependency for one small, well-specified job on a
@@ -423,15 +449,18 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// chronological ordering. An unparseable version is treated as not
 /// guaranteeing anything, which is the safe direction.
 pub fn version_is_validated(version: &str) -> bool {
-    let looks_dated = version.len() == 10
+    looks_dated(version) && version >= FIRST_VALIDATED_VERSION
+}
+
+/// Whether a value has the shape of a protocol revision: `YYYY-MM-DD`.
+pub fn looks_dated(version: &str) -> bool {
+    version.len() == 10
         && version.as_bytes()[4] == b'-'
         && version.as_bytes()[7] == b'-'
         && version
             .bytes()
             .enumerate()
-            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-
-    looks_dated && version >= FIRST_VALIDATED_VERSION
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
 }
 
 /// Whether a protocol version is one [`ProtocolVersions::KnownRevisions`]
@@ -631,6 +660,34 @@ pub(super) fn permitted(value: &str, allowed: &HashSet<String>, denied: &HashSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-07-28, Value Encoding: plain ASCII as it is; non-ASCII, padded
+    /// and sentinel-shaped values as Base64. Each decodes back.
+    #[test]
+    fn header_values_are_encoded_as_the_value_encoding_rules_say() {
+        assert_eq!(encode_header_value("get_weather"), "get_weather");
+        assert_eq!(
+            encode_header_value("Hello, 世界"),
+            "=?base64?SGVsbG8sIOS4lueVjA==?="
+        );
+        assert_eq!(encode_header_value(" padded "), "=?base64?IHBhZGRlZCA=?=");
+        assert_eq!(
+            encode_header_value("=?base64?literal?="),
+            "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+        );
+        for v in [
+            "x",
+            "Hello, 世界",
+            " padded ",
+            "line1\nline2",
+            "=?base64?literal?=",
+        ] {
+            assert_eq!(
+                decode_header_value(&encode_header_value(v)).as_deref(),
+                Some(v)
+            );
+        }
+    }
 
     fn headers_from(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
