@@ -147,7 +147,64 @@ pub fn parse_reply(text: &str) -> Result<Value, GatewayError> {
     })
 }
 
+/// Send one JSON-RPC notification to an upstream.
+///
+/// A notification has no reply: a conforming server answers `202 Accepted`
+/// with no body, so any 2xx is success and the body is not read as JSON-RPC.
+pub async fn notify(url: &str, body: &Value, session: Option<&str>) -> Result<(), GatewayError> {
+    let mut req = client()
+        .post(url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", PROTOCOL_VERSION);
+    if let Some(s) = session {
+        req = req.header(SESSION_HEADER, s);
+    }
+    let resp = req
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| GatewayError::Unreachable(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(GatewayError::Unreachable(format!("HTTP {status}")));
+    }
+    Ok(())
+}
+
+/// Open a session on an upstream: `initialize`, then
+/// `notifications/initialized`.
+///
+/// Returns the session the upstream issued, if it issued one. The
+/// notification is part of the handshake on the revisions that have one
+/// (2025-11-25, lifecycle: "the client MUST send an initialized notification
+/// to indicate it is ready to begin normal operations"); a server may refuse
+/// requests until it arrives. A failure to deliver it is not an error here:
+/// the session is open, and a server that insists on it refuses the next
+/// call, which is reported there.
+pub async fn open_session(url: &str) -> Result<Option<String>, GatewayError> {
+    let reply = call(url, &initialize_body(), None).await?;
+    let _ = notify(url, &initialized_notification(), reply.session.as_deref()).await;
+    Ok(reply.session)
+}
+
+/// The `notifications/initialized` that completes the handshake.
+pub fn initialized_notification() -> Value {
+    serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+}
+
 /// The `initialize` message the gateway sends to open an upstream session.
+///
+/// **It declares no client capabilities, deliberately.** On a multiplexing
+/// route the gateway, not the client, holds the upstream session, so a
+/// server-initiated request (`sampling/createMessage`, `elicitation/create`,
+/// `roots/list`) would arrive on a stream the gateway relays and be answered
+/// by a client that never negotiated with that upstream, over an endpoint that
+/// cannot route the answer back. Declaring none makes the refusal the
+/// specification's own: a server "MUST NOT" send requests for capabilities
+/// the client did not declare. A client on 2026-07-28 declares its
+/// capabilities per request in `_meta`, which reaches the upstream untouched
+/// on a proxied call, so input requests embedded in a result (MRTR) work.
 pub fn initialize_body() -> Value {
     serde_json::json!({
         "jsonrpc": "2.0",
@@ -159,6 +216,84 @@ pub fn initialize_body() -> Value {
             "clientInfo": { "name": "zentinel-gateway", "version": "1.0" },
         },
     })
+}
+
+/// Revisions the gateway serves a client on, newest first.
+///
+/// The gateway's own revision, then the earlier published ones the route's
+/// version gate accepts. `server/discover` lists them, and `initialize`
+/// agrees to any of them.
+pub fn supported_versions() -> Vec<&'static str> {
+    let mut v = vec![PROTOCOL_VERSION];
+    v.extend(super::mcp::EARLIER_REVISIONS.iter().rev().copied());
+    v
+}
+
+/// The revision to answer a client's `initialize` with.
+///
+/// The client's own when the gateway serves it, else the gateway's. The
+/// lifecycle (2025-11-25): "If the server supports the requested protocol
+/// version, it MUST respond with the same version. Otherwise, the server MUST
+/// respond with another protocol version it supports." Answering every
+/// client with the newest revision made a client on an earlier one, which
+/// "SHOULD disconnect" when it does not support the answer, give up.
+pub fn negotiated_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|r| supported_versions().into_iter().find(|v| *v == r))
+        .unwrap_or(PROTOCOL_VERSION)
+}
+
+/// What a multiplexing route serves, for `initialize` and `server/discover`.
+///
+/// Tools and prompts, which are merged and routed by prefix. Not
+/// `resources` (refused: a URI cannot carry a prefix), not `logging` or
+/// `completions` (not implemented), and no `listChanged`: there is no stream
+/// on which the gateway could deliver a change notification.
+fn server_capabilities() -> Value {
+    serde_json::json!({ "tools": {}, "prompts": {} })
+}
+
+/// The gateway's answer to a client's `initialize`.
+pub fn initialize_result(id: &Value, requested: Option<&str>) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": negotiated_version(requested),
+            "capabilities": server_capabilities(),
+            "serverInfo": { "name": "zentinel-gateway", "version": "1.0" },
+        },
+    })
+}
+
+/// The gateway's answer to `server/discover` (2026-07-28), which "Servers
+/// MUST implement".
+///
+/// Not cached by anyone else (`cacheScope: private`, `ttlMs: 0`): what the
+/// route serves follows its configuration, which a reload changes.
+pub fn discover_result(id: &Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "resultType": "complete",
+            "supportedVersions": supported_versions(),
+            "capabilities": server_capabilities(),
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": "zentinel-gateway", "version": "1.0",
+                },
+            },
+            "ttlMs": 0,
+            "cacheScope": "private",
+        },
+    })
+}
+
+/// The answer to `ping`, which earlier revisions require to be prompt and
+/// empty.
+pub fn ping_result(id: &Value) -> Value {
+    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
 }
 
 /// A JSON-RPC error response, for telling the client something the gateway
@@ -210,6 +345,41 @@ mod tests {
         let b = initialize_body();
         assert_eq!(b["method"], "initialize");
         assert_eq!(b["params"]["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    /// The upstream is told the client can do nothing, so a conforming
+    /// server sends no sampling, elicitation or roots request the gateway
+    /// could not route back.
+    #[test]
+    fn the_initialize_body_declares_no_client_capabilities() {
+        let b = initialize_body();
+        assert_eq!(b["params"]["capabilities"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_client_on_a_served_revision_is_answered_with_its_own() {
+        for v in ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] {
+            assert_eq!(negotiated_version(Some(v)), v);
+        }
+        assert_eq!(negotiated_version(Some("2024-11-05")), PROTOCOL_VERSION);
+        assert_eq!(negotiated_version(Some("nonsense")), PROTOCOL_VERSION);
+        assert_eq!(negotiated_version(None), PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn discover_lists_the_served_revisions_newest_first() {
+        let r = discover_result(&Value::from(3));
+        assert_eq!(r["id"], 3);
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["supportedVersions"][0], PROTOCOL_VERSION);
+        assert_eq!(
+            r["result"]["supportedVersions"]
+                .as_array()
+                .expect("array")
+                .len(),
+            1 + crate::agentic::mcp::EARLIER_REVISIONS.len()
+        );
+        assert!(r["result"]["capabilities"].get("resources").is_none());
     }
 
     #[test]

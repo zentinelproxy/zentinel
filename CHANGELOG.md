@@ -106,6 +106,27 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **MCP (#795).** On a plain MCP route a `GET` or `DELETE` without a body is
+  forwarded: the `GET` that opens or resumes (`Last-Event-ID`) a server stream
+  and the `DELETE` that ends a session. Under the default
+  `on-uninspectable-body deny` they got `403` before. On a route that fronts
+  several MCP servers, `GET` and `DELETE` get `405` (`Allow: POST`), a client
+  notification gets `202` with no body, and a method the gateway does not
+  implement gets `404` on a `2026-07-28` request (still `200` with the
+  JSON-RPC error on earlier revisions).
+
+### Added
+- MCP routes that front several servers (#795): the gateway answers
+  `server/discover` and `ping`, and answers `initialize` with the client's own
+  revision when it accepts it (it answered `2026-07-28` to every client) and
+  advertises `prompts`. It sends `notifications/cancelled` to the servers the
+  client holds sessions with, and finishes each upstream handshake with
+  `notifications/initialized`. A client's JSON-RPC response gets `400`. Refusals
+  are counted in `zentinel_mcp_calls_total` with `decision="unsupported"`.
+  [MCP features by route kind](crates/proxy/docs/mcp-protocol-features.md)
+  lists what works on each kind of route.
+
 ### Documentation
 - A2A streaming (#796): policy and method-keyed rate limits apply when a
   `SendStreamingMessage` or `SubscribeToTask` stream is opened (a refused call

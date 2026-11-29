@@ -5291,6 +5291,33 @@ impl ZentinelProxy {
             }
         }
 
+        // Only POST carries a message. A GET would open a standalone SSE
+        // stream or resume a broken one with `Last-Event-ID`; a DELETE would
+        // end a session. The gateway offers neither: there is no single
+        // upstream stream to hand a GET, and an event id an upstream issued on
+        // a proxied call names nothing the gateway could replay. Both
+        // revisions say what to answer then -- 2025-11-25: the server "MUST
+        // either return `Content-Type: text/event-stream` in response to this
+        // HTTP GET, or else return HTTP 405 Method Not Allowed" (and "MAY
+        // respond" to a DELETE with 405); 2026-07-28, which has neither: "HTTP
+        // GET or DELETE to the MCP endpoint: respond with `405 Method Not
+        // Allowed`".
+        if session.req_header().method != http::Method::POST {
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = ?ctx.route_id,
+                method = %session.req_header().method,
+                resume = session.req_header().headers.contains_key("last-event-id"),
+                "Refused a non-POST request on a multiplexing MCP route"
+            );
+            if let Some(route) = route_config.as_deref() {
+                self.record_mcp_call(route, ctx, &None, &None, "unsupported");
+            }
+            return self
+                .write_mcp_response(session, ctx, 405, None, None, Some("POST"))
+                .await;
+        }
+
         // Buffer the body as it is read.
         //
         // Draining it here would otherwise leave Pingora with nothing to
@@ -5385,6 +5412,55 @@ impl ZentinelProxy {
 
         let mut sessions = mux.sessions(client_session(session).as_deref());
 
+        match crate::agentic::multiplex::ClientMessage::of(&envelope) {
+            crate::agentic::multiplex::ClientMessage::Request => {}
+            crate::agentic::multiplex::ClientMessage::Response => {
+                // A client answering a request some upstream sent it. The
+                // gateway declares no client capabilities upstream, so a
+                // conforming server never sends one; one that does reached the
+                // client under that upstream's id, and nothing says which
+                // upstream it was. Refused out loud rather than accepted and
+                // dropped, which would leave the upstream waiting.
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ?ctx.route_id,
+                    "MCP client sent a JSON-RPC response on a multiplexing route; \
+                     no upstream request can be identified to answer"
+                );
+                if let Some(route) = route_config.as_deref() {
+                    self.record_mcp_call(route, ctx, &None, &None, "unsupported");
+                }
+                let doc = gateway::error_response(
+                    &serde_json::Value::Null,
+                    -32600,
+                    "a route that fronts several MCP servers cannot route a response to a \
+                     server-initiated request: it does not declare sampling, elicitation or \
+                     roots to its upstreams",
+                );
+                return self
+                    .write_mcp_response(session, ctx, 400, Some(&doc), None, None)
+                    .await;
+            }
+            crate::agentic::multiplex::ClientMessage::Notification => {
+                if crate::agentic::multiplex::forwards_notification(&method) {
+                    self.mcp_forward_notification(&mux, &body, &sessions, ctx)
+                        .await;
+                } else {
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = ?ctx.route_id,
+                        method = %method,
+                        "MCP notification accepted on a multiplexing route, not forwarded"
+                    );
+                }
+                // "If the server accepts the input, the server MUST return
+                // HTTP status code 202 Accepted with no body."
+                return self
+                    .write_mcp_response(session, ctx, 202, None, None, None)
+                    .await;
+            }
+        }
+
         // Resources are not served here at all. They are identified by URI,
         // which carries no upstream prefix, so a merged listing would advertise
         // duplicate indistinguishable URIs that no subsequent read could be
@@ -5418,15 +5494,18 @@ impl ZentinelProxy {
             // Answered by the gateway itself. Fanning out here would open a
             // session on every upstream for a client that may use one, which is
             // what lazy initialisation exists to avoid.
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": gateway::PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "zentinel-gateway", "version": "1.0" },
-                },
-            })
+            let requested = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/params/protocolVersion")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                });
+            gateway::initialize_result(&id, requested.as_deref())
+        } else if method == "server/discover" {
+            gateway::discover_result(&id)
+        } else if method == "ping" {
+            gateway::ping_result(&id)
         } else if let Some(target) = envelope.target.as_deref() {
             // A tool call goes to exactly one upstream, so it can be proxied
             // rather than originated — which is what gets it the connection
@@ -5513,9 +5592,73 @@ impl ZentinelProxy {
             )
         };
 
+        // A method the gateway does not implement. On 2026-07-28 the
+        // transport fixes the status: "If the server does not implement the
+        // requested RPC method, it MUST respond with `404 Not Found` and a
+        // JSON-RPC error with code `-32601`". Earlier revisions put the error
+        // in a 200, which is what their clients expect.
+        let mut status = 200;
+        if reply.pointer("/error/code").and_then(|c| c.as_i64()) == Some(-32601) {
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = ?ctx.route_id,
+                method = %method,
+                "MCP method not available on a multiplexing route"
+            );
+            if let Some(route) = route_config.as_deref() {
+                self.record_mcp_call(route, ctx, &Some(method.clone()), &None, "unsupported");
+            }
+            let modern = headers.iter().any(|(k, v)| {
+                k == crate::agentic::mcp::HEADER_PROTOCOL_VERSION
+                    && crate::agentic::mcp::version_is_validated(v)
+            });
+            if modern {
+                status = 404;
+            }
+        }
+
         let token = mux.token(&sessions).ok();
-        self.write_mcp_reply(session, ctx, &reply, token.as_deref())
+        self.write_mcp_response(session, ctx, status, Some(&reply), token.as_deref(), None)
             .await
+    }
+
+    /// Send a client's notification to every upstream it holds a session with.
+    ///
+    /// Sent in the background: the client is owed its `202` now, and an
+    /// upstream that is slow to accept a cancellation must not hold it up.
+    async fn mcp_forward_notification(
+        &self,
+        mux: &crate::agentic::multiplex::Multiplexer,
+        body: &[u8],
+        sessions: &std::collections::BTreeMap<String, String>,
+        ctx: &RequestContext,
+    ) {
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return;
+        };
+        for up in mux.upstreams() {
+            let Some(upstream_session) = sessions.get(&up.prefix).cloned() else {
+                continue;
+            };
+            let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+                continue;
+            };
+            let doc = doc.clone();
+            let correlation_id = ctx.trace_id.clone();
+            let upstream = up.upstream.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    crate::agentic::gateway::notify(&url, &doc, Some(&upstream_session)).await
+                {
+                    warn!(
+                        correlation_id = %correlation_id,
+                        upstream = %upstream,
+                        error = %e,
+                        "MCP upstream did not accept a forwarded notification"
+                    );
+                }
+            });
+        }
     }
 
     /// Ask every upstream for its listing and merge the answers.
@@ -5635,9 +5778,9 @@ impl ZentinelProxy {
             let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
                 return Err("upstream is not reachable".to_string());
             };
-            match gateway::call(&url, &gateway::initialize_body(), None).await {
-                Ok(reply) => {
-                    if let Some(s) = reply.session {
+            match gateway::open_session(&url).await {
+                Ok(issued) => {
+                    if let Some(s) = issued {
                         sessions.insert(up.prefix.clone(), s);
                     }
                 }
@@ -5790,24 +5933,49 @@ impl ZentinelProxy {
         doc: &serde_json::Value,
         token: Option<&str>,
     ) -> Result<bool, Box<Error>> {
+        self.write_mcp_response(session, ctx, 200, Some(doc), token, None)
+            .await
+    }
+
+    /// Write a response the gateway composed: `doc` as JSON, or no body at
+    /// all (a `202` for a notification, a `405`), with `Allow` when given.
+    async fn write_mcp_response(
+        &self,
+        session: &mut Session,
+        ctx: &RequestContext,
+        status: u16,
+        doc: Option<&serde_json::Value>,
+        token: Option<&str>,
+        allow: Option<&str>,
+    ) -> Result<bool, Box<Error>> {
         use crate::agentic::gateway::SESSION_HEADER;
 
-        let body = serde_json::to_vec(doc).unwrap_or_else(|_| b"{}".to_vec());
+        let body = doc.map(|d| serde_json::to_vec(d).unwrap_or_else(|_| b"{}".to_vec()));
 
-        let mut header = pingora::http::ResponseHeader::build(200, None)?;
-        header.insert_header("Content-Type", "application/json")?;
-        header.insert_header("Content-Length", body.len().to_string())?;
+        let mut header = pingora::http::ResponseHeader::build(status, None)?;
+        if body.is_some() {
+            header.insert_header("Content-Type", "application/json")?;
+        }
+        header.insert_header(
+            "Content-Length",
+            body.as_ref().map_or(0, Vec::len).to_string(),
+        )?;
         header.insert_header("X-Correlation-Id", ctx.trace_id.as_str())?;
         if let Some(t) = token {
             header.insert_header(SESSION_HEADER, t)?;
         }
+        if let Some(a) = allow {
+            header.insert_header("Allow", a)?;
+        }
 
         session
-            .write_response_header(Box::new(header), false)
+            .write_response_header(Box::new(header), body.is_none())
             .await?;
-        session
-            .write_response_body(Some(Bytes::from(body)), true)
-            .await?;
+        if let Some(body) = body {
+            session
+                .write_response_body(Some(Bytes::from(body)), true)
+                .await?;
+        }
 
         Ok(true)
     }
@@ -6191,6 +6359,25 @@ impl ZentinelProxy {
         }
 
         if !end_of_stream {
+            return Ok(());
+        }
+
+        // A bodyless GET or DELETE on an MCP route is not a JSON-RPC call:
+        // on 2025-11-25 and earlier the GET opens a server stream or resumes
+        // one with `Last-Event-ID`, and the DELETE ends a session. There is no
+        // method or tool to hold to the route's policy, so judging the empty
+        // body as uninspectable refused both under the default
+        // `on-uninspectable-body deny` (#795). A GET or DELETE that does carry
+        // a body is still judged.
+        if route.mcp.is_some()
+            && route.a2a.is_none()
+            && ctx.agentic_body.is_empty()
+            && !ctx.agentic_body_oversize
+            && matches!(
+                session.req_header().method,
+                http::Method::GET | http::Method::DELETE
+            )
+        {
             return Ok(());
         }
 
