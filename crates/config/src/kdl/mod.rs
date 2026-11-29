@@ -1554,6 +1554,7 @@ fn parse_rate_limit_key(key: &str) -> Result<RateLimitKey> {
 ///             log-blocked true
 ///             log-agent-decisions true
 ///             log-waf-events true
+///             log-mcp-calls true
 ///         }
 ///     }
 /// }
@@ -1615,6 +1616,7 @@ pub(crate) const RECOGNIZED_AUDIT_LOG_KEYS: &[&str] = &[
     "log-blocked",
     "log-agent-decisions",
     "log-waf-events",
+    "log-mcp-calls",
 ];
 
 /// Settings `parse_metrics_config` reads.
@@ -1874,6 +1876,9 @@ fn parse_audit_log_config(node: &kdl::KdlNode) -> Result<crate::observability::A
     }
     if let Some(log_waf) = get_bool_entry(node, "log-waf-events")? {
         config.log_waf_events = log_waf;
+    }
+    if let Some(log_mcp) = get_bool_entry(node, "log-mcp-calls")? {
+        config.log_mcp_calls = log_mcp;
     }
 
     Ok(config)

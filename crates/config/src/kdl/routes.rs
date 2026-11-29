@@ -11,7 +11,8 @@ use zentinel_common::budget::{
 };
 
 use crate::agentic::{
-    A2aConfig, McpAuthorization, McpConfig, McpUpstream, UninspectableBody, UnknownMethods,
+    A2aConfig, McpAudit, McpAuthorization, McpConfig, McpUpstream, UninspectableBody,
+    UnknownMethods,
 };
 use crate::filters::RateLimitKey;
 use crate::{kdl::retrypolicy_helper::parse_retry_policy, routes::*};
@@ -729,6 +730,9 @@ fn parse_mcp_upstreams(node: &kdl::KdlNode) -> Result<Vec<McpUpstream>> {
 ///         allow "get_weather" "search_docs"
 ///         deny "execute_sql"
 ///     }
+///     audit {
+///         arguments "hash"   // "none" (default), "size" or "hash"
+///     }
 /// }
 /// ```
 fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
@@ -763,7 +767,10 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
 
     if let Some(children) = node.children() {
         reject_repeated(children, |name| {
-            matches!(name, "methods" | "tools" | "upstreams" | "authorization")
+            matches!(
+                name,
+                "methods" | "tools" | "upstreams" | "authorization" | "audit"
+            )
         })?;
         for child in children.nodes() {
             match child.name().value() {
@@ -783,6 +790,9 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                 "authorization" => {
                     config.authorization = Some(parse_mcp_authorization(child)?);
                 }
+                "audit" => {
+                    config.audit = parse_mcp_audit(child)?;
+                }
                 // Scalars already read above; anything else is a mistake worth
                 // naming, since a silently ignored key in a security policy is
                 // how a policy stops applying without anyone noticing.
@@ -796,7 +806,7 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                         "Unknown setting '{other}' in mcp block. Valid settings: \
                          require-validated-version, validate-param-headers, filter-tool-list, \
                          session-key, on-uninspectable-body, methods, tools, upstreams, \
-                         authorization"
+                         authorization, audit"
                     ))
                 }
             }
@@ -804,6 +814,43 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
     }
 
     Ok(config)
+}
+
+/// Settings an `mcp { audit { } }` block takes.
+const MCP_AUDIT_KEYS: &[&str] = &["arguments"];
+
+/// Parse the `audit` block of a route's `mcp` block.
+///
+/// ```kdl
+/// audit {
+///     arguments "hash"   // "none" (default), "size" or "hash"
+/// }
+/// ```
+///
+/// The value is checked by the same `FromStr` a JSON or TOML configuration's
+/// is deserialized against, so every format accepts the same values.
+fn parse_mcp_audit(node: &kdl::KdlNode) -> Result<McpAudit> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "mcp audit takes a block of settings, not values on the same line"
+        ));
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let name = child.name().value();
+            if !MCP_AUDIT_KEYS.contains(&name) {
+                return Err(anyhow::anyhow!(
+                    "Unknown setting '{name}' in mcp audit block. Valid settings: {}",
+                    MCP_AUDIT_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+    let mut audit = McpAudit::default();
+    if let Some(value) = get_string_entry(node, "arguments")? {
+        audit.arguments = value.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+    }
+    Ok(audit)
 }
 
 /// Settings an `mcp { authorization { } }` block takes.
@@ -2912,6 +2959,72 @@ mod tests {
         fn filter_tool_list_defaults_on() {
             let route = route_with("    mcp {\n      tools {\n        deny \"x\"\n      }\n    }");
             assert!(route.mcp.expect("parsed").filter_tool_list);
+        }
+
+        mod audit {
+            use super::*;
+            use crate::agentic::McpAuditArguments;
+
+            fn audit_of(block: &str) -> McpAudit {
+                route_with(&format!("    mcp {{\n{block}\n    }}"))
+                    .mcp
+                    .expect("mcp")
+                    .audit
+            }
+
+            fn refused(block: &str) -> String {
+                route_result(&format!("    mcp {{\n{block}\n    }}"))
+                    .expect_err("should refuse")
+                    .to_string()
+            }
+
+            #[test]
+            fn arguments_are_left_out_unless_asked_for() {
+                assert_eq!(
+                    audit_of("      tools { deny \"x\" }").arguments,
+                    McpAuditArguments::None
+                );
+                assert_eq!(
+                    audit_of("      audit { }").arguments,
+                    McpAuditArguments::None
+                );
+            }
+
+            #[test]
+            fn every_value_is_read() {
+                for (written, expected) in [
+                    ("none", McpAuditArguments::None),
+                    ("size", McpAuditArguments::Size),
+                    ("hash", McpAuditArguments::Hash),
+                ] {
+                    let audit = audit_of(&format!("      audit {{ arguments \"{written}\" }}"));
+                    assert_eq!(audit.arguments, expected, "{written}");
+                }
+            }
+
+            #[test]
+            fn an_unknown_value_is_refused() {
+                let err = refused("      audit { arguments \"full\" }");
+                assert!(err.contains("Unknown mcp audit arguments 'full'"), "{err}");
+                assert!(err.contains("none, size, hash"), "{err}");
+            }
+
+            #[test]
+            fn an_unknown_setting_is_refused() {
+                let err = refused("      audit { results \"hash\" }");
+                assert!(err.contains("Unknown setting 'results'"), "{err}");
+            }
+
+            #[test]
+            fn a_value_on_the_same_line_is_refused() {
+                let err = refused("      audit \"hash\"");
+                assert!(err.contains("block of settings"), "{err}");
+            }
+
+            #[test]
+            fn the_block_may_be_written_once() {
+                refused("      audit { arguments \"size\" }\n      audit { arguments \"hash\" }");
+            }
         }
 
         mod authorization {

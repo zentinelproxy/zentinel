@@ -486,6 +486,10 @@ pub struct RequestContext {
     /// `authorization`. Set in `request_filter` before the route's policy,
     /// its agents or the multiplexer see the request.
     pub(crate) mcp_identity: Option<std::sync::Arc<crate::agentic::oauth::CallerIdentity>>,
+    /// The MCP call this request makes, once a decision on it is reached,
+    /// for the `mcp_call` audit event `logging` writes when the request ends.
+    /// Only set when that event is written at all.
+    pub(crate) mcp_audit: Option<crate::agentic::audit::PendingCall>,
     /// The route's agent filters have decided on the request headers.
     ///
     /// Set by `serve_mcp_multiplex`, which runs them before it answers a
@@ -798,6 +802,7 @@ impl RequestContext {
             mcp_listing_body: Vec::new(),
             mcp_proxied_call: None,
             mcp_identity: None,
+            mcp_audit: None,
             request_agents_processed: false,
             validated_request_body: None,
             error_page_body: None,

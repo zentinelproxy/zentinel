@@ -463,6 +463,7 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     // MCP routes that are OAuth protected resources
     trace!("Validating MCP authorization");
     validate_mcp_authorization(config, &mut errors);
+    mcp_audit_warnings(config);
 
     // Validate namespaces and services
     trace!("Validating namespaces");
@@ -497,14 +498,9 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     build_validation_result(errors)
 }
 
-/// Check the `authorization` block of every MCP route, in every scope.
-///
-/// The KDL parser runs the same checks on the block it reads; a JSON or TOML
-/// configuration is only checked here. Also refuses two routes with the same
-/// `resource`: a resource identifier names one protected resource, its
-/// metadata document and the audience of its tokens, so a token for one route
-/// would be good on the other.
-fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
+/// Every route of the configuration, in every scope, with how to name it in
+/// a message.
+fn routes_in_every_scope(config: &Config) -> Vec<(String, &RouteConfig)> {
     let mut routes: Vec<(String, &RouteConfig)> = config
         .routes
         .iter()
@@ -523,6 +519,53 @@ fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
             }
         }
     }
+    routes
+}
+
+/// Warn about an MCP route whose `audit { arguments }` asks for more than the
+/// audit log will record: without an audit log, or with `log-mcp-calls
+/// #false`, no `mcp_call` event is written at all.
+///
+/// The values themselves are checked where they are read: by the KDL parser,
+/// and by deserialization for JSON and TOML (`McpAudit` refuses unknown
+/// fields, `McpAuditArguments` unknown values), with the same set of values.
+/// Returns the warnings, which are also logged.
+pub(crate) fn mcp_audit_warnings(config: &Config) -> Vec<String> {
+    let audit_log = config.observability.logging.audit_log.as_ref();
+    let written = audit_log.is_some_and(|a| a.enabled && a.log_mcp_calls);
+    if written {
+        return Vec::new();
+    }
+    let why = match audit_log {
+        Some(a) if a.enabled => "the audit log has log-mcp-calls #false",
+        _ => "no audit log is configured",
+    };
+    let mut warnings = Vec::new();
+    for (place, route) in routes_in_every_scope(config) {
+        let Some(mcp) = route.mcp.as_ref() else {
+            continue;
+        };
+        if mcp.audit.arguments != crate::agentic::McpAuditArguments::None {
+            let warning = format!(
+                "{place} sets mcp audit arguments '{}', but {why}: no MCP call is recorded",
+                mcp.audit.arguments.as_str()
+            );
+            warn!("{warning}");
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+/// Check the `authorization` block of every MCP route, in every scope.
+///
+/// The KDL parser runs the same checks on the block it reads; a JSON or TOML
+/// configuration is only checked here. Also refuses two routes with the same
+/// `resource`: a resource identifier names one protected resource, its
+/// metadata document and the audience of its tokens, so a token for one route
+/// would be good on the other.
+fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
+    let routes = routes_in_every_scope(config);
 
     let mut seen: HashMap<String, String> = HashMap::new();
     for (place, route) in routes {
@@ -1750,6 +1793,91 @@ mod tests {
             .expect_err("an unbounded leeway must be refused")
             .to_string();
         assert!(err.contains("leeway-secs"), "{err}");
+    }
+
+    fn mcp_audit_route(arguments: &str) -> String {
+        format!(
+            r#"route "tools" {{
+                matches {{ path "/mcp" }}
+                upstream "tools"
+                mcp {{ audit {{ arguments "{arguments}" }} }}
+            }}"#
+        )
+    }
+
+    /// A JSON or TOML configuration gets the values the KDL parser accepts,
+    /// and no others: an unknown value, or a misspelt setting, is refused
+    /// rather than leaving the audit trail recording less than was asked.
+    #[test]
+    fn a_json_config_gets_the_mcp_audit_values_kdl_gets() {
+        let kdl = mcp_auth_config(&mcp_audit_route("hash"));
+        let config = Config::from_kdl(&kdl).expect("parses");
+        config.validate().expect("the KDL config is valid");
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["routes"][0]["mcp"]["audit"]["arguments"], "hash");
+        let loaded = Config::from_json(&value.to_string()).expect("loads");
+        loaded.validate().expect("the same config as JSON is valid");
+        assert_eq!(
+            loaded.routes[0].mcp.as_ref().unwrap().audit.arguments,
+            crate::agentic::McpAuditArguments::Hash
+        );
+
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]["audit"]["arguments"] = "full".into();
+        let err = Config::from_json(&bad.to_string())
+            .map(|_| ())
+            .expect_err("an unknown value must be refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("full"), "{err}");
+
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]["audit"] = serde_json::json!({"argument": "hash"});
+        let err = Config::from_json(&bad.to_string())
+            .map(|_| ())
+            .expect_err("an unknown setting must be refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("argument"), "{err}");
+
+        // Left out, nothing is recorded of the arguments.
+        let mut plain = value;
+        plain["routes"][0]["mcp"]
+            .as_object_mut()
+            .unwrap()
+            .remove("audit");
+        let loaded = Config::from_json(&plain.to_string()).expect("loads");
+        assert_eq!(
+            loaded.routes[0].mcp.as_ref().unwrap().audit.arguments,
+            crate::agentic::McpAuditArguments::None
+        );
+    }
+
+    /// Asking for argument digests with nothing to write them to is
+    /// reported, not refused.
+    #[test]
+    fn mcp_audit_arguments_without_an_audit_log_are_reported() {
+        let config = Config::from_kdl(&mcp_auth_config(&mcp_audit_route("size"))).unwrap();
+        let warnings = mcp_audit_warnings(&config);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains("no audit log"), "{warnings:#?}");
+
+        let with_log = |extra: &str| {
+            format!(
+                "{}\nobservability {{ logging {{ audit-log {{ file \"/tmp/a.log\"\n{extra} }} }} }}",
+                mcp_auth_config(&mcp_audit_route("size"))
+            )
+        };
+        let config = Config::from_kdl(&with_log("")).unwrap();
+        assert!(mcp_audit_warnings(&config).is_empty());
+
+        let config = Config::from_kdl(&with_log("log-mcp-calls #false")).unwrap();
+        let warnings = mcp_audit_warnings(&config);
+        assert!(
+            warnings[0].contains("log-mcp-calls #false"),
+            "{warnings:#?}"
+        );
+
+        let config = Config::from_kdl(&mcp_auth_config(&mcp_audit_route("none"))).unwrap();
+        assert!(mcp_audit_warnings(&config).is_empty());
     }
 
     /// One resource identifier names one route, compared canonically.

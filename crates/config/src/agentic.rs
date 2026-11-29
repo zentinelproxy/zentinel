@@ -109,6 +109,80 @@ pub struct McpConfig {
     /// to every caller with a valid token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<McpAuthorization>,
+    /// What the audit record of a call says about its arguments.
+    ///
+    /// Every `tools/call`, `resources/read` and `prompts/get` on an MCP route
+    /// is written to the audit log (when one is configured) without its
+    /// arguments or result. This only adds a size or a digest of the
+    /// arguments; the arguments themselves are never written.
+    #[serde(default, skip_serializing_if = "McpAudit::is_default")]
+    pub audit: McpAudit,
+}
+
+/// The `audit` block of an `mcp` route.
+///
+/// Unknown fields are refused, so a misspelt setting in a JSON or TOML
+/// configuration is an error rather than an audit trail that quietly records
+/// less than the operator asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAudit {
+    /// What the record says about a call's arguments.
+    #[serde(default)]
+    pub arguments: McpAuditArguments,
+}
+
+impl McpAudit {
+    /// Whether nothing was configured.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What an MCP audit record says about a call's arguments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpAuditArguments {
+    /// Nothing. The default: arguments carry whatever the model put in them,
+    /// personal data included.
+    #[default]
+    None,
+    /// Their size in bytes, as canonical JSON.
+    Size,
+    /// Their size and the SHA-256 of their canonical JSON (keys sorted, no
+    /// whitespace). Lets two records be compared for the same arguments; it
+    /// does not hide arguments that are easy to guess.
+    Hash,
+}
+
+impl McpAuditArguments {
+    /// Every value, as written in a configuration.
+    pub const VALUES: &'static [&'static str] = &["none", "size", "hash"];
+
+    /// The value as written in a configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Size => "size",
+            Self::Hash => "hash",
+        }
+    }
+}
+
+impl std::str::FromStr for McpAuditArguments {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "none" => Ok(Self::None),
+            "size" => Ok(Self::Size),
+            "hash" => Ok(Self::Hash),
+            other => Err(format!(
+                "Unknown mcp audit arguments '{other}'. Valid values: {}",
+                Self::VALUES.join(", ")
+            )),
+        }
+    }
 }
 
 /// JWT signature algorithms the proxy can verify, in the order they are
@@ -430,6 +504,7 @@ impl Default for McpConfig {
             upstreams: Vec::new(),
             session_key: None,
             authorization: None,
+            audit: McpAudit::default(),
         }
     }
 }
