@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use zentinel_agent_protocol::v2::server::{AgentHandlerV2, GrpcAgentServerV2};
@@ -29,23 +29,14 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::{AgentCapabilities, HandshakeRequest, HandshakeResponse};
 use zentinel_agent_protocol::{AgentResponse, EventType, HeaderOp, RequestHeadersEvent};
 
+mod support;
+use support::{listen_local, start_proxy, unused_ports};
+
 /// The header a working agent sets, echoed by the backend.
 const AGENT_HEADER: &str = "x-agent-said";
 
-/// Free ports from a fixed range, clear of the other integration tests.
-fn free_ports<const N: usize>(range: std::ops::Range<u16>) -> [u16; N] {
-    let free: Vec<u16> = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .take(N)
-        .collect();
-    free.try_into()
-        .unwrap_or_else(|_| panic!("{N} free ports in {range:?}"))
-}
-
 /// A backend that answers `agent=<value of AGENT_HEADER>`.
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -241,15 +232,6 @@ impl Drop for AgentProcess {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// The agents, by name, and their transports.
 fn agents(dir: &Path, grpc: [SocketAddr; 2]) -> [(&'static str, Transport, Behaviour); 4] {
     [
@@ -374,7 +356,12 @@ fn assert_failure_modes(port: u16, agents: &[(&'static str, Transport, Behaviour
 #[test]
 fn a_silent_agent_does_not_hold_startup_and_is_used_once_it_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let [port, backend, grpc_mute, grpc_hanging] = free_ports::<4>(19740..19770);
+    // The gRPC agents bind their ports themselves, and again when they are
+    // replaced below, so these are only picked here; `bind_tcp` waits for
+    // them to be free.
+    let grpc = unused_ports(2);
+    let (grpc_mute, grpc_hanging) = (grpc[0], grpc[1]);
+    let (backend_listener, backend) = listen_local();
     let agents = agents(
         dir.path(),
         [
@@ -382,24 +369,19 @@ fn a_silent_agent_does_not_hold_startup_and_is_used_once_it_answers() {
             ([127, 0, 0, 1], grpc_hanging).into(),
         ],
     );
-    spawn_backend(backend);
+    spawn_backend(backend_listener);
     let silent: Vec<AgentProcess> = agents
         .iter()
         .map(|(name, transport, behaviour)| AgentProcess::start(name, transport, *behaviour))
         .collect();
 
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(port, backend, &agents, false)).unwrap();
     let started = Instant::now();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let (mut proxy, ports) = start_proxy(dir.path(), 1, |ports| {
+        config(ports[0], backend, &agents, false)
+    });
+    let port = ports[0];
+    // Where the proxy's config was written, for the reload to rewrite.
+    let path = dir.path().join("zentinel.kdl");
 
     // Serving within a few seconds: the connect timeout is one second, and
     // every agent and connection is tried at once. Before, the listener did
@@ -422,7 +404,7 @@ fn a_silent_agent_does_not_hold_startup_and_is_used_once_it_answers() {
     let reload = Instant::now();
     let status = Command::new("kill")
         .arg("-HUP")
-        .arg(proxy.0.id().to_string())
+        .arg(proxy.child().id().to_string())
         .status()
         .unwrap();
     assert!(status.success());

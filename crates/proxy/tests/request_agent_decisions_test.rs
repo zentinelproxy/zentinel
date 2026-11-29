@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +23,9 @@ use zentinel_agent_protocol::{
     AgentResponse, Decision, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 /// In every backend body; never in anything the proxy or the agent sends.
 const MARKER: &str = "UPSTREAM-MARKER-595";
 /// A challenge parameter the agent sends that must not reach the client.
@@ -32,21 +34,9 @@ const PAGE: &str = "<html>CHALLENGE-PAGE-595</html>";
 const REALM: &str = "Basic realm=\"zentinel-test\"";
 const TARGET: &str = "https://login.example.test/start?next=%2F";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 with [`MARKER`] to everything, recording each
 /// request's line and body (read whole by its Content-Length) in `seen`.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -83,15 +73,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[derive(Debug)]
@@ -208,7 +189,7 @@ impl AgentHandlerV2 for Decider {
 struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -221,7 +202,7 @@ impl Setup {
     }
 }
 
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("decider.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -235,11 +216,13 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -285,24 +268,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
 
     let setup = Setup {
         port,
@@ -383,7 +353,7 @@ fn check_challenges_and_redirects(setup: &Setup, phase: &str, send: impl Fn(&str
 /// contacted: the backend never sees it.
 #[test]
 fn request_header_challenges_and_redirects_are_not_proxied() {
-    let setup = setup(19610..19616);
+    let setup = setup();
     let port = setup.port;
     check_challenges_and_redirects(&setup, "request headers", |what| {
         request(port, "GET", &format!("/x/{what}"), "")
@@ -398,7 +368,7 @@ fn request_header_challenges_and_redirects_are_not_proxied() {
 /// backend, and the client gets the same answers as on request headers.
 #[test]
 fn request_body_challenges_and_redirects_are_not_proxied() {
-    let setup = setup(19616..19622);
+    let setup = setup();
     let port = setup.port;
     check_challenges_and_redirects(&setup, "request body", |what| {
         request(port, "POST", "/upload", &format!("{{\"do\":\"{what}\"}}"))

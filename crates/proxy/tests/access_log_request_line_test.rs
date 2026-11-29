@@ -12,16 +12,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An HTTP/1.1 backend answering 200 `ok` to every request.
 fn http1_backend(listener: TcpListener) {
@@ -101,40 +95,28 @@ fn h2c_get(port: u16, target: &str) -> Result<u16, String> {
         })
 }
 
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Proxy {
     http: u16,
     h2c: u16,
     access_log: PathBuf,
-    _child: KillOnDrop,
+    _child: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
 /// A proxy whose access log is in `format` (`json` or `combined`).
-fn start_proxy(format: &str) -> Proxy {
-    start_proxy_with(format, "")
+fn run_proxy(format: &str) -> Proxy {
+    run_proxy_with(format, "")
 }
 
-/// As `start_proxy`, with `access_log_extra` added to the `access-log` block.
-fn start_proxy_with(format: &str, access_log_extra: &str) -> Proxy {
-    let backend_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = backend_listener.local_addr().unwrap().port();
+/// As `run_proxy`, with `access_log_extra` added to the `access-log` block.
+fn run_proxy_with(format: &str, access_log_extra: &str) -> Proxy {
+    let (backend_listener, backend) = listen_local();
     http1_backend(backend_listener);
-    let (http, h2c) = (free_port(), free_port());
 
     let dir = tempfile::tempdir().unwrap();
     let access_log = dir.path().join("access.log");
-    let config = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &config,
+    let (child, ports) = start_proxy(dir.path(), 2, |ports| {
+        let (http, h2c) = (ports[0], ports[1]);
         format!(
             r#"
 system {{ worker-threads 1 }}
@@ -173,32 +155,11 @@ observability {{
 }}
 "#,
             access = access_log.display(),
-        ),
-    )
-    .unwrap();
-
-    let child = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for port in [http, h2c] {
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "the proxy never started listening on {port}"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+        )
+    });
     Proxy {
-        http,
-        h2c,
+        http: ports[0],
+        h2c: ports[1],
         access_log,
         _child: child,
         _dir: dir,
@@ -244,7 +205,7 @@ fn request_line(lines: &[String], needle: &str) -> String {
 
 #[test]
 fn json_access_log_records_the_query_string() {
-    let proxy = start_proxy("json");
+    let proxy = run_proxy("json");
     assert_eq!(
         http1_get(proxy.http, "HTTP/1.1", "/search?q=caf%C3%A9&page=2"),
         Some(200)
@@ -266,7 +227,7 @@ fn json_access_log_records_the_query_string() {
 
 #[test]
 fn combined_access_log_records_the_path_and_query_in_the_request_line() {
-    let proxy = start_proxy("combined");
+    let proxy = run_proxy("combined");
     assert_eq!(
         http1_get(proxy.http, "HTTP/1.1", "/search?q=a.example&page=2"),
         Some(200)
@@ -283,7 +244,7 @@ fn combined_access_log_records_the_path_and_query_in_the_request_line() {
 
 #[test]
 fn combined_access_log_records_an_http_1_0_request_as_http_1_0() {
-    let proxy = start_proxy("combined");
+    let proxy = run_proxy("combined");
     assert_eq!(http1_get(proxy.http, "HTTP/1.0", "/one-zero"), Some(200));
 
     let lines = access_log_lines(&proxy.access_log, 1);
@@ -296,7 +257,7 @@ fn combined_access_log_records_an_http_1_0_request_as_http_1_0() {
 
 #[test]
 fn combined_access_log_records_an_http_2_request_as_http_2() {
-    let proxy = start_proxy("combined");
+    let proxy = run_proxy("combined");
     assert_eq!(h2c_get(proxy.h2c, "/two?x=1"), Ok(200));
 
     let lines = access_log_lines(&proxy.access_log, 1);
@@ -309,7 +270,7 @@ fn combined_access_log_records_an_http_2_request_as_http_2() {
 
 #[test]
 fn json_access_log_leaves_out_the_query_when_the_field_is_off() {
-    let proxy = start_proxy_with("json", "fields { query #false }");
+    let proxy = run_proxy_with("json", "fields { query #false }");
     assert_eq!(
         http1_get(proxy.http, "HTTP/1.1", "/search?q=a.example&page=2"),
         Some(200)
@@ -328,7 +289,7 @@ fn json_access_log_leaves_out_the_query_when_the_field_is_off() {
 
 #[test]
 fn combined_access_log_leaves_out_the_query_when_the_field_is_off() {
-    let proxy = start_proxy_with("combined", "fields { query #false }");
+    let proxy = run_proxy_with("combined", "fields { query #false }");
     assert_eq!(
         http1_get(proxy.http, "HTTP/1.1", "/search?q=a.example&page=2"),
         Some(200)

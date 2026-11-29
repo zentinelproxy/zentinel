@@ -9,7 +9,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,22 +19,13 @@ use zentinel_agent_protocol::{
     AgentResponse, BodyMutation, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MARKER: &str = "UPSTREAM-MARKER-REPLACE";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 with [`MARKER`], recording each body it gets.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -97,15 +87,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Status and raw response of a request with `body`.
@@ -208,12 +189,12 @@ impl AgentHandlerV2 for Redactor {
 struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("redactor.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -227,11 +208,13 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (backend_listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(backend_listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -270,24 +253,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -314,7 +284,7 @@ observability {{
 /// The upstream gets the replacement's bytes, exactly.
 #[test]
 fn a_replaced_chunk_reaches_the_upstream_as_its_bytes() {
-    let setup = setup(20300..20306);
+    let setup = setup();
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"token\":\"secret\"}");
     assert_eq!(status, 200, "{raw}");
     let seen = setup.seen.lock().unwrap().clone();
@@ -329,7 +299,7 @@ fn a_replaced_chunk_reaches_the_upstream_as_its_bytes() {
 /// original chunk: with a `closed` filter the request gets 503.
 #[test]
 fn a_replacement_that_is_not_base64_fails_closed() {
-    let setup = setup(20306..20312);
+    let setup = setup();
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"token\":\"garble\"}");
     assert_eq!(status, 503, "{raw}");
     let seen = setup.seen.lock().unwrap().clone();
@@ -342,7 +312,7 @@ fn a_replacement_that_is_not_base64_fails_closed() {
 /// request gets 503 and the upstream gets no body (#842).
 #[test]
 fn a_replacement_of_another_length_fails_closed_when_the_length_was_declared() {
-    let setup = setup(20312..20318);
+    let setup = setup();
     let (status, raw) = send(setup.port, "POST", "/upload", "{\"word\":\"lengthen\"}");
     assert_eq!(status, 503, "{raw}");
     let seen = setup.seen.lock().unwrap().clone();
@@ -352,7 +322,7 @@ fn a_replacement_of_another_length_fails_closed_when_the_length_was_declared() {
 /// A chunked body declares no length, so a longer replacement is sent whole.
 #[test]
 fn a_replacement_of_another_length_reaches_the_upstream_of_a_chunked_body() {
-    let setup = setup(20318..20324);
+    let setup = setup();
     let (status, raw) = send_chunked(setup.port, "/upload", "{\"word\":\"lengthen\"}");
     assert_eq!(status, 200, "{raw}");
     let seen = setup.seen.lock().unwrap().clone();

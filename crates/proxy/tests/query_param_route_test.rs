@@ -9,13 +9,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Bind a free port chosen by the OS, keeping the listener bound.
-fn bind_any() -> TcpListener {
-    TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port")
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// A backend answering every request with `<name> <request target>`.
 fn backend(listener: TcpListener, name: &'static str) -> u16 {
@@ -73,14 +70,10 @@ fn get(port: u16, target: &str) -> (u16, String) {
 }
 
 /// The proxy process, and the directory holding its config (kept alive).
-struct Proxy(Child, #[allow(dead_code)] tempfile::TempDir);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+struct Proxy(
+    #[allow(dead_code)] ProxyProcess,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 
 /// Poll until `cond` holds, for up to 30 s.
 fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
@@ -100,16 +93,13 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 /// without a value. Both are more specific than the catch-all, which sends
 /// everything else to the `default` backend.
 fn start() -> (u16, Proxy) {
-    let queried = bind_any();
-    let default = bind_any();
-    let queried = backend(queried, "queried");
-    let default = backend(default, "default");
+    let queried = backend(listen_local().0, "queried");
+    let default = backend(listen_local().0, "default");
 
-    // The proxy's own port: released just before it binds it.
-    let port = bind_any().local_addr().unwrap().port();
-
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 1 }}
 listeners {{
     listener "http" {{ address "127.0.0.1:{port}"; protocol "http"; }}
@@ -149,21 +139,13 @@ observability {{
     metrics {{ enabled #false; }}
 }}
 "#
-    );
+        )
+    };
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        dir,
-    );
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
+    let proxy = Proxy(proxy, dir);
     wait_for("the proxy to serve", || {
         TcpStream::connect(("127.0.0.1", port)).is_ok() && get(port, "/ready").0 == 200
     });

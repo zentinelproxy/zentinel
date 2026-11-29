@@ -13,26 +13,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Two free ports from a small fixed range, so the test stays clear of
-/// ports other local services are likely to use. Each test has its own
-/// range: tests in this file run in parallel.
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 to everything, after three seconds for `/…/slow`.
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -55,15 +39,6 @@ fn spawn_backend(port: u16) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 struct Response {
@@ -142,27 +117,6 @@ const RATE_LIMIT: &str = r#"
         }
 "#;
 
-/// Run the proxy with `config` and wait until it listens on `port`.
-fn start_proxy(dir: &std::path::Path, port: u16, config: &str) -> Proxy {
-    let path = dir.join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    proxy
-}
-
 fn limits_config(port: u16, backend: u16) -> String {
     format!(
         r#"
@@ -229,9 +183,10 @@ fn rate_limited(port: u16, path: &str) -> Response {
 #[test]
 fn a_routes_pages_apply_to_the_proxys_own_refusals() {
     let dir = tempfile::tempdir().unwrap();
-    let (port, backend) = free_ports(19550..19555);
-    spawn_backend(backend);
-    let _proxy = start_proxy(dir.path(), port, &limits_config(port, backend));
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
+    let (_proxy, ports) = start_proxy(dir.path(), 1, |ports| limits_config(ports[0], backend));
+    let port = ports[0];
 
     // 503 over max-in-flight-requests, while a slow request holds the slot.
     let slow = std::thread::spawn(move || request(port, "GET", "/paged/slow", "", ""));
@@ -303,6 +258,9 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy};
+
 /// Blocks by path on request headers and by content on request bodies,
 /// with or without a body of its own. Its bodies are text no one else
 /// sends, so a response carrying one proves the agent was consulted.
@@ -362,10 +320,12 @@ fn an_agents_own_body_wins_over_the_page_and_a_bare_block_gets_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(19555..19560);
-    spawn_backend(backend);
-    let config = format!(
-        r#"
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -418,9 +378,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let _proxy = start_proxy(dir.path(), port, &config);
+            socket = socket.display()
+        )
+    };
+    let (_proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
 
     // The agent is consulted and lets other requests through.
     let mut allowed = request(port, "GET", "/paged/fine", "", "");

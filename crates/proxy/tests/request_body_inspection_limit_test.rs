@@ -22,7 +22,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +32,9 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 /// The `max-inspection-bytes` the proxy runs with.
 const LIMIT: usize = 1024;
 
@@ -42,15 +44,6 @@ type Events = Arc<Mutex<Vec<(usize, bool)>>>;
 
 /// What the backend got: the request line and the body.
 type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
-
-/// A free port on the loopback interface, picked by the OS.
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// A backend answering 200 to everything, recording each request's body.
 fn spawn_backend(listener: TcpListener, requests: Requests) {
@@ -153,15 +146,6 @@ impl AgentHandlerV2 for Recorder {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// How a request body is framed.
 enum Framing<'a> {
     /// One `Content-Length` body.
@@ -220,7 +204,7 @@ struct Setup {
     closed: Events,
     /// What the agent of the `/open` route (failure mode `open`) was sent.
     open: Events,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -251,15 +235,14 @@ fn setup(limit: usize) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // The backend's listener is handed over still open; the proxy's port is
-    // picked just before the proxy binds it.
-    let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend.local_addr().unwrap().port();
+    // The backend's listener is handed over still open.
+    let (backend, backend_port) = listen_local();
     let requests: Requests = Arc::default();
     spawn_backend(backend, requests.clone());
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -318,25 +301,12 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        closed = sockets[0].display(),
-        open = sockets[1].display(),
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            closed = sockets[0].display(),
+            open = sockets[1].display(),
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agents are connected and consulted. Under a limit, each
     // has been sent the body of a small request. Under a limit of 0 no body
     // is small enough to be sent, so the closed agent is consulted on the

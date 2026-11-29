@@ -26,9 +26,9 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ use zentinel_agent_protocol::v2::server::AgentHandlerV2;
 use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestHeadersEvent};
+
+mod support;
+use support::{listen_local, start_proxy_with, unused_ports};
 
 /// The waf and zentinelsec releases `bundle install` asks for, and
 /// zentinelsec's gRPC port, as the embedded lock pins them.
@@ -103,8 +106,7 @@ fn tarball(binary: &str, content: &[u8]) -> Vec<u8> {
 
 /// Serve `files` (path -> body) over HTTP on a free loopback port.
 fn serve(files: HashMap<String, Vec<u8>>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = listen_local();
     let files = Arc::new(files);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -191,15 +193,6 @@ fn exec_start(unit: &str) -> Vec<String> {
     line.split(' ').map(str::to_string).collect()
 }
 
-struct Killed(Child);
-
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Blocker;
 
 #[async_trait::async_trait]
@@ -226,14 +219,6 @@ fn get_status(port: u16) -> Option<u16> {
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     response.split_whitespace().nth(1)?.parse().ok()
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[test]
@@ -351,10 +336,9 @@ fn bundle_install_wires_agents_the_way_they_are_started() {
     );
 
     // A proxy config using the generated KDL is valid...
-    let (listen, backend) = (free_port(), free_port());
-    let config = tmp.path().join("zentinel.kdl");
-    std::fs::write(
-        &config,
+    // Nothing listens on the backend: the agent refuses every request.
+    let backend = unused_ports(1)[0];
+    let config_text = |listen: u16| {
         format!(
             r#"include "{kdl}"
 system {{ worker-threads 1 }}
@@ -371,9 +355,10 @@ routes {{
 observability {{ metrics {{ enabled #false }} }}
 "#,
             kdl = kdl_path.display()
-        ),
-    )
-    .unwrap();
+        )
+    };
+    let config = tmp.path().join("zentinel.kdl");
+    std::fs::write(&config, config_text(unused_ports(1)[0])).unwrap();
     let out = zentinel(
         &["test", "-c", config.to_str().unwrap()],
         &home,
@@ -393,16 +378,16 @@ observability {{ metrics {{ enabled #false }} }}
         assert!(Instant::now() < deadline, "stand-in agent never listened");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _proxy = Killed(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&config)
-            .env_remove("ZENTINEL_CONFIG")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
+    // Writes the config again, at the same path, for the ports it picks.
+    let (_proxy, ports) = start_proxy_with(
+        tmp.path(),
+        1,
+        |ports| config_text(ports[0]),
+        |command| {
+            command.env_remove("ZENTINEL_CONFIG");
+        },
     );
+    let listen = ports[0];
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if get_status(listen) == Some(403) {

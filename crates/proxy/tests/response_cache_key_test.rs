@@ -9,10 +9,12 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// A request as the upstream received it: method and `Host` header.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
@@ -26,8 +28,7 @@ struct Backend {
 
 impl Backend {
     fn start(name: &'static str) -> Backend {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (listener, port) = listen_local();
         let seen: Seen = Arc::default();
         let recorded = Arc::clone(&seen);
         std::thread::spawn(move || {
@@ -104,27 +105,19 @@ impl Backend {
 }
 
 /// The proxy process, and the directory holding its config (kept alive).
-struct Proxy(Child, #[allow(dead_code)] tempfile::TempDir);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
+struct Proxy(
+    #[allow(dead_code)] ProxyProcess,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 
 /// Start the proxy with `routes` (KDL for the body of the `routes` block) and
 /// `upstreams` (KDL for the body of the `upstreams` block).
 fn start(upstreams: &str, routes: &str) -> (u16, Proxy) {
-    let port = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -142,25 +135,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        dir,
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    (port, proxy)
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    (ports[0], Proxy(proxy, dir))
 }
 
 /// A route that caches successful responses, sending everything to `upstream`.

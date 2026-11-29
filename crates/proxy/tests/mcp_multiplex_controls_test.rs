@@ -13,7 +13,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,17 +24,12 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
-fn free_port(range: std::ops::Range<u16>) -> u16 {
-    range
-        .clone()
-        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .unwrap_or_else(|| panic!("a free port in {range:?}"))
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An MCP server stub: answers `initialize` with a session, any other request
 /// with a result, and records every request body it is sent.
-fn spawn_mcp_server(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_mcp_server(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -93,15 +87,6 @@ fn spawn_mcp_server(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// The body of a `tools/call` for `tool` with `argument`.
@@ -208,15 +193,15 @@ struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
     other_seen: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
 /// A route fronting two MCP servers under the prefixes `a` and `b` (a route
 /// with one is a plain MCP route), with `filters`, and the `Inspector` agent.
-fn setup(ports: std::ops::Range<u16>, filters: &str, filter_blocks: &str) -> Setup {
-    setup_with(ports, filters, filter_blocks, Some(Box::new(Inspector)), "")
+fn setup(filters: &str, filter_blocks: &str) -> Setup {
+    setup_with(filters, filter_blocks, Some(Box::new(Inspector)), "")
 }
 
 /// As [`setup`], with `agent` behind the `inspector` agent (none: nothing
@@ -224,7 +209,6 @@ fn setup(ports: std::ops::Range<u16>, filters: &str, filter_blocks: &str) -> Set
 /// header lines. Without an agent there is no warm-up. What the warm-up sent
 /// the MCP servers is forgotten.
 fn setup_with(
-    ports: std::ops::Range<u16>,
     filters: &str,
     filter_blocks: &str,
     agent: Option<Box<dyn AgentHandlerV2>>,
@@ -246,15 +230,16 @@ fn setup_with(
         }
     }
 
-    let port = free_port(ports.clone());
-    let mcp_port = free_port(port + 1..ports.end);
-    let other_port = free_port(mcp_port + 1..ports.end);
+    let (mcp_listener, mcp_port) = listen_local();
+    let (other_listener, other_port) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let other_seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_mcp_server(mcp_port, seen.clone());
-    spawn_mcp_server(other_port, other_seen.clone());
-    let config = format!(
-        r#"
+    spawn_mcp_server(mcp_listener, seen.clone());
+    spawn_mcp_server(other_listener, other_seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -299,24 +284,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // The agent connects in the background: wait until a call goes through.
     let deadline = Instant::now() + Duration::from_secs(10);
     if warm {
@@ -355,7 +327,7 @@ const INSPECTOR: &str = r#"filter "inspector" {
 /// name the server knows.
 #[test]
 fn a_body_agent_inspects_a_multiplexed_tool_call() {
-    let setup = setup(20400..20420, "\"inspector\"", INSPECTOR);
+    let setup = setup("\"inspector\"", INSPECTOR);
     let (status, raw) = call_tool(setup.port, "a.search", "please block-me now");
     assert_eq!(status, 403, "{raw}");
     let seen = setup.seen.lock().unwrap().clone();
@@ -383,7 +355,7 @@ fn a_per_tool_rate_limit_applies_to_a_multiplexed_tool_call() {
         max-rps 1
         burst 1
     }"#;
-    let setup = setup(20420..20440, "\"per-tool\"", limit);
+    let setup = setup("\"per-tool\"", limit);
     // `setup` spent the warm-up tool's budget; this tool has its own.
     let (first, raw) = call_tool(setup.port, "a.expensive", "one");
     assert_eq!(first, 200, "{raw}");
@@ -415,7 +387,6 @@ impl Setup {
 fn a_header_agent_decides_before_the_multiplexing_route_answers() {
     let calls = Arc::new(AtomicUsize::new(0));
     let setup = setup_with(
-        20440..20460,
         "\"inspector\"",
         INSPECTOR,
         Some(Box::new(Auth {
@@ -502,7 +473,7 @@ fn a_header_agent_decides_before_the_multiplexing_route_answers() {
 /// gateway would otherwise answer itself, and no MCP server is asked.
 #[test]
 fn a_dead_fail_closed_agent_refuses_multiplexed_requests() {
-    let setup = setup_with(20460..20480, "\"inspector\"", INSPECTOR, None, "");
+    let setup = setup_with("\"inspector\"", INSPECTOR, None, "");
     for body in [
         rpc("initialize"),
         rpc("tools/list"),

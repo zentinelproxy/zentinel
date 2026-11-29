@@ -12,8 +12,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +22,9 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestBodyChunkEvent};
 
+mod support;
+use support::{start_proxy, ProxyProcess};
+
 const BREAKER_OPENED_LOG: &str = "Circuit breaker opened";
 /// How often Pingora tries a request with an idempotent method whose connection
 /// to the target is dropped without an answer, each try counting as a failure
@@ -31,14 +33,6 @@ const ATTEMPTS_PER_FAILED_REQUEST: usize = 16;
 /// Logged when a half-open period starts over because its trials never came
 /// back. A trial slot that is given back makes this unnecessary.
 const PERIOD_RESTARTED_LOG: &str = "half-open trials did not finish in time";
-
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// A backend answering 200 to everything, except a body containing
 /// `drop-connection`, for which it closes the connection without answering:
@@ -145,42 +139,22 @@ impl AgentHandlerV2 for Refuser {
 }
 
 struct Proxy {
-    child: Child,
+    process: ProxyProcess,
     port: u16,
-    log: PathBuf,
 }
 
 impl Proxy {
-    fn start(dir: &Path, port: u16, config: &str) -> Proxy {
-        let path = dir.join("zentinel.kdl");
-        std::fs::write(&path, config).unwrap();
-        let log = dir.join("zentinel.log");
-        let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
-        let proxy = Proxy { child, port, log };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(100));
+    /// Starts the proxy with `config(port)`.
+    fn start(dir: &Path, config: impl Fn(u16) -> String) -> Proxy {
+        let (process, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+        Proxy {
+            process,
+            port: ports[0],
         }
-        proxy
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.process.output()
     }
 }
 
@@ -343,17 +317,14 @@ observability {{
 fn clients_that_go_away_do_not_open_the_breaker() {
     let dir = tempfile::tempdir().unwrap();
     let backend = spawn_backend();
-    let port = free_port();
-    let proxy = Proxy::start(
-        dir.path(),
-        port,
-        &config(
+    let proxy = Proxy::start(dir.path(), |port| {
+        config(
             port,
             backend.port,
             "failure-threshold 2\nsuccess-threshold 1\ntimeout-seconds 300",
             None,
-        ),
-    );
+        )
+    });
 
     let mut waits = 0;
     for i in 1..=8 {
@@ -418,20 +389,17 @@ fn trials_refused_by_an_agent_do_not_keep_the_breaker_half_open() {
     }
 
     let backend = spawn_backend();
-    let port = free_port();
     // One failure opens the breaker; it is half-open three seconds later,
     // and one success closes it again. One trial slot.
-    let proxy = Proxy::start(
-        dir.path(),
-        port,
-        &config(
+    let proxy = Proxy::start(dir.path(), |port| {
+        config(
             port,
             backend.port,
             "failure-threshold 1\nsuccess-threshold 1\ntimeout-seconds 3\n\
              half-open-max-requests 1",
             Some(&socket),
-        ),
-    );
+        )
+    });
 
     // Wait until the agent is connected and consulted.
     post_until(
@@ -500,11 +468,8 @@ fn trials_refused_by_an_agent_do_not_keep_the_breaker_half_open() {
 fn a_failed_attempt_is_counted_once() {
     let dir = tempfile::tempdir().unwrap();
     let backend = spawn_backend();
-    let port = free_port();
-    let proxy = Proxy::start(
-        dir.path(),
-        port,
-        &config(
+    let proxy = Proxy::start(dir.path(), |port| {
+        config(
             port,
             backend.port,
             &format!(
@@ -512,8 +477,8 @@ fn a_failed_attempt_is_counted_once() {
                 ATTEMPTS_PER_FAILED_REQUEST + 1
             ),
             None,
-        ),
-    );
+        )
+    });
 
     let (status, _) = put(proxy.port, "{\"payload\":\"drop-connection\"}");
     assert!(status >= 500, "a dropped connection answered {status}");

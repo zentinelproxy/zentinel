@@ -19,7 +19,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +33,9 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestCompleteEvent, RequestHeadersEvent,
     ResponseBodyChunkEvent, ResponseHeadersEvent, WebSocketFrameEvent,
 };
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// In every upstream response body, so the response body is not empty.
 const MARKER: &str = "UPSTREAM-MARKER-CORRELATION";
@@ -112,21 +114,8 @@ impl AgentHandlerV2 for Recorder {
     }
 }
 
-/// `n` free ports from a small fixed range, so the test stays clear of
-/// ports other local services are likely to use.
-fn free_ports(range: std::ops::Range<u16>, n: usize) -> Vec<u16> {
-    let ports: Vec<u16> = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .take(n)
-        .collect();
-    assert_eq!(ports.len(), n, "{n} free ports in {range:?}");
-    ports
-}
-
 /// A backend that reads the request, and answers 200 with [`MARKER`].
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -155,11 +144,12 @@ fn spawn_backend(port: u16) {
     });
 }
 
-/// A WebSocket backend that echoes every text frame.
-async fn spawn_echo_backend(port: u16) {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+/// A WebSocket backend that echoes every text frame; its port.
+async fn spawn_echo_backend() -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -174,21 +164,13 @@ async fn spawn_echo_backend(port: u16) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+    port
 }
 
 struct Setup {
     port: u16,
     seen: Log,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -278,7 +260,7 @@ fn one_id(events: &[Seen], stages: &[&str]) -> String {
     first
 }
 
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("recorder.sock");
     let seen: Log = Arc::new(Mutex::new(Vec::new()));
@@ -297,15 +279,16 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let ports = free_ports(ports, 3);
-    let (port, backend, ws_backend) = (ports[0], ports[1], ports[2]);
-    spawn_backend(backend);
-    rt.block_on(spawn_echo_backend(ws_backend));
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
+    let ws_backend = rt.block_on(spawn_echo_backend());
     // The same agent twice: `/buffer` gets the request body whole, `/stream`
     // a chunk at a time. `/ws` is inspected by a third that subscribes to no
     // body: an agent that does would have the upgrade response chunked.
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -383,24 +366,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until each agent is connected and consulted: a request before
     // that goes through unconsulted (the agents fail open).
     for route in ["/buffer/probe", "/stream/probe"] {
@@ -465,7 +435,7 @@ fn assert_generated_uuid(id: &str, client_value: &str) {
 /// notification that it is complete -- carries one ID.
 #[test]
 fn every_agent_call_of_a_buffered_request_carries_the_same_id() {
-    let setup = setup(43000..43100);
+    let setup = setup();
     let (_, events) = full_request(&setup, "/buffer/a", &[("X-Request-Id", "client-id-1")]);
     let id = one_id(&events, &HTTP_STAGES);
     assert_generated_uuid(&id, "client-id-1");
@@ -474,7 +444,7 @@ fn every_agent_call_of_a_buffered_request_carries_the_same_id() {
 /// The same for a request body sent to the agent a chunk at a time.
 #[test]
 fn every_agent_call_of_a_streamed_request_carries_the_same_id() {
-    let setup = setup(43100..43200);
+    let setup = setup();
     let (_, events) = full_request(&setup, "/stream/a", &[("X-Request-Id", "client-id-2")]);
     let id = one_id(&events, &HTTP_STAGES);
     assert_generated_uuid(&id, "client-id-2");
@@ -484,7 +454,7 @@ fn every_agent_call_of_a_streamed_request_carries_the_same_id() {
 /// opened it.
 #[test]
 fn websocket_frames_carry_the_id_of_the_upgrade_request() {
-    let setup = setup(43200..43300);
+    let setup = setup();
 
     // The agent for `/ws` is not probed by `setup`; until it is connected a
     // frame goes through uninspected (it fails open), so try again.
@@ -533,7 +503,7 @@ fn websocket_frames_carry_the_id_of_the_upgrade_request() {
 /// do not get the same ID.
 #[test]
 fn requests_with_the_same_trace_header_get_different_ids() {
-    let setup = setup(43300..43400);
+    let setup = setup();
     for header in ["X-Request-Id", "X-Correlation-Id", "X-Trace-Id"] {
         let (_, first) = full_request(&setup, "/buffer/a", &[(header, "same-value")]);
         let (_, second) = full_request(&setup, "/buffer/b", &[(header, "same-value")]);
@@ -552,7 +522,7 @@ fn requests_with_the_same_trace_header_get_different_ids() {
 /// `X-Correlation-Id` header, and the client in the response's.
 #[test]
 fn trace_id_is_still_sent_in_the_correlation_header() {
-    let setup = setup(43400..43500);
+    let setup = setup();
 
     let (response, events) = full_request(&setup, "/buffer/a", &[("X-Request-Id", "client-id-4")]);
     let headers_event = events

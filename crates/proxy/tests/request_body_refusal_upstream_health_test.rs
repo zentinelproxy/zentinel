@@ -17,8 +17,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,24 +25,15 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestBodyChunkEvent};
 
-const FAILURE_LOG: &str = "Connection failure reported for target";
+mod support;
+use support::{listen_local, start_proxy};
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
+const FAILURE_LOG: &str = "Connection failure reported for target";
 
 /// A backend answering 200 to everything, except a body containing
 /// `drop-connection`, for which it closes the connection without answering:
 /// a genuine upstream failure. Records every body it received.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -111,15 +100,6 @@ impl AgentHandlerV2 for Refuser {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn post(port: u16, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -145,11 +125,8 @@ fn post(port: u16, body: &str) -> (u16, String) {
     (status, body.to_string())
 }
 
-fn failures_logged(log: &PathBuf) -> usize {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .matches(FAILURE_LOG)
-        .count()
+fn failures_logged(log: &str) -> usize {
+    log.matches(FAILURE_LOG).count()
 }
 
 #[test]
@@ -167,11 +144,13 @@ fn refused_bodies_leave_the_upstream_healthy() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(19730..19740);
+    let (listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -223,26 +202,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let log = dir.path().join("zentinel.log");
-    let log_file = std::fs::File::create(&log).unwrap();
-    let _proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
 
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -268,9 +232,9 @@ observability {{
     // Let any accounting spawned off the request path run.
     std::thread::sleep(Duration::from_millis(300));
 
-    let log_text = || std::fs::read_to_string(&log).unwrap_or_default();
+    let log_text = || proxy.output();
     assert_eq!(
-        failures_logged(&log),
+        failures_logged(&proxy.output()),
         0,
         "refused bodies were reported as upstream failures; log:\n{}",
         log_text()
@@ -294,7 +258,7 @@ observability {{
     let (status, _) = post(port, "{\"payload\":\"drop-connection\"}");
     assert!(status >= 500, "a dropped connection answered {status}");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while failures_logged(&log) == 0 {
+    while failures_logged(&proxy.output()) == 0 {
         assert!(
             Instant::now() < deadline,
             "a genuine upstream failure was not reported; log:\n{}",

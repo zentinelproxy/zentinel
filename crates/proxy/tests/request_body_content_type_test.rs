@@ -29,8 +29,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,42 +39,14 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 /// What an agent was sent of request bodies: the data of each event.
 type Events = Arc<Mutex<Vec<String>>>;
 
 /// What the backend got: the request line and the body.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
-
-/// The ports this file hands to the proxies. No other test of the crate takes
-/// ports from this range, and it lies below the range the OS picks its own
-/// from.
-const PROXY_PORTS: std::ops::Range<u16> = 28600..28800;
-
-/// Where the next port of `PROXY_PORTS` is taken from.
-static NEXT_PROXY_PORT: AtomicU16 = AtomicU16::new(0);
-
-/// Held while a port is probed and while a proxy is started. A child process
-/// started while another thread has a probe listener open can inherit it
-/// (sockets are not created close-on-exec in one step on every platform, macOS
-/// among them), and the proxy that inherits it keeps that port in use until it
-/// exits, so the proxy that is meant to listen there never gets it.
-static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
-
-/// A port of `PROXY_PORTS` that nothing listens on. The tests of this file
-/// run side by side, so each takes the next number and checks that it can be
-/// bound, rather than letting the OS pick a port to be given up and bound
-/// again by the proxy, which two tests can both be given.
-fn proxy_port() -> u16 {
-    let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    let size = PROXY_PORTS.end - PROXY_PORTS.start;
-    for _ in 0..size {
-        let port = PROXY_PORTS.start + NEXT_PROXY_PORT.fetch_add(1, Ordering::Relaxed) % size;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port in {PROXY_PORTS:?}");
-}
 
 /// A backend answering 200 to everything, recording each request's body.
 fn spawn_backend(listener: TcpListener, requests: Requests) {
@@ -189,15 +159,6 @@ impl AgentHandlerV2 for Recorder {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// How a request's body is framed.
 #[derive(Clone, Copy)]
 enum Framing {
@@ -265,7 +226,7 @@ struct Setup {
     requests: Requests,
     /// The data of every body event the agent was sent.
     events: Events,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -293,15 +254,14 @@ fn setup(waf: &str) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // The backend's listener is handed over still open; the proxy's port
-    // comes from a range of its own.
-    let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend.local_addr().unwrap().port();
+    // The backend's listener is handed over still open.
+    let (backend, backend_port) = listen_local();
     let requests: Requests = Arc::default();
     spawn_backend(backend, requests.clone());
-    let port = proxy_port();
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -340,27 +300,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display(),
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = {
-        let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+            socket = socket.display(),
         )
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted: it has been sent the
     // body of a request that every allowlist here covers.
     let deadline = Instant::now() + Duration::from_secs(10);

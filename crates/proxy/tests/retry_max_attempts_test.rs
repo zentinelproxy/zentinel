@@ -12,69 +12,17 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod support;
+use support::{listen_local, ProxyProcess};
 
 /// How often the underlying server tries a request in all, whatever the
 /// route says.
 const SERVER_ATTEMPT_LIMIT: usize = 16;
-
-/// The ports of the proxy and of its metrics listener come from this range,
-/// which no other test uses.
-const PORTS: std::ops::Range<u16> = 23460..23520;
-static NEXT_PORT: AtomicU16 = AtomicU16::new(PORTS.start);
-
-/// A port of [`PORTS`] that nothing listens on.
-fn next_port() -> u16 {
-    loop {
-        let port = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
-        assert!(PORTS.contains(&port), "no free port left in {PORTS:?}");
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
-/// How often a proxy is started again, on new ports, when another process
-/// holds one of its ports.
-const START_ATTEMPTS: usize = 3;
-
-/// Why a proxy did not start.
-enum StartFailure {
-    /// Another process holds one of its ports; the log says so.
-    PortTaken(String),
-    /// Anything else.
-    Other(String),
-}
-
-/// Whether `log` shows that the proxy bound its metrics port and started to
-/// serve on its HTTP port. The HTTP listener binds when the service starts,
-/// and logs nothing when it has bound.
-fn listens(log: &str, port: u16, metrics_port: u16) -> bool {
-    let has_line = |parts: &[&str]| {
-        log.lines()
-            .any(|line| parts.iter().all(|part| line.contains(part)))
-    };
-    has_line(&[
-        "Metrics server listening",
-        &format!("127.0.0.1:{metrics_port}"),
-    ]) && has_line(&["HTTP listening on", &format!("127.0.0.1:{port}")])
-        && has_line(&["Starting service"])
-}
-
-/// What the log says when another process holds a port of the proxy.
-fn port_taken(log: &str) -> Option<&'static str> {
-    if log.contains("Failed to bind metrics server") {
-        Some("the metrics port is taken")
-    } else if log.contains("is in use, will try again") {
-        Some("the HTTP port is taken")
-    } else {
-        None
-    }
-}
 
 /// A backend that counts the requests it is sent.
 struct Backend {
@@ -168,100 +116,31 @@ fn serve(listener: TcpListener, mode: Mode) -> Backend {
 }
 
 fn spawn_backend(mode: Mode) -> Backend {
-    serve(TcpListener::bind(("127.0.0.1", 0)).unwrap(), mode)
+    serve(listen_local().0, mode)
 }
 
 struct Proxy {
-    child: Child,
+    process: ProxyProcess,
     port: u16,
     metrics_port: u16,
-    log: PathBuf,
 }
 
 impl Proxy {
-    /// Starts the proxy on two free ports, `make_config` writing its
-    /// configuration for them. If another process takes one of the ports
-    /// between the check and the proxy's bind, the proxy says so in its log;
-    /// it is stopped and started again on new ports.
+    /// Starts the proxy on two fresh ports, its HTTP port and its metrics
+    /// port, `make_config` writing its configuration for them. The helper
+    /// starts it again on new ports when another process holds one.
     fn start(dir: &Path, make_config: impl Fn(u16, u16) -> String) -> Proxy {
-        let mut taken = Vec::new();
-        for attempt in 0..START_ATTEMPTS {
-            let (port, metrics_port) = (next_port(), next_port());
-            let config = make_config(port, metrics_port);
-            match Proxy::spawn(dir, attempt, port, metrics_port, &config) {
-                Ok(proxy) => return proxy,
-                Err(StartFailure::PortTaken(log)) => taken.push(log),
-                Err(StartFailure::Other(why)) => panic!("{why}"),
-            }
-        }
-        panic!(
-            "every start found a port taken by another process; logs:\n{}",
-            taken.join("\n--\n")
-        );
-    }
-
-    /// Starts the proxy and waits until its own log says that it listens on
-    /// both ports: a connection that succeeds could be one to another
-    /// process that holds the port.
-    fn spawn(
-        dir: &Path,
-        attempt: usize,
-        port: u16,
-        metrics_port: u16,
-        config: &str,
-    ) -> Result<Proxy, StartFailure> {
-        let path = dir.join(format!("zentinel-{attempt}.kdl"));
-        std::fs::write(&path, config).unwrap();
-        let log = dir.join(format!("zentinel-{attempt}.log"));
-        let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
-        // Dropping it, on a failure below too, stops this child.
-        let mut proxy = Proxy {
-            child,
-            port,
-            metrics_port,
-            log,
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let log = proxy.log();
-            if let Some(why) = port_taken(&log) {
-                return Err(StartFailure::PortTaken(format!("{why}:\n{log}")));
-            }
-            if let Ok(Some(status)) = proxy.child.try_wait() {
-                return Err(StartFailure::Other(format!(
-                    "the proxy exited ({status}) before it listened; log:\n{log}"
-                )));
-            }
-            if listens(&log, port, metrics_port)
-                && TcpStream::connect(("127.0.0.1", port)).is_ok()
-                && TcpStream::connect(("127.0.0.1", metrics_port)).is_ok()
-            {
-                // Read after the connections: a bind that failed is in the log
-                // by now.
-                let log = proxy.log();
-                return match port_taken(&log) {
-                    Some(why) => Err(StartFailure::PortTaken(format!("{why}:\n{log}"))),
-                    None => Ok(proxy),
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(StartFailure::Other(format!(
-                    "the proxy never listened; log:\n{log}"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let (process, ports) =
+            support::start_proxy(dir, 2, |ports| make_config(ports[0], ports[1]));
+        Proxy {
+            process,
+            port: ports[0],
+            metrics_port: ports[1],
         }
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        self.process.output()
     }
 
     /// Waits for `text` to appear in the log; the log is written by another
@@ -312,13 +191,6 @@ impl Proxy {
             .find_map(|line| line.strip_prefix(series.as_str()))
             .and_then(|value| value.trim().parse::<f64>().ok())
             .map_or(0, |value| value as u64)
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

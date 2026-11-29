@@ -32,9 +32,8 @@
 #![cfg(unix)]
 
 use std::net::TcpListener as StdTcpListener;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -52,6 +51,9 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestHeadersEvent, WebSocketFrameEvent};
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MIB: usize = 1024 * 1024;
 
 /// How long to wait for something that should happen.
@@ -60,48 +62,6 @@ const WAIT: Duration = Duration::from_secs(5);
 /// How many times in a row a test tries to upgrade a connection that the
 /// proxy then keeps, when the proxy ends one right after the 101.
 const UPGRADE_ATTEMPTS: usize = 5;
-
-/// The ports a proxy of this file listens on.
-///
-/// The OS hands out the ports of `:0` binds and of outgoing connections from
-/// its ephemeral range (32768-60999 on Linux, 49152-65535 on macOS), and every
-/// test here binds its backend that way while the others run. A port taken
-/// from that range and released again can be bound by another test's backend
-/// before the proxy binds it. The proxy then cannot listen, the wait for it
-/// to upgrade a connection is answered by that backend instead, and the test
-/// talks to that backend until its own test ends. This range is below both
-/// ephemeral ranges and is not used by another test.
-const PROXY_PORTS: std::ops::Range<u16> = 28000..28200;
-
-/// The next port of `PROXY_PORTS` to try.
-static NEXT_PROXY_PORT: AtomicUsize = AtomicUsize::new(0);
-
-/// Held while a port is probed and while a proxy is spawned, so that no child
-/// is spawned while a probe's listener is open. A child spawned then can
-/// inherit that listener (macOS sets close-on-exec after it creates a socket,
-/// not with it) and would keep the port in use after the probe returned.
-static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
-
-fn probe_or_spawn() -> MutexGuard<'static, ()> {
-    PROBE_OR_SPAWN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A port of `PROXY_PORTS` that nothing listens on. The ports are taken in
-/// turn, so two proxies that are still starting do not get the same one.
-fn free_proxy_port() -> u16 {
-    let len = PROXY_PORTS.len();
-    for _ in 0..len {
-        let next = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
-        let port = PROXY_PORTS.start + (next % len) as u16;
-        let _probing = probe_or_spawn();
-        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port in {PROXY_PORTS:?}");
-}
 
 /// Poll `condition` until it holds or `WAIT` has passed.
 async fn eventually(what: &str, condition: impl Fn() -> bool) {
@@ -325,21 +285,12 @@ impl AgentHandlerV2 for Counter {
 // The proxy
 // ---------------------------------------------------------------------------
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Setup {
     port: u16,
     backend: Arc<Backend>,
     frames: Arc<AtomicUsize>,
     largest: Arc<AtomicUsize>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
@@ -366,13 +317,13 @@ async fn setup() -> Setup {
     });
     eventually("the agent to listen", || socket.exists()).await;
 
-    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    let backend_port = listener.local_addr().unwrap().port();
+    let (listener, backend_port) = listen_local();
     let backend = spawn_backend(listener);
-    let port = free_proxy_port();
 
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -447,22 +398,12 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = {
-        let _spawning = probe_or_spawn();
-        Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+            socket = socket.display()
         )
     };
+    // The helper blocks while it waits for the proxy to listen.
+    let (proxy, ports) = tokio::task::block_in_place(|| start_proxy(dir.path(), 1, config));
+    let port = ports[0];
     wait_until_upgrades_hold(port).await;
     Setup {
         port,
