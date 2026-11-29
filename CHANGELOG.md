@@ -115,6 +115,27 @@ for details.
   notification gets `202` with no body, and a method the gateway does not
   implement gets `404` on a `2026-07-28` request (still `200` with the
   JSON-RPC error on earlier revisions).
+- **MCP session tokens (#877).** The token a route that fronts several MCP
+  servers hands its clients now records the protocol revision each server
+  agreed to. Tokens issued before the upgrade are not read: the servers they
+  name are initialised again on the client's next request, and the client gets
+  a new token. During a rolling upgrade, instances on the previous version
+  likewise re-initialise for tokens the new version issued.
+
+### Fixed
+- MCP routes that front several servers (#877, #878, #879): the gateway sends
+  each server the `MCP-Protocol-Version` it agreed to in `initialize`, on its
+  own calls and on proxied tool calls (it sent `2026-07-28` to every server,
+  which a strict `2025-06-18` server refuses with `400`). A server that speaks
+  only `2026-07-28` is detected with `server/discover` and spoken to without a
+  handshake, with the request metadata in `_meta` and the `Mcp-Method` and
+  `Mcp-Name` headers; tool calls to such a server failed with "upstream is not
+  reachable". A listing opens a session on servers the client holds none
+  with, concurrently, opens a new one when a server answers `400` or `404`, and
+  hands the client the updated token; a server that requires a session left
+  its tools out of a new client's `tools/list`. Merged listings carry
+  `resultType`, `ttlMs: 0` and `cacheScope: "private"`, which `2026-07-28`
+  requires.
 
 ### Added
 - MCP routes that front several servers (#795): the gateway answers

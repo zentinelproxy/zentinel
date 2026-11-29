@@ -66,7 +66,7 @@ fn spawn_mcp_server(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
                     seen.lock().unwrap().push(body);
                     let reply = if initialize {
                         serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
-                            "protocolVersion":"2026-07-28","capabilities":{"tools":{}},
+                            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
                             "serverInfo":{"name":"stub","version":"1"}}})
                     } else {
                         serde_json::json!({"jsonrpc":"2.0","id":id,"result":{

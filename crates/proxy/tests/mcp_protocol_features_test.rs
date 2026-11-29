@@ -45,7 +45,10 @@ type Log = Arc<Mutex<Vec<Seen>>>;
 /// - `GET`: an SSE stream naming the `Last-Event-ID` it was sent, if any;
 /// - `DELETE`: `200`;
 /// - a notification or a client's JSON-RPC response: `202`;
-/// - `initialize`: a result and a session;
+/// - `initialize`: a result agreeing to 2025-11-25, and a session;
+/// - `server/discover` on the multiplexed stubs (`a`, `b`): a `-32601` error
+///   in a `200`, the way a 2025-11-25 server answers a method it does not
+///   know, so the gateway speaks to them over `initialize`;
 /// - `tools/call` of `progress`: an SSE stream with event ids, a progress
 ///   notification and the result;
 /// - `tools/call` of `needs_input`: an `InputRequiredResult`, then on the
@@ -122,10 +125,15 @@ fn serve_connection(mut stream: TcpStream, name: &str, log: Log) {
             }
             "DELETE" => respond(&mut stream, 200, None, ""),
             _ if rpc.is_empty() || doc.get("id").is_none() => respond(&mut stream, 202, None, ""),
+            _ if rpc == "server/discover" && name != "plain" => json_reply(
+                &mut stream,
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,
+                    "message":"Method not found"}}),
+            ),
             _ if rpc == "initialize" => json_reply(
                 &mut stream,
                 json!({"jsonrpc":"2.0","id":id,"result":{
-                    "protocolVersion":"2026-07-28","capabilities":{"tools":{}},
+                    "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
                     "serverInfo":{"name":name,"version":"1"}}}),
             ),
             _ if rpc == "tools/call" && tool == "progress" => sse(
