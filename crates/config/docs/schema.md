@@ -459,6 +459,7 @@ the request claims; one that disagrees is refused.
 | `tools` | block | - | `allow "<name>" ...` and `deny "<name>" ...` for tools and resources, applied the same way |
 | `upstreams` | block | - | MCP servers presented as one endpoint, one `upstream "<id>" prefix="<p>"` each |
 | `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams` |
+| `authorization` | block | - | Make the route an OAuth protected resource; see [Authorization](#mcp-authorization) |
 
 <a id="mcp-protocol-versions"></a>
 #### Protocol versions
@@ -480,6 +481,104 @@ since the version is negotiated in its body.
 
 Set `#true` to accept only clients on `2026-07-28` and later. A refused request
 gets `403`, or a JSON-RPC error on a route with `upstreams`.
+
+<a id="mcp-authorization"></a>
+#### Authorization
+
+With an `authorization` block the route is an OAuth 2.1 protected resource,
+as the MCP specification's Authorization section describes. Every request
+must carry `Authorization: Bearer <token>`, where the token is a JWT access
+token (RFC 9068) signed by one of the issuer's keys. The proxy validates the
+token itself; it does not introspect tokens, register clients or act as an
+authorization server.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `resource` | `string` | **required** | The URL clients use to reach the route, such as `https://gw.example.com/mcp`. It is the `resource` of the metadata document, and a token's `aud` must contain it. `https://`, or `http://` to a loopback host; no query, fragment, user name or password. Two routes may not have the same `resource` (compared as `aud` is, below) |
+| `authorization-server` | `string` | **required** | An authorization server advertised in the metadata document. Repeat the line for several; at least one |
+| `issuer` | `string` | the only `authorization-server` | The `iss` every token must carry, compared exactly. Required with more than one `authorization-server` |
+| `jwks-uri` | `string` | **required** | Where the issuer publishes its signing keys. `https://`, or `http://` to a loopback host |
+| `algorithms` | `[string]` | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` `ES256` `ES384` `EdDSA` | Signature algorithms accepted. `none` and `HS256`/`HS384`/`HS512` are refused at load |
+| `leeway-secs` | `int` | `60` | Clock skew allowed on `exp`, `nbf` and `iat`, from 0 to 300 |
+| `scopes-supported` | `[string]` | - | Scopes listed as `scopes_supported` in the metadata document |
+| `challenge-scope` | `string` | - | The `scope` named in the challenge to a request without a token, space-separated. When `scopes-supported` is set, each scope must be in it |
+| `require-at-jwt-typ` | `bool` | `#true` | Require the token header's `typ` to be `at+jwt` or `application/at+jwt` (case-insensitive), as RFC 9068 §4 asks of a resource server. Many authorization servers send `typ` `JWT`, or none, on their access tokens; in front of one of those, set `#false`, and any `typ` is accepted |
+
+The metadata document (RFC 9728) is served on `GET` at
+`/.well-known/oauth-protected-resource` followed by the path of `resource`
+(`/.well-known/oauth-protected-resource/mcp` for the example), on the host of
+`resource` (any port). It holds `resource`, `authorization_servers`,
+`scopes_supported` and `bearer_methods_supported: ["header"]`. It is served
+at `/.well-known/oauth-protected-resource` itself only when `resource` has no
+path: RFC 9728 requires the document's `resource` to be the identifier the
+well-known suffix was inserted into.
+
+A request is checked after the route's filters (a CORS preflight is answered
+before the check) and before its agents, its policy and, on a route with
+`upstreams`, the multiplexer. Only headers are read:
+
+| Request | Response |
+|---------|----------|
+| No `Authorization`, or another scheme than `Bearer` | `401`, `WWW-Authenticate: Bearer resource_metadata="<metadata URL>", scope="<challenge-scope>"` |
+| `Authorization` twice, or a bearer credential that is not one token | `400`, `WWW-Authenticate: Bearer error="invalid_request", ...` |
+| A token that is not a signed JWT, uses an algorithm not accepted or not fitting its key, lacks the access token `typ` (with `require-at-jwt-typ`), names an unknown key, or whose signature, `iss`, `aud`, `exp`, `nbf` or `iat` is wrong | `401`, `WWW-Authenticate: Bearer error="invalid_token", error_description="...", resource_metadata="..."`; `error_description="token expired"` for an expired token |
+| The issuer's keys have never been fetched, or not for 24 hours | `503` with `Retry-After` |
+
+On a route with `upstreams` the responses have the same status and headers,
+with a JSON-RPC error body. `aud` (a string or an array) must contain
+`resource`, compared with the scheme and host lowercased, the default port
+dropped and one trailing slash ignored (an `aud` with a user name, password
+or fragment matches nothing); `exp` is required. A token without a
+`kid` is tried against every key of its algorithm's type.
+
+The keys are fetched when the configuration is loaded, without delaying it,
+then every 300 seconds (or as the response's `Cache-Control: max-age` says,
+from 60 seconds to 24 hours). A failed fetch keeps the keys already held and is
+retried after 1 second, doubling to at most 60. A token naming a key the set
+does not hold makes the proxy fetch again, at most once every 30 seconds. A
+fetch takes at most 5 seconds, follows no redirect, and a key set larger than
+64 KiB or with more than 32 keys is refused.
+
+While the authorization server cannot be reached, the last key set fetched is
+used for up to 24 hours after it was fetched; after that the route answers
+`503`. A key the issuer removes in that window (a rotation, or a compromised
+key withdrawn) stays valid on this proxy until a fetch succeeds or the 24
+hours run out, so a token it signed is accepted until then.
+
+The same checks apply to a configuration written in JSON or TOML
+(`mcp.authorization` with the settings in snake case), when it is validated.
+
+The client's `Authorization` header is never passed on to the upstream (on a
+route with `upstreams`, neither to a proxied tool call nor to a listing the
+proxy asks for itself). It is removed before the route's `policies {
+request-headers }`, so a `set "Authorization"` there still reaches the
+upstream. In this release any valid token gets the route's `methods` and
+`tools` policy. Tokens are never logged; a refusal is logged with the token's
+`kid` and claimed `iss`, an accepted request at debug level with `sub`,
+`client_id` (or `azp`) and `iss`.
+
+Metrics: `zentinel_mcp_auth_decisions_total{route,outcome}`, where `outcome`
+is `allowed`, `missing`, `invalid`, `expired`, `audience`, `issuer` or
+`unavailable`; `zentinel_mcp_auth_jwks_refresh_total{route,result}`, with
+`result` `success` or `failure`; and `zentinel_mcp_auth_jwks_age_seconds{route}`.
+
+```kdl
+route "tools" {
+    matches { path-prefix "/mcp" }
+    upstream "mcp-tools"
+    mcp {
+        authorization {
+            resource "https://gw.example.com/mcp"
+            authorization-server "https://auth.example.com"
+            jwks-uri "https://auth.example.com/.well-known/jwks.json"
+            algorithms "RS256" "ES256"
+            scopes-supported "mcp:read" "mcp:call"
+            challenge-scope "mcp:read"
+        }
+        tools { allow "search" "fetch" }
+    }
+}
+```
 
 ### A2aConfig
 

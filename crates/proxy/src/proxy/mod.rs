@@ -136,6 +136,10 @@ pub struct ZentinelProxy {
     /// ACME clients for certificate management
     /// Present only when ACME is configured
     pub acme_clients: Vec<Arc<crate::acme::AcmeClient>>,
+    /// MCP routes that are OAuth protected resources: their metadata
+    /// documents, token validation and signing key caches. Rebuilt by the
+    /// reload handler; unchanged routes keep their keys.
+    pub(super) mcp_auth: Arc<crate::agentic::oauth::McpAuth>,
 }
 
 impl ZentinelProxy {
@@ -273,6 +277,13 @@ impl ZentinelProxy {
         // Start geo database file watcher for hot reload
         let geo_database_watcher = Self::spawn_geo_database_watcher(geo_filter_manager.clone());
 
+        // MCP routes with `authorization`. Their signing keys are fetched in
+        // the background; nothing here waits for an authorization server.
+        let mcp_auth = Arc::new(crate::agentic::oauth::McpAuth::new(Some(Arc::clone(
+            &metrics,
+        ))));
+        mcp_auth.reconcile(&config);
+
         // Setup configuration reload subscription
         Self::setup_reload_handler(
             config_manager.clone(),
@@ -285,6 +296,7 @@ impl ZentinelProxy {
             route_components,
             geo_filter_manager.clone(),
             geo_database_watcher,
+            mcp_auth.clone(),
         )
         .await;
 
@@ -411,6 +423,7 @@ impl ZentinelProxy {
             // ACME challenge manager - initialized later if ACME is configured
             acme_challenges: None,
             acme_clients: Vec::new(),
+            mcp_auth,
         })
     }
 
@@ -512,6 +525,7 @@ impl ZentinelProxy {
         route_components: RouteComponents,
         geo_filter_manager: Arc<GeoFilterManager>,
         geo_database_watcher: Arc<GeoDatabaseWatcher>,
+        mcp_auth: Arc<crate::agentic::oauth::McpAuth>,
     ) {
         let mut reload_rx = config_manager.subscribe();
         let config_manager_clone = config_manager.clone();
@@ -739,6 +753,11 @@ impl ZentinelProxy {
                     // its old settings. Unchanged ones keep their pool and cache.
                     // The ones it drops stay until those routes are gone.
                     let geo_changes = geo_filter_manager.apply(&geo_plan);
+
+                    // The authorization of MCP routes, before the routes that
+                    // use it go live. Starts fetching keys for new or changed
+                    // routes; waits for none of them.
+                    mcp_auth.reconcile(&new_config);
 
                     *route_matcher.write() = new_matcher;
                     info!(
@@ -2432,6 +2451,7 @@ mod reload_rollback_tests {
                 components.clone(),
                 Arc::clone(&geo),
                 Arc::clone(&geo_watcher),
+                Arc::new(crate::agentic::oauth::McpAuth::new(None)),
             )
             .await;
             Self {

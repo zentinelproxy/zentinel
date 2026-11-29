@@ -101,6 +101,299 @@ pub struct McpConfig {
     /// session affinity back onto the load balancer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_key: Option<String>,
+    /// Treat the route as an OAuth 2.1 protected resource.
+    ///
+    /// Unset, the route authenticates nobody, as before. Set, every request
+    /// must carry a bearer access token (a JWT, RFC 9068) issued for
+    /// `resource` by the configured issuer; the route's other policy applies
+    /// to every caller with a valid token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<McpAuthorization>,
+}
+
+/// JWT signature algorithms the proxy can verify, in the order they are
+/// accepted when `algorithms` is not written.
+///
+/// `none` and the HMAC family (`HS256`, ...) are absent on purpose: a token
+/// signed with a shared secret could be minted by anyone holding the secret,
+/// and `HS256` keyed with an RSA public key is the classic algorithm
+/// confusion attack.
+pub const SUPPORTED_JWT_ALGORITHMS: &[&str] = &[
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
+];
+
+/// Default for `leeway-secs`.
+pub const DEFAULT_AUTH_LEEWAY_SECS: u64 = 60;
+
+/// Largest `leeway-secs` accepted.
+pub const MAX_AUTH_LEEWAY_SECS: u64 = 300;
+
+/// The `authorization` block of an `mcp` route: the route is an OAuth
+/// protected resource (RFC 9728) and takes JWT access tokens (RFC 9068).
+///
+/// The KDL parser fills every defaulted field. A configuration read from JSON
+/// or TOML gets the serde defaults below. Either way, [`Self::validate`] is
+/// run on it when the configuration is validated, so what reaches the proxy
+/// has passed the same checks whatever format it was written in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthorization {
+    /// The protected resource identifier: the `resource` of the metadata
+    /// document, and the value a token's `aud` must contain.
+    pub resource: String,
+    /// Authorization servers advertised in the metadata document. At least
+    /// one.
+    pub authorization_servers: Vec<String>,
+    /// The `iss` every token must carry. The KDL parser defaults it to the
+    /// only authorization server; it is required when there are several.
+    pub issuer: String,
+    /// Where the issuer's signing keys are published.
+    pub jwks_uri: String,
+    /// Signature algorithms accepted. Defaults to
+    /// [`SUPPORTED_JWT_ALGORITHMS`].
+    #[serde(default = "default_jwt_algorithms")]
+    pub algorithms: Vec<String>,
+    /// Clock skew allowed on `exp`, `nbf` and `iat`, in seconds.
+    #[serde(default = "default_auth_leeway_secs")]
+    pub leeway_secs: u64,
+    /// Scopes advertised in the metadata document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+    /// Scope named in the challenge sent to a request without a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_scope: Option<String>,
+    /// Require the JWT header `typ` to be `at+jwt` (RFC 9068 §4).
+    ///
+    /// Defaults to true, as RFC 9068 requires of a resource server. Many
+    /// authorization servers send `JWT` (or nothing) on their access tokens;
+    /// a route in front of one needs this set to false.
+    #[serde(default = "default_true")]
+    pub require_at_jwt_typ: bool,
+}
+
+fn default_jwt_algorithms() -> Vec<String> {
+    SUPPORTED_JWT_ALGORITHMS
+        .iter()
+        .map(|a| a.to_string())
+        .collect()
+}
+
+fn default_auth_leeway_secs() -> u64 {
+    DEFAULT_AUTH_LEEWAY_SECS
+}
+
+/// An absolute URL for the `authorization` setting `name`, which must be
+/// `https`, or `http` to a loopback host, and has no fragment.
+fn auth_url(name: &str, value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value)
+        .map_err(|e| format!("mcp authorization {name} '{value}' is not an absolute URL: {e}"))?;
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("mcp authorization {name} '{value}' has no host"));
+    }
+    if !is_secure_or_loopback(&url) {
+        return Err(format!(
+            "mcp authorization {name} '{value}' must be an https:// URL (http:// is accepted \
+             only for a loopback host such as 127.0.0.1 or localhost)"
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(format!(
+            "mcp authorization {name} '{value}' must not have a fragment"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "mcp authorization {name} '{value}' must not carry a user name or password"
+        ));
+    }
+    Ok(url)
+}
+
+/// Whether `scope` is a valid OAuth scope token (RFC 6749 §3.3): visible
+/// ASCII other than `"` and `\`, which also keeps it safe to quote in a
+/// `WWW-Authenticate` header.
+pub fn is_scope_token(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
+impl McpAuthorization {
+    /// Check every setting, whatever format the configuration was read from.
+    ///
+    /// Everything an operator could get wrong in a way that would leave the
+    /// route open, or unusable, is refused here rather than discovered in
+    /// traffic.
+    pub fn validate(&self) -> Result<(), String> {
+        let resource = auth_url("resource", &self.resource)?;
+        if resource.query().is_some() {
+            return Err(format!(
+                "mcp authorization resource '{}' must not have a query: the metadata \
+                 document is found by inserting a path, which a query would not survive",
+                self.resource
+            ));
+        }
+        if canonical_resource(&self.resource).is_none() {
+            return Err(format!(
+                "mcp authorization resource '{}' is not a usable resource identifier",
+                self.resource
+            ));
+        }
+
+        if self.authorization_servers.is_empty() {
+            return Err("mcp authorization needs at least one authorization-server".to_string());
+        }
+        for (i, server) in self.authorization_servers.iter().enumerate() {
+            auth_url("authorization-server", server)?;
+            if self.authorization_servers[..i].contains(server) {
+                return Err(format!(
+                    "mcp authorization lists authorization-server '{server}' twice"
+                ));
+            }
+        }
+
+        if self.issuer.is_empty() {
+            return Err(
+                "mcp authorization needs an issuer: the 'iss' every token must carry".to_string(),
+            );
+        }
+
+        auth_url("jwks-uri", &self.jwks_uri)?;
+
+        if self.algorithms.is_empty() {
+            return Err(
+                "mcp authorization 'algorithms' with no entries would accept no token; \
+                 remove the line to accept every supported algorithm"
+                    .to_string(),
+            );
+        }
+        for alg in &self.algorithms {
+            if alg.eq_ignore_ascii_case("none") || alg.to_ascii_uppercase().starts_with("HS") {
+                return Err(format!(
+                    "mcp authorization algorithm '{alg}' is refused: 'none' accepts unsigned \
+                     tokens and the HMAC algorithms let whoever holds the key (or, with \
+                     algorithm confusion, the public key) mint tokens. Use one of: {}",
+                    SUPPORTED_JWT_ALGORITHMS.join(", ")
+                ));
+            }
+            if !SUPPORTED_JWT_ALGORITHMS.contains(&alg.as_str()) {
+                return Err(format!(
+                    "Unknown mcp authorization algorithm '{alg}'. Supported: {}",
+                    SUPPORTED_JWT_ALGORITHMS.join(", ")
+                ));
+            }
+        }
+
+        if self.leeway_secs > MAX_AUTH_LEEWAY_SECS {
+            return Err(format!(
+                "mcp authorization leeway-secs {} is more than {MAX_AUTH_LEEWAY_SECS}",
+                self.leeway_secs
+            ));
+        }
+
+        for scope in &self.scopes_supported {
+            if !is_scope_token(scope) {
+                return Err(format!(
+                    "mcp authorization scope '{scope}' is not a valid scope: one word of \
+                     visible ASCII without '\"' or '\\'"
+                ));
+            }
+        }
+        if let Some(scope) = &self.challenge_scope {
+            let parts: Vec<&str> = scope.split(' ').collect();
+            if parts.iter().any(|p| !is_scope_token(p)) {
+                return Err(format!(
+                    "mcp authorization challenge-scope '{scope}' is not a space-separated \
+                     list of valid scopes"
+                ));
+            }
+            if !self.scopes_supported.is_empty() {
+                if let Some(unknown) = parts
+                    .iter()
+                    .find(|p| !self.scopes_supported.iter().any(|s| s == *p))
+                {
+                    return Err(format!(
+                        "mcp authorization challenge-scope names '{unknown}', which is not in \
+                         scopes-supported"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The URL of this resource's metadata document (RFC 9728 §3.1):
+    /// `/.well-known/oauth-protected-resource` inserted between the host and
+    /// the path of `resource`.
+    ///
+    /// `None` only for a `resource` that is not an absolute URL, which the
+    /// parser refuses.
+    pub fn metadata_url(&self) -> Option<String> {
+        let url = url::Url::parse(&self.resource).ok()?;
+        let mut origin = format!("{}://{}", url.scheme(), url.host_str()?);
+        if let Some(port) = url.port() {
+            origin.push_str(&format!(":{port}"));
+        }
+        Some(format!("{origin}{}", self.metadata_path()?))
+    }
+
+    /// The path of the metadata document: the well-known prefix followed by
+    /// the path of `resource`, without a terminating slash.
+    pub fn metadata_path(&self) -> Option<String> {
+        let url = url::Url::parse(&self.resource).ok()?;
+        let path = url.path().trim_end_matches('/');
+        Some(format!("/.well-known/oauth-protected-resource{path}"))
+    }
+
+    /// The host of `resource`, lowercased, without a port.
+    pub fn resource_host(&self) -> Option<String> {
+        let url = url::Url::parse(&self.resource).ok()?;
+        url.host_str().map(|h| h.to_ascii_lowercase())
+    }
+}
+
+/// A resource identifier in the form audiences are compared in.
+///
+/// The MCP specification's canonical server URI: scheme and host lowercased,
+/// the default port dropped, and one trailing slash removed. The path keeps
+/// its case. `None` for a value that is not an absolute URL, or that carries a
+/// user name, password or fragment, which then matches nothing.
+pub fn canonical_resource(value: &str) -> Option<String> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    if url.cannot_be_a_base()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let mut out = format!("{}://{host}", url.scheme().to_ascii_lowercase());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let path = url.path();
+    out.push_str(path.strip_suffix('/').unwrap_or(path));
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    Some(out)
+}
+
+/// Whether `url` may be fetched or advertised: `https`, or `http` to a
+/// loopback host (for development and tests).
+pub fn is_secure_or_loopback(url: &url::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// One upstream MCP server behind a multiplexing route.
@@ -136,6 +429,7 @@ impl Default for McpConfig {
             filter_tool_list: true,
             upstreams: Vec::new(),
             session_key: None,
+            authorization: None,
         }
     }
 }
@@ -214,4 +508,143 @@ impl Default for A2aConfig {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheme_and_host_are_lowercased_and_a_trailing_slash_dropped() {
+        assert_eq!(
+            canonical_resource("HTTPS://GW.Example.COM/mcp/").as_deref(),
+            Some("https://gw.example.com/mcp")
+        );
+    }
+
+    #[test]
+    fn the_path_keeps_its_case() {
+        assert_eq!(
+            canonical_resource("https://gw.example.com/MCP").as_deref(),
+            Some("https://gw.example.com/MCP")
+        );
+        assert_ne!(
+            canonical_resource("https://gw.example.com/MCP"),
+            canonical_resource("https://gw.example.com/mcp")
+        );
+    }
+
+    #[test]
+    fn a_root_resource_has_no_path() {
+        assert_eq!(
+            canonical_resource("https://gw.example.com/").as_deref(),
+            Some("https://gw.example.com")
+        );
+        assert_eq!(
+            canonical_resource("https://gw.example.com"),
+            canonical_resource("https://gw.example.com/")
+        );
+    }
+
+    #[test]
+    fn the_default_port_is_dropped_and_another_kept() {
+        assert_eq!(
+            canonical_resource("https://gw.example.com:443/mcp"),
+            canonical_resource("https://gw.example.com/mcp")
+        );
+        assert_eq!(
+            canonical_resource("http://127.0.0.1:8080/mcp").as_deref(),
+            Some("http://127.0.0.1:8080/mcp")
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_url_matches_nothing() {
+        assert_eq!(canonical_resource("gw.example.com/mcp"), None);
+        assert_eq!(canonical_resource("urn:example:mcp"), None);
+        assert_eq!(canonical_resource(""), None);
+    }
+
+    fn auth(resource: &str) -> McpAuthorization {
+        McpAuthorization {
+            resource: resource.to_string(),
+            authorization_servers: vec!["https://auth.example.com".into()],
+            issuer: "https://auth.example.com".into(),
+            jwks_uri: "https://auth.example.com/jwks.json".into(),
+            algorithms: vec!["RS256".into()],
+            leeway_secs: DEFAULT_AUTH_LEEWAY_SECS,
+            scopes_supported: Vec::new(),
+            challenge_scope: None,
+            require_at_jwt_typ: true,
+        }
+    }
+
+    #[test]
+    fn userinfo_and_fragments_are_not_resource_identifiers() {
+        assert_eq!(canonical_resource("https://user@gw.example.com/mcp"), None);
+        assert_eq!(canonical_resource("https://u:p@gw.example.com/mcp"), None);
+        assert_eq!(canonical_resource("https://gw.example.com/mcp#x"), None);
+    }
+
+    #[test]
+    fn only_one_trailing_slash_is_dropped() {
+        assert_eq!(
+            canonical_resource("https://gw.example.com/mcp//").as_deref(),
+            Some("https://gw.example.com/mcp/")
+        );
+        assert_ne!(
+            canonical_resource("https://gw.example.com/mcp//"),
+            canonical_resource("https://gw.example.com/mcp")
+        );
+    }
+
+    #[test]
+    fn validate_refuses_what_would_leave_the_route_open() {
+        assert_eq!(auth("https://gw.example.com/mcp").validate(), Ok(()));
+        let with = |f: &dyn Fn(&mut McpAuthorization)| {
+            let mut a = auth("https://gw.example.com/mcp");
+            f(&mut a);
+            a.validate().expect_err("should refuse")
+        };
+        assert!(with(&|a| a.jwks_uri = "http://auth.example.com/j".into()).contains("jwks-uri"));
+        assert!(with(&|a| a.leeway_secs = u64::MAX).contains("leeway-secs"));
+        assert!(with(&|a| a.algorithms = vec![]).contains("no entries"));
+        assert!(with(&|a| a.algorithms = vec!["HS256".into()]).contains("is refused"));
+        assert!(with(&|a| a.algorithms = vec!["none".into()]).contains("is refused"));
+        assert!(with(&|a| a.challenge_scope = Some("a\"b".into())).contains("challenge-scope"));
+        assert!(with(&|a| a.resource = "/mcp".into()).contains("resource"));
+        assert!(
+            with(&|a| a.resource = "https://u@gw.example.com/mcp".into()).contains("user name")
+        );
+        assert!(with(&|a| a.issuer = String::new()).contains("issuer"));
+        assert!(with(&|a| a.authorization_servers = vec![]).contains("authorization-server"));
+    }
+
+    #[test]
+    fn the_metadata_url_inserts_the_well_known_prefix_before_the_path() {
+        assert_eq!(
+            auth("https://gw.example.com/mcp").metadata_url().as_deref(),
+            Some("https://gw.example.com/.well-known/oauth-protected-resource/mcp")
+        );
+        assert_eq!(
+            auth("http://127.0.0.1:8080/a/b/").metadata_url().as_deref(),
+            Some("http://127.0.0.1:8080/.well-known/oauth-protected-resource/a/b")
+        );
+        assert_eq!(
+            auth("https://gw.example.com/").metadata_url().as_deref(),
+            Some("https://gw.example.com/.well-known/oauth-protected-resource")
+        );
+    }
+
+    #[test]
+    fn only_https_and_loopback_http_are_secure_enough() {
+        let ok = |s: &str| is_secure_or_loopback(&url::Url::parse(s).unwrap());
+        assert!(ok("https://auth.example.com/jwks"));
+        assert!(ok("http://127.0.0.1:9000/jwks"));
+        assert!(ok("http://localhost/jwks"));
+        assert!(ok("http://[::1]:9000/jwks"));
+        assert!(!ok("http://auth.example.com/jwks"));
+        assert!(!ok("http://10.0.0.1/jwks"));
+        assert!(!ok("ftp://auth.example.com/jwks"));
+    }
 }
