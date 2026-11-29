@@ -778,15 +778,23 @@ impl ProxyHttp for ZentinelProxy {
         // sit behind it.
         if let Some(call) = ctx.mcp_proxied_call.clone() {
             if let Some(pool) = self.upstream_pools.get(&call.upstream).await {
+                // A call that finds an earlier attempt's target is a retry.
+                ctx.end_earlier_attempt().await;
+                // Each selection is an attempt at the request, which the
+                // route's `max-attempts` counts. (No backoff is applied.)
+                ctx.request_attempts += 1;
                 let selection_ctx = crate::upstream::RequestContext {
                     client_ip: ctx.client_socket_addr(),
                     headers: std::collections::HashMap::new(),
                     path: call.path.clone(),
                     method: "POST".to_string(),
                 };
-                match pool.select_peer(Some(&selection_ctx)).await {
-                    Ok(peer) => {
+                match pool.select_peer_with_metadata(Some(&selection_ctx)).await {
+                    Ok((peer, _metadata, trial, target)) => {
                         ctx.upstream = Some(call.upstream.clone());
+                        // The result of the call is reported under the target,
+                        // as it is for any proxied request.
+                        ctx.record_selection(&pool, peer.address().to_string(), target, trial);
                         debug!(
                             correlation_id = %ctx.trace_id,
                             upstream = %call.upstream,
@@ -1239,10 +1247,13 @@ impl ProxyHttp for ZentinelProxy {
             ));
         }
 
-        let upstream_name = ctx
+        // A copy, not a borrow of `ctx`: the attempt's bookkeeping below takes
+        // `ctx` mutably.
+        let upstream_id = ctx
             .upstream
-            .as_ref()
+            .clone()
             .ok_or_else(|| Error::explain(ErrorType::InternalError, "No upstream configured"))?;
+        let upstream_name = &upstream_id;
 
         trace!(
             correlation_id = %ctx.trace_id,
@@ -1284,17 +1295,8 @@ impl ProxyHttp for ZentinelProxy {
         let max_retries = PEER_SELECTION_ATTEMPTS;
 
         // A call that finds an earlier attempt's target is a retry: that
-        // attempt is over, and the selection below replaces its target. If it
-        // was a half-open trial that reported nothing, give its slot back
-        // first. (Where it did report a failure the breaker has moved on, and
-        // the slot is no longer there to give back.)
-        if let (Some(pool), Some(ticket)) = (ctx.selected_pool.clone(), ctx.half_open_trial.take())
-        {
-            pool.release_half_open_slot(ticket).await;
-        }
-        // The mark `error_while_proxy` sets belongs to one attempt: clear it
-        // for the attempt that starts here.
-        ctx.attempt_failure_reported = false;
+        // attempt is over, and the selection below replaces its target.
+        ctx.end_earlier_attempt().await;
 
         // Delay before this attempt at the *request*, from the route's policy.
         // upstream_peer is re-entered by Pingora's retry loop, so this is where
@@ -1362,22 +1364,7 @@ impl ProxyHttp for ZentinelProxy {
                     // on the target until the request ends (see `logging`).
                     ctx.token_queue = queued;
                     let selection_duration = selection_start.elapsed();
-                    // Track active request for drain lifecycle. Once per
-                    // request: Pingora re-enters upstream_peer on a retry, and
-                    // logging() decrements once.
-                    if ctx.selected_pool.is_none() {
-                        pool.increment_active();
-                    }
-                    // The address the peer connects to (the access log's
-                    // `upstream_addr`).
                     let peer_addr = peer.address().to_string();
-                    ctx.selected_upstream_address = Some(peer_addr.clone());
-                    // What the pool's breakers and balancer are keyed by:
-                    // this attempt's result is reported under it, not under
-                    // the address a hostname resolved to.
-                    ctx.selected_upstream_target = Some(target);
-                    ctx.selected_pool = Some(pool.clone());
-                    ctx.half_open_trial = trial;
 
                     // Copy sticky session metadata to context for response_filter
                     if metadata.contains_key("sticky_session_new") {
@@ -1405,6 +1392,10 @@ impl ProxyHttp for ZentinelProxy {
                         sticky_session_new = ctx.sticky_session_new_assignment,
                         "Selected upstream peer"
                     );
+                    // Track the active request for the drain lifecycle, and
+                    // record the target: this attempt's result is reported
+                    // under it, not under the address a hostname resolved to.
+                    ctx.record_selection(&pool, peer_addr, target, trial);
                     // Apply per-route policy timeout (lowest priority)
                     if let Some(ref rc) = ctx.route_config {
                         if let Some(timeout_secs) = rc.policies.timeout_secs {
@@ -4328,10 +4319,8 @@ impl ProxyHttp for ZentinelProxy {
             // Counted here, once for this attempt; `logging` leaves it out.
             ctx.attempt_failure_reported = true;
             // The target this attempt selected, as configured, which the
-            // pool's breakers are keyed by. A proxied request records it when
-            // its peer is selected. A multiplexed MCP tool call selects its own
-            // peer and records none: it is reported under the peer's address,
-            // as it always was, which is the target only when that was
+            // pool's breakers are keyed by. It is recorded when the peer is
+            // selected; the peer's address is the target only when that was
             // configured as an address.
             let target = ctx
                 .selected_upstream_target
