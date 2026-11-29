@@ -1510,6 +1510,14 @@ impl ProxyHttp for ZentinelProxy {
         ctx.client_authorization =
             crate::cache_policy::RequestAuthorization::of(&session.req_header().headers);
 
+        // The Protected Resource Metadata (RFC 9728) of MCP routes with
+        // `authorization`. Answered ahead of anything route-specific: the
+        // document sits outside every route's path, and a client reads it
+        // before it has a token. Costs one empty-map check otherwise.
+        if self.serve_mcp_resource_metadata(session, ctx).await? {
+            return Ok(true);
+        }
+
         // Apply per-listener timeouts from config. Resolved against the local
         // address the same way namespace matchers are, so these reach
         // wildcard-bound listeners too.
@@ -1757,6 +1765,14 @@ impl ProxyHttp for ZentinelProxy {
         );
         if super::filters::apply_request_filters(session, ctx, &config_for_filters).await? {
             return Ok(true); // Filter handled request (e.g. CORS preflight)
+        }
+
+        // An MCP route that is an OAuth protected resource takes no request
+        // without a valid access token. Decided from the headers alone, before
+        // the multiplexer, the agents or the route's policy see the request; a
+        // CORS preflight was answered above and needs none.
+        if self.authenticate_mcp_caller(session, ctx).await? {
+            return Ok(true);
         }
 
         // A route fronting several MCP upstreams is answered here rather than
@@ -2920,6 +2936,19 @@ impl ProxyHttp for ZentinelProxy {
             route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
             "Applying upstream request modifications"
         );
+
+        // The client's access token was issued for this proxy, not for the
+        // upstream (MCP "Access Token Privilege Restriction"), so it is never
+        // passed on. Removed before the route's header policy runs, so an
+        // operator's own `set "Authorization"` still applies.
+        if ctx
+            .route_config
+            .as_deref()
+            .and_then(|r| r.mcp.as_ref())
+            .is_some_and(|m| m.authorization.is_some())
+        {
+            upstream_request.remove_header("authorization");
+        }
 
         // A proxied MCP tool call goes to its upstream's own path, carries that
         // upstream's session rather than the client's, and announces the length
@@ -4961,6 +4990,20 @@ fn rate_limit_refusal<'a>(
     }
 }
 
+/// At most the first 128 bytes of `value` (on a character boundary), for
+/// logging a value the client chose and nothing has verified.
+fn log_prefix(value: &str) -> &str {
+    const MAX: usize = 128;
+    if value.len() <= MAX {
+        return value;
+    }
+    let mut end = MAX;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 /// What a finished request says about the upstream target it was sent to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetOutcome {
@@ -5286,6 +5329,127 @@ fn media_type_essence(value: &[u8]) -> String {
 }
 
 impl ZentinelProxy {
+    /// Answer a `GET` (or `HEAD`) of an MCP route's Protected Resource
+    /// Metadata document.
+    ///
+    /// Returns `Ok(true)` when the response has been written. Looked up by
+    /// the request's host (without its port) and path, in the table built
+    /// from the routes' `resource` when the configuration was loaded.
+    async fn serve_mcp_resource_metadata(
+        &self,
+        session: &mut Session,
+        ctx: &RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        let req = session.req_header();
+        let head = req.method == http::Method::HEAD;
+        if req.method != http::Method::GET && !head {
+            return Ok(false);
+        }
+        let host = crate::http_helpers::extract_request_host(req);
+        let Some(doc) = self.mcp_auth.metadata(host, req.uri.path()) else {
+            return Ok(false);
+        };
+
+        let mut header = ResponseHeader::build(200, None)?;
+        header.insert_header("Content-Type", "application/json")?;
+        header.insert_header("Content-Length", doc.len().to_string())?;
+        // Public by definition, and read by browser-based MCP clients.
+        header.insert_header("Access-Control-Allow-Origin", "*")?;
+        header.insert_header("X-Correlation-Id", ctx.trace_id.as_str())?;
+        session
+            .write_response_header(Box::new(header), head)
+            .await?;
+        if !head {
+            session.write_response_body(Some(doc), true).await?;
+        }
+        Ok(true)
+    }
+
+    /// Authenticate the caller of an MCP route with `authorization`.
+    ///
+    /// Returns `Ok(true)` when the request has been refused and answered:
+    /// `401` with a `WWW-Authenticate` challenge, `400` for a malformed
+    /// `Authorization`, `503` when the issuer's keys are unavailable. A
+    /// multiplexing route, which answers JSON-RPC itself, gets the same status
+    /// and headers with a JSON-RPC error body. An accepted caller is put in
+    /// `ctx.mcp_identity`. Any other route returns `Ok(false)` at once.
+    async fn authenticate_mcp_caller(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        let Some(mcp) = ctx.route_config.as_deref().and_then(|r| r.mcp.as_ref()) else {
+            return Ok(false);
+        };
+        if mcp.authorization.is_none() {
+            return Ok(false);
+        }
+        let jsonrpc = !mcp.upstreams.is_empty();
+        let route_id = ctx.route_id.clone().unwrap_or_default();
+        let Some(auth) = self.mcp_auth.route(&route_id) else {
+            // Only between a reload storing a route and its authorization
+            // being built. Refused rather than let through unauthenticated.
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                "MCP route has authorization configured but none loaded; refusing"
+            );
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(503),
+                "MCP route authorization is not loaded",
+            ));
+        };
+
+        match auth.authenticate(&session.req_header().headers).await {
+            Ok(identity) => {
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = %route_id,
+                    sub = identity.subject.as_deref().unwrap_or(""),
+                    client_id = identity.client_id.as_deref().unwrap_or(""),
+                    iss = %identity.issuer,
+                    "MCP caller authenticated"
+                );
+                ctx.mcp_identity = Some(std::sync::Arc::new(identity));
+                Ok(false)
+            }
+            Err(rejection) => {
+                let failure = &rejection.failure;
+                if matches!(failure, crate::agentic::oauth::Failure::Missing) {
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = %route_id,
+                        "MCP request without a bearer token; challenge sent"
+                    );
+                } else {
+                    // Never the token itself: only what identifies its key and
+                    // its claimed issuer.
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = %route_id,
+                        outcome = failure.outcome(),
+                        reason = failure.description(),
+                        kid = log_prefix(rejection.kid.as_deref().unwrap_or("")),
+                        iss = log_prefix(rejection.claimed_issuer.as_deref().unwrap_or("")),
+                        client_ip = %ctx.client_ip,
+                        "MCP request refused by route authorization"
+                    );
+                }
+                self.metrics.record_blocked_request("mcp_auth");
+                let refusal = auth.refusal(failure, jsonrpc);
+                let error = handlers::ProxyError {
+                    status: refusal.status,
+                    message: Some(failure.description()),
+                    default_body: refusal.body,
+                    default_content_type: refusal.content_type,
+                    headers: refusal.headers,
+                };
+                self.write_proxy_error(session, ctx, error).await?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Serve a route that fronts several MCP upstreams as one endpoint.
     ///
     /// Returns `Ok(true)` when the response has been written and the request
@@ -8064,7 +8228,7 @@ fn set_correlation_header(req_header: &mut pingora::http::RequestHeader, trace_i
 
 #[cfg(test)]
 mod correlation_header_tests {
-    use super::set_correlation_header;
+    use super::{log_prefix, set_correlation_header};
     use pingora::http::RequestHeader;
 
     fn values(req: &RequestHeader) -> Vec<&str> {
@@ -8073,6 +8237,15 @@ mod correlation_header_tests {
             .iter()
             .map(|v| v.to_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn unverified_values_are_cut_to_128_bytes_for_the_log() {
+        assert_eq!(log_prefix("kid-1"), "kid-1");
+        assert_eq!(log_prefix(&"a".repeat(500)).len(), 128);
+        let wide = "é".repeat(100); // 200 bytes, two per character
+        assert_eq!(log_prefix(&wide).len(), 128);
+        assert!(log_prefix(&wide).chars().all(|c| c == 'é'));
     }
 
     #[test]

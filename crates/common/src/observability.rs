@@ -87,6 +87,12 @@ pub struct RequestMetrics {
     /// MCP tool and resource calls, by route, method and target
     mcp_calls: IntCounterVec,
     mcp_listing_filtered: IntCounterVec,
+    /// Authentication decisions on MCP routes with `authorization`
+    mcp_auth_decisions: IntCounterVec,
+    /// Key set fetches for MCP routes with `authorization`
+    mcp_auth_jwks_refresh: IntCounterVec,
+    /// Age of the key set in use, per MCP route with `authorization`
+    mcp_auth_jwks_age: IntGaugeVec,
     /// A2A calls, by route, method and decision
     a2a_calls: IntCounterVec,
     /// Agent-card capabilities turned off because the route refuses them
@@ -283,6 +289,30 @@ impl RequestMetrics {
             &["route", "method"]
         )
         .context("Failed to register mcp_listing_filtered metric")?;
+
+        // Subject and client are deliberately not labels: both are unbounded.
+        // `outcome` is one of a fixed set, `route` comes from config.
+        let mcp_auth_decisions = register_int_counter_vec!(
+            "zentinel_mcp_auth_decisions_total",
+            "Authentication decisions on MCP routes that are OAuth protected resources, by route \
+             and outcome",
+            &["route", "outcome"]
+        )
+        .context("Failed to register mcp_auth_decisions metric")?;
+
+        let mcp_auth_jwks_refresh = register_int_counter_vec!(
+            "zentinel_mcp_auth_jwks_refresh_total",
+            "Fetches of an MCP route's authorization server signing keys, by route and result",
+            &["route", "result"]
+        )
+        .context("Failed to register mcp_auth_jwks_refresh metric")?;
+
+        let mcp_auth_jwks_age = register_int_gauge_vec!(
+            "zentinel_mcp_auth_jwks_age_seconds",
+            "Seconds since an MCP route's signing keys were last fetched successfully",
+            &["route"]
+        )
+        .context("Failed to register mcp_auth_jwks_age metric")?;
 
         // The A2A counterpart of `zentinel_mcp_calls_total`. The method comes
         // from the request body; the caller bounds it to the specification's
@@ -501,6 +531,9 @@ impl RequestMetrics {
             blocked_requests,
             mcp_calls,
             mcp_listing_filtered,
+            mcp_auth_decisions,
+            mcp_auth_jwks_refresh,
+            mcp_auth_jwks_age,
             a2a_calls,
             a2a_card_filtered,
             request_body_size,
@@ -671,6 +704,35 @@ impl RequestMetrics {
         self.mcp_listing_filtered
             .with_label_values(&[route, method])
             .inc_by(hidden);
+    }
+
+    /// Count an authentication decision on an MCP route with
+    /// `authorization`. `outcome` is `allowed`, `missing`, `invalid`,
+    /// `expired`, `audience`, `issuer` or `unavailable`.
+    pub fn record_mcp_auth_decision(&self, route: &str, outcome: &str) {
+        self.mcp_auth_decisions
+            .with_label_values(&[route, outcome])
+            .inc();
+    }
+
+    /// Count a fetch of a route's signing keys. `result` is `success` or
+    /// `failure`.
+    pub fn record_mcp_auth_jwks_refresh(&self, route: &str, result: &str) {
+        self.mcp_auth_jwks_refresh
+            .with_label_values(&[route, result])
+            .inc();
+    }
+
+    /// Set the age of the key set a route uses.
+    pub fn set_mcp_auth_jwks_age(&self, route: &str, seconds: i64) {
+        self.mcp_auth_jwks_age
+            .with_label_values(&[route])
+            .set(seconds);
+    }
+
+    /// Drop the key set age of a route that no longer has one.
+    pub fn clear_mcp_auth_jwks_age(&self, route: &str) {
+        let _ = self.mcp_auth_jwks_age.remove_label_values(&[route]);
     }
 
     /// Record an A2A call.

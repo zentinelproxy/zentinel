@@ -31,6 +31,7 @@ pub mod listing;
 pub mod mcp;
 pub mod multiplex;
 pub mod namespace;
+pub mod oauth;
 pub mod session;
 
 use zentinel_config::agentic::{
@@ -194,6 +195,8 @@ mod conversion_tests {
             filter_tool_list: false,
             upstreams: Vec::new(),
             session_key: None,
+            // Read by `oauth::McpAuth`, from the route's config.
+            authorization: None,
         };
         let p = mcp::Policy::from(&cfg);
 

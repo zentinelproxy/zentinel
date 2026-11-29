@@ -460,6 +460,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Checking for duplicates");
     validate_duplicates(config, &mut errors);
 
+    // MCP routes that are OAuth protected resources
+    trace!("Validating MCP authorization");
+    validate_mcp_authorization(config, &mut errors);
+
     // Validate namespaces and services
     trace!("Validating namespaces");
     let ctx = ValidationContext::from_config(config);
@@ -491,6 +495,57 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     }
 
     build_validation_result(errors)
+}
+
+/// Check the `authorization` block of every MCP route, in every scope.
+///
+/// The KDL parser runs the same checks on the block it reads; a JSON or TOML
+/// configuration is only checked here. Also refuses two routes with the same
+/// `resource`: a resource identifier names one protected resource, its
+/// metadata document and the audience of its tokens, so a token for one route
+/// would be good on the other.
+fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
+    let mut routes: Vec<(String, &RouteConfig)> = config
+        .routes
+        .iter()
+        .map(|r| (format!("Route '{}'", r.id), r))
+        .collect();
+    for ns in &config.namespaces {
+        for r in &ns.routes {
+            routes.push((format!("Route '{}' in namespace '{}'", r.id, ns.id), r));
+        }
+        for svc in &ns.services {
+            for r in &svc.routes {
+                routes.push((
+                    format!("Route '{}' in service '{}:{}'", r.id, ns.id, svc.id),
+                    r,
+                ));
+            }
+        }
+    }
+
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for (place, route) in routes {
+        let Some(auth) = route.mcp.as_ref().and_then(|m| m.authorization.as_ref()) else {
+            continue;
+        };
+        if let Err(e) = auth.validate() {
+            errors.push(format!("{place}: {e}"));
+            continue;
+        }
+        if let Some(canonical) = crate::agentic::canonical_resource(&auth.resource) {
+            if let Some(first) = seen.get(&canonical) {
+                errors.push(format!(
+                    "{place} has mcp authorization resource '{}', the same resource as \
+                     {first}. One resource identifies one route: a token issued for it would \
+                     be accepted by both.",
+                    auth.resource
+                ));
+            } else {
+                seen.insert(canonical, place);
+            }
+        }
+    }
 }
 
 /// Compile every inline `request-schema` / `response-schema` the way the proxy
@@ -1630,6 +1685,97 @@ mod tests {
         });
         loaded.expect("the default configuration should load");
         assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+
+    fn mcp_auth_config(routes: &str) -> String {
+        format!(
+            r#"
+            system {{ worker-threads 1 }}
+            listeners {{ listener "l" {{ address "127.0.0.1:8080" }} }}
+            upstreams {{ upstream "tools" {{ target "127.0.0.1:9001" }} }}
+            routes {{ {routes} }}
+            "#
+        )
+    }
+
+    fn mcp_auth_route(id: &str, path: &str, resource: &str) -> String {
+        format!(
+            r#"route "{id}" {{
+                matches {{ path "{path}" }}
+                upstream "tools"
+                mcp {{
+                    authorization {{
+                        resource "{resource}"
+                        authorization-server "https://auth.example.com"
+                        jwks-uri "https://auth.example.com/jwks.json"
+                    }}
+                }}
+            }}"#
+        )
+    }
+
+    /// The checks of the `authorization` block are not only the KDL parser's:
+    /// a JSON configuration with a plain-http `jwks-uri`, or a leeway that
+    /// would overflow, is refused when it is validated.
+    #[test]
+    fn a_json_config_gets_the_mcp_authorization_checks() {
+        let kdl = mcp_auth_config(&mcp_auth_route(
+            "tools",
+            "/mcp",
+            "https://gw.example.com/mcp",
+        ));
+        let config = Config::from_kdl(&kdl).expect("parses");
+        config.validate().expect("the KDL config is valid");
+        let value = serde_json::to_value(&config).unwrap();
+        Config::from_json(&value.to_string())
+            .expect("loads")
+            .validate()
+            .expect("the same config as JSON is valid");
+
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]["authorization"]["jwks_uri"] =
+            "http://auth.example.com/jwks.json".into();
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("an http jwks-uri must be refused")
+            .to_string();
+        assert!(err.contains("jwks-uri"), "{err}");
+
+        let mut bad = value;
+        bad["routes"][0]["mcp"]["authorization"]["leeway_secs"] = u64::MAX.into();
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("an unbounded leeway must be refused")
+            .to_string();
+        assert!(err.contains("leeway-secs"), "{err}");
+    }
+
+    /// One resource identifier names one route, compared canonically.
+    #[test]
+    fn two_routes_with_the_same_resource_are_refused() {
+        let kdl = mcp_auth_config(&format!(
+            "{}\n{}",
+            mcp_auth_route("a", "/mcp", "https://gw.example.com/mcp"),
+            mcp_auth_route("b", "/mcp2", "HTTPS://GW.example.com/mcp/"),
+        ));
+        let err = Config::from_kdl(&kdl)
+            .expect("parses")
+            .validate()
+            .expect_err("should refuse")
+            .to_string();
+        assert!(err.contains("same resource"), "{err}");
+
+        let kdl = mcp_auth_config(&format!(
+            "{}\n{}",
+            mcp_auth_route("a", "/mcp", "https://gw.example.com/mcp"),
+            mcp_auth_route("b", "/mcp2", "https://gw.example.com/mcp2"),
+        ));
+        Config::from_kdl(&kdl)
+            .expect("parses")
+            .validate()
+            .expect("different resources are fine");
     }
 
     /// An upstream is not orphaned because a route reaches it as its shadow,

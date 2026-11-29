@@ -482,6 +482,10 @@ pub struct RequestContext {
     /// downstream body has been consumed by then and pingora has nothing left
     /// to forward.
     pub(crate) mcp_proxied_call: Option<crate::agentic::multiplex::ProxiedCall>,
+    /// The caller, as its access token says, on an MCP route with
+    /// `authorization`. Set in `request_filter` before the route's policy,
+    /// its agents or the multiplexer see the request.
+    pub(crate) mcp_identity: Option<std::sync::Arc<crate::agentic::oauth::CallerIdentity>>,
     /// The route's agent filters have decided on the request headers.
     ///
     /// Set by `serve_mcp_multiplex`, which runs them before it answers a
@@ -793,6 +797,7 @@ impl RequestContext {
             mcp_listing: None,
             mcp_listing_body: Vec::new(),
             mcp_proxied_call: None,
+            mcp_identity: None,
             request_agents_processed: false,
             validated_request_body: None,
             error_page_body: None,

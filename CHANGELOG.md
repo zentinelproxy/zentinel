@@ -147,6 +147,24 @@ for details.
   are counted in `zentinel_mcp_calls_total` with `decision="unsupported"`.
   [MCP features by route kind](crates/proxy/docs/mcp-protocol-features.md)
   lists what works on each kind of route.
+- MCP routes can be OAuth protected resources (#793, phase 1): an
+  `authorization` block in `mcp` (`resource`, `authorization-server`,
+  `issuer`, `jwks-uri`, `algorithms`, `leeway-secs`, `scopes-supported`,
+  `challenge-scope`). The route publishes its metadata (RFC 9728) at
+  `/.well-known/oauth-protected-resource<path>`, answers a request without a
+  token with `401` and a `WWW-Authenticate` challenge, and accepts only JWT
+  access tokens (RFC 9068) signed by the issuer's keys, issued for `resource`
+  and not expired. The issuer's keys are fetched in the background and kept
+  fresh; when none are available the route answers `503`. The client's
+  `Authorization` header is not passed on to the upstream. `none` and the
+  `HS*` algorithms are refused at load. Tokens must carry the RFC 9068
+  `typ` `at+jwt` unless `require-at-jwt-typ #false` is set, which many
+  authorization servers (sending `typ` `JWT`) need. Two routes may not share
+  a `resource`. Any valid token gets the route's
+  policy; per-scope grants come later. Metrics:
+  `zentinel_mcp_auth_decisions_total{route,outcome}`,
+  `zentinel_mcp_auth_jwks_refresh_total{route,result}`,
+  `zentinel_mcp_auth_jwks_age_seconds{route}`.
 
 ### Documentation
 - A2A streaming (#796): policy and method-keyed rate limits apply when a
