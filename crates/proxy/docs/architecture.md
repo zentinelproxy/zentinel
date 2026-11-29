@@ -425,6 +425,18 @@ ones the upstream may have processed. Pingora marks it retryable too, but the
 proxy checks the request like any other error after it may have been sent: its
 method, then the retry buffer, then `max-attempts`.
 
+The circuit breaker does not count the first attempt at a request when the
+upstream did not process it (REFUSED_STREAM, GOAWAY) and the request is sent
+again: one refused stream, or a connection the upstream is closing, is not a
+failure of the target, and the next attempt answers the request, as it does
+after a connection that failed. The attempts after the first count like any
+other error of the upstream, so the breaker of an upstream that refuses every
+stream still counts its failures, from the second attempt of a request on.
+The first attempt counts too when the request is not sent again, because
+`max-attempts` or the retry buffer stops it. HTTP_1_1_REQUIRED and an invalid
+frame count whichever attempt they are. See "What a request tells the
+breaker".
+
 Pingora's default `error_while_proxy` (since Pingora 0.9) refuses a POST in
 every one of these cases; the proxy differs from it for REFUSED_STREAM, GOAWAY
 and HTTP_1_1_REQUIRED, on purpose.
@@ -461,7 +473,8 @@ the last attempt lets the upstream's response through instead.
 The limit applies to the requests that an HTTP/2 upstream did not process too,
 although the method does not matter for them: with `max-attempts 3`, a POST
 that the upstream answers with REFUSED_STREAM every time is sent to it three
-times, and the client gets a 502.
+times, and the client gets a 502. The first of the three attempts does not
+count against the target's circuit breaker; the other two do.
 
 When `max-attempts` stops a retry after an error, the log says `Not retrying a
 request that may have been sent to the upstream` with `reason` `max_attempts`.
@@ -636,14 +649,16 @@ one breaker, and failures at any of its addresses count together. (The access
 log's `upstream_addr` is the resolved address the request was sent to.) An
 attempt is reported at most once. An error of the upstream after the
 connection was established is reported when it happens, which is also how an
-attempt that a retry replaces is counted. Any other outcome is reported when
-the request ends, for its last attempt:
+attempt that a retry replaces is counted, unless it is the first attempt and
+the upstream did not process it (below). Any other outcome is reported when the
+request ends, for its last attempt:
 
 | Outcome | Reported as |
 |---------|-------------|
 | Status below 500 | Success |
 | Status of 500 or more | Failure |
 | Connection failure, upstream timeout, upstream read or write error | Failure |
+| First attempt: stream refused with REFUSED_STREAM, or GOAWAY for a stream the upstream did not process, and the request is sent again | Not reported: the next attempt decides |
 | Client went away, client body over its limit, request or response refused by an agent or filter | No result |
 
 A request with no result is neither a success nor a failure: it does not
@@ -655,8 +670,19 @@ the attempt before a retry, if it reported nothing.
 `failure_threshold` counts the failures that are reported. An error of the
 upstream after the connection was established counts once per attempt, an
 attempt that a retry replaces included. Any other outcome counts once, for the
-last attempt. A connection failure that a retry replaces, and a 5xx response
-that is discarded for a retry, are not counted.
+last attempt. A connection failure that a retry replaces, a 5xx response that
+is discarded for a retry, and the first attempt at a request that the upstream
+did not process (REFUSED_STREAM, GOAWAY) when a retry replaces it, are not
+counted. The later attempts at that request count, so an upstream that refuses
+every stream opens its breaker one attempt later than it would if the first
+were counted: during the request, when `failure_threshold` is reached within
+its attempts. When the first attempt is not sent again, because
+`max-attempts` or the retry buffer stops it, that error is what the request
+ends with and counts as a failure. (The server's limit of 16 attempts
+stops a request at its sixteenth attempt, which is counted like any attempt
+after the first.) HTTP_1_1_REQUIRED and an invalid frame (GOAWAY with
+PROTOCOL_ERROR) are counted whichever attempt they are, and whether or not the
+request is sent again.
 
 A tool call on an MCP route that fronts several servers is proxied to the
 upstream its prefix names, and is reported the same way. The `initialize` and

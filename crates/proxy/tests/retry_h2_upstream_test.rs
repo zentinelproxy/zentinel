@@ -10,6 +10,11 @@
 //! bounds these retries as it does any other: a request that has made its
 //! attempts is not sent again, whatever its method.
 //!
+//! An attempt the upstream did not process, and that is sent again, is not a
+//! failure of its target: the circuit breaker does not count it. When the
+//! request ends with that error instead, because it is not sent again, the
+//! attempt counts as the failure it is.
+//!
 //! The tests run the real binary against an HTTP/2 server (the `h2` crate) on
 //! a plain socket, reached with `h2c #true`. Where a test needs frames the
 //! `h2` crate does not send (GOAWAY without closing the connection, closing
@@ -88,6 +93,10 @@ enum Fault {
     /// closes the connection without GOAWAY or RST_STREAM: the request may
     /// have been processed.
     DropConnection,
+    /// It answers the first request with a 500, resets the stream of the
+    /// second one with REFUSED_STREAM, and answers every request after them
+    /// with a 200.
+    FailThenRefuseStream,
 }
 
 /// What the backend saw.
@@ -223,13 +232,20 @@ fn spawn_backend(fault: Fault) -> Backend {
                                 }
                                 if fault == Fault::RefuseEveryStream
                                     || (fault == Fault::RefuseStream && number == 0)
+                                    || (fault == Fault::FailThenRefuseStream && number == 1)
                                 {
                                     respond.send_reset(h2::Reason::REFUSED_STREAM);
                                     return;
                                 }
+                                let status = if fault == Fault::FailThenRefuseStream && number == 0
+                                {
+                                    500
+                                } else {
+                                    200
+                                };
                                 state.answered.lock().unwrap().push(length);
                                 let response = http::Response::builder()
-                                    .status(200)
+                                    .status(status)
                                     .header("content-length", 2)
                                     .body(())
                                     .unwrap();
@@ -274,8 +290,25 @@ impl Proxy {
     /// Starts the proxy with `retry_policy` in the route, a `retry-policy`
     /// block or nothing.
     fn start_with(dir: &Path, backend: &Backend, retry_policy: &str) -> Proxy {
+        Proxy::start_with_breaker(dir, backend, retry_policy, UNREACHED_BREAKER)
+    }
+
+    /// Starts the proxy with `retry_policy` in the route and `circuit_breaker`
+    /// (the lines of a `circuit-breaker` block) in the upstream.
+    fn start_with_breaker(
+        dir: &Path,
+        backend: &Backend,
+        retry_policy: &str,
+        circuit_breaker: &str,
+    ) -> Proxy {
         Proxy::launch(dir, |port, metrics_port| {
-            config(port, metrics_port, backend.port, retry_policy)
+            config(
+                port,
+                metrics_port,
+                backend.port,
+                retry_policy,
+                circuit_breaker,
+            )
         })
     }
 
@@ -379,6 +412,30 @@ impl Proxy {
         }
     }
 
+    /// How many lines of the log say, with `message`, something about the
+    /// breaker named `breaker`.
+    fn breaker_events(&self, message: &str, breaker: &str) -> usize {
+        self.log()
+            .lines()
+            .filter(|line| line.contains(message) && line.contains(breaker))
+            .count()
+    }
+
+    /// Waits for the log to say, with `message`, that the breaker named
+    /// `breaker` did it: it is written by another process, and may trail the
+    /// answer the client got.
+    fn wait_for_breaker_event(&self, message: &str, breaker: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.breaker_events(message, breaker) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the log never said {message:?} of the breaker {breaker}; log:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The value of `zentinel_upstream_retries_refused_total` for `reason`, 0
     /// if there is no such series. The metrics answer must be a 200: a failed
     /// read is not a 0.
@@ -423,7 +480,20 @@ impl Drop for Proxy {
     }
 }
 
-fn config(port: u16, metrics_port: u16, backend: u16, retry_policy: &str) -> String {
+/// A breaker that the failures of one request cannot open: the tests that
+/// look at the retries must not have the breaker stop them.
+const UNREACHED_BREAKER: &str = "failure-threshold 1000\nsuccess-threshold 1\ntimeout-seconds 300";
+
+/// A breaker that opens on the first failure of the target.
+const OPENS_ON_ONE_FAILURE: &str = "failure-threshold 1\nsuccess-threshold 1\ntimeout-seconds 300";
+
+fn config(
+    port: u16,
+    metrics_port: u16,
+    backend: u16,
+    retry_policy: &str,
+    circuit_breaker: &str,
+) -> String {
     format!(
         r#"
 system {{ worker-threads 2 }}
@@ -437,11 +507,8 @@ upstreams {{
     upstream "backend" {{
         target "127.0.0.1:{backend}"
         h2c #true
-        // The breaker must not open before max-attempts stops the retries.
         circuit-breaker {{
-            failure-threshold 1000
-            success-threshold 1
-            timeout-seconds 300
+            {circuit_breaker}
         }}
     }}
 }}
@@ -654,4 +721,194 @@ fn a_refused_post_is_sent_again_when_the_route_has_an_attempt_left() {
     assert_eq!(backend.accepted(), 2);
     assert_eq!(backend.answered(), vec![6]);
     assert_eq!(proxy.retries_refused("max_attempts"), 0);
+}
+
+/// The most attempts the server makes at one request, whatever the route's
+/// `retry-policy` says (Pingora's `max_retries`).
+const SERVER_TRIES: usize = 16;
+const BREAKER_OPENED: &str = "Circuit breaker opened";
+const BREAKER_CLOSED: &str = "Circuit breaker closed";
+/// Logged when a half-open period starts over because its trial never came
+/// back, which a trial slot that is given back makes unnecessary.
+const PERIOD_RESTARTED: &str = "half-open trials did not finish in time";
+
+/// The name of the breaker of the backend's target, `<upstream>/<target>`.
+fn breaker_name(backend: &Backend) -> String {
+    format!("backend/127.0.0.1:{}", backend.port)
+}
+
+/// An attempt the upstream did not process, which is sent again and answered,
+/// is not a failure of its target. With a breaker that opens on one failure,
+/// the target keeps taking requests.
+fn check_unprocessed_attempt_that_is_sent_again_is_not_a_failure(fault: Fault) {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_backend(fault);
+    let proxy = Proxy::start_with_breaker(dir.path(), &backend, "", OPENS_ON_ONE_FAILURE);
+
+    for n in 1..=2 {
+        let (status, body) = send(proxy.port, "POST", 6);
+        assert_eq!(
+            (status, body.as_str()),
+            (200, "ok"),
+            "request {n} was not answered; log:\n{}",
+            proxy.log()
+        );
+    }
+
+    assert_eq!(backend.answered(), vec![6, 6]);
+    assert_eq!(
+        proxy.breaker_events(BREAKER_OPENED, &breaker_name(&backend)),
+        0,
+        "the breaker opened on an attempt that was sent again; log:\n{}",
+        proxy.log()
+    );
+}
+
+#[test]
+fn a_refused_stream_that_is_sent_again_does_not_open_the_breaker() {
+    check_unprocessed_attempt_that_is_sent_again_is_not_a_failure(Fault::RefuseStream);
+}
+
+#[test]
+fn a_goaway_before_the_request_that_is_sent_again_does_not_open_the_breaker() {
+    check_unprocessed_attempt_that_is_sent_again_is_not_a_failure(Fault::GoAway);
+}
+
+/// The same error, when the request is not sent again, is what the request
+/// ends with: a failure of the target, which opens the breaker. Once it has,
+/// the proxy refuses the next request without contacting the target, which
+/// would have answered it.
+fn check_refused_stream_that_is_not_sent_again_is_a_failure(retry_policy: &str, body_len: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_backend(Fault::RefuseStream);
+    let proxy = Proxy::start_with_breaker(dir.path(), &backend, retry_policy, OPENS_ON_ONE_FAILURE);
+
+    let (status, _) = send(proxy.port, "POST", body_len);
+    assert_eq!(status, 502, "log:\n{}", proxy.log());
+    proxy.wait_for_breaker_event(BREAKER_OPENED, &breaker_name(&backend));
+
+    let (status, _) = send(proxy.port, "POST", 6);
+    assert_ne!(
+        status,
+        200,
+        "a request reached a target whose breaker had opened; log:\n{}",
+        proxy.log()
+    );
+    // The first request reached the backend once, the second not at all.
+    assert_eq!(backend.accepted(), 1);
+    assert!(backend.answered().is_empty());
+}
+
+/// `max-attempts 1` asks for no retry at all.
+#[test]
+fn a_refused_stream_that_is_not_sent_again_opens_the_breaker() {
+    check_refused_stream_that_is_not_sent_again_is_a_failure(&retry_policy(1), 6);
+}
+
+/// The body no longer fits the retry buffer, so the refused request cannot be
+/// sent again.
+#[test]
+fn a_refused_stream_whose_body_cannot_be_sent_again_opens_the_breaker() {
+    check_refused_stream_that_is_not_sent_again_is_a_failure("", LARGE_BODY_BYTES);
+}
+
+/// Only the first attempt at a request is left out. A target that refuses
+/// every stream is counted from the second attempt on, so its breaker opens
+/// during the first request, on a route that has no `max-attempts` to stop
+/// the attempts first: with 2 failures to open it, after the third attempt.
+/// Once it has opened, the proxy does not contact the target again.
+#[test]
+fn a_target_that_refuses_every_stream_opens_its_breaker_during_the_first_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_backend(Fault::RefuseEveryStream);
+    let proxy = Proxy::start_with_breaker(
+        dir.path(),
+        &backend,
+        "",
+        "failure-threshold 2\nsuccess-threshold 1\ntimeout-seconds 300",
+    );
+    let breaker = breaker_name(&backend);
+
+    let (status, _) = send(proxy.port, "POST", 6);
+    assert_ne!(status, 200, "log:\n{}", proxy.log());
+    proxy.wait_for_breaker_event(BREAKER_OPENED, &breaker);
+    let reached = backend.accepted();
+    assert!(
+        reached < SERVER_TRIES,
+        "the backend refused {reached} attempts of one request: the breaker did not open before \
+         the server's limit of {SERVER_TRIES}; log:\n{}",
+        proxy.log()
+    );
+
+    let (status, _) = send(proxy.port, "POST", 6);
+    assert_ne!(status, 200, "log:\n{}", proxy.log());
+    assert_eq!(
+        backend.accepted(),
+        reached,
+        "a request reached a target whose breaker had opened; log:\n{}",
+        proxy.log()
+    );
+    assert_eq!(proxy.breaker_events(BREAKER_OPENED, &breaker), 1);
+}
+
+/// A half-open trial whose first attempt the upstream refuses is not failed
+/// by it: the attempt gives its slot back when the request is sent again, the
+/// second attempt takes it, and its answer closes the breaker.
+///
+/// The backend answers its first request with a 500, which opens the breaker.
+/// The first request that reaches the backend after that is the trial.
+#[test]
+fn a_half_open_trial_whose_stream_is_refused_and_sent_again_closes_the_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_backend(Fault::FailThenRefuseStream);
+    let proxy = Proxy::start_with_breaker(
+        dir.path(),
+        &backend,
+        "",
+        "failure-threshold 1\nsuccess-threshold 1\ntimeout-seconds 1\nhalf-open-max-requests 1",
+    );
+    let breaker = breaker_name(&backend);
+
+    let (status, _) = send(proxy.port, "POST", 6);
+    assert_eq!(status, 500, "log:\n{}", proxy.log());
+    proxy.wait_for_breaker_event(BREAKER_OPENED, &breaker);
+
+    // The proxy refuses requests until the breaker is half-open.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (status, body) = loop {
+        let reached = backend.accepted();
+        let (status, body) = send(proxy.port, "POST", 6);
+        if backend.accepted() > reached {
+            break (status, body);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no request was let through as a trial; log:\n{}",
+            proxy.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "ok"),
+        "the trial was not answered; log:\n{}",
+        proxy.log()
+    );
+    assert_eq!(backend.accepted(), 3);
+    // The breaker is closed again: the next request is answered.
+    proxy.wait_for_breaker_event(BREAKER_CLOSED, &breaker);
+    let (status, body) = send(proxy.port, "POST", 6);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "ok"),
+        "the request after the trial was not answered; log:\n{}",
+        proxy.log()
+    );
+    assert_eq!(proxy.breaker_events(BREAKER_OPENED, &breaker), 1);
+    assert!(
+        !proxy.log().contains(PERIOD_RESTARTED),
+        "the half-open period started over; log:\n{}",
+        proxy.log()
+    );
 }
