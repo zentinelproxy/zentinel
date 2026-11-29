@@ -4302,39 +4302,6 @@ impl ProxyHttp for ZentinelProxy {
             "Error during proxy operation"
         );
 
-        // Record failure with circuit breaker via upstream pool
-        // This is done asynchronously since we can't await in a sync fn.
-        //
-        // Only for an error of the upstream itself (its connection, a
-        // timeout, a read or write error), not one raised by a filter or the
-        // proxy.
-        //
-        // Not for an error the client caused -- an oversized body refused
-        // mid-stream, a client that went away. The peer did nothing wrong,
-        // and counting these let a client trip the circuit breaker on a
-        // healthy upstream. The same goes for a request an agent refused on
-        // its body: the upstream request is abandoned because of the
-        // refusal, not because the peer failed (#610).
-        if is_upstream_error(&e) && !ctx.response_blocked && !ctx.request_refused_by_agent {
-            // Counted here, once for this attempt; `logging` leaves it out.
-            ctx.attempt_failure_reported = true;
-            // The target this attempt selected, as configured, which the
-            // pool's breakers are keyed by. It is recorded when the peer is
-            // selected; the peer's address is the target only when that was
-            // configured as an address.
-            let target = ctx
-                .selected_upstream_target
-                .clone()
-                .unwrap_or_else(|| peer.address().to_string());
-            let upstream_pools = self.upstream_pools.clone();
-            let upstream_id_owned = upstream_id.to_string();
-            tokio::spawn(async move {
-                if let Some(pool) = upstream_pools.get(&upstream_id_owned).await {
-                    pool.report_result(&target, false).await;
-                }
-            });
-        }
-
         // Metrics tracking
         self.metrics
             .record_blocked_request(&format!("proxy_error_{:?}", error_type));
@@ -4436,6 +4403,60 @@ impl ProxyHttp for ZentinelProxy {
                     "Error is retryable, will attempt retry"
                 ),
             }
+        }
+
+        // Record failure with circuit breaker via upstream pool
+        // This is done asynchronously since we can't await in a sync fn.
+        //
+        // Only for an error of the upstream itself (its connection, a
+        // timeout, a read or write error), not one raised by a filter or the
+        // proxy.
+        //
+        // Not for an error the client caused -- an oversized body refused
+        // mid-stream, a client that went away. The peer did nothing wrong,
+        // and counting these let a client trip the circuit breaker on a
+        // healthy upstream. The same goes for a request an agent refused on
+        // its body: the upstream request is abandoned because of the
+        // refusal, not because the peer failed (#610).
+        //
+        // Not for the first attempt at a request when the upstream did not
+        // process it (a stream it reset with REFUSED_STREAM, a stream above
+        // the last stream id of its GOAWAY) and the request is sent again:
+        // one such refusal is an upstream shutting down or at its stream
+        // limit, not a failure, and the next attempt answers the request, as
+        // it does after a connection that failed. The attempts after the
+        // first are counted, so an upstream that refuses every stream still
+        // opens its breaker, within the request, from the second attempt on.
+        // When the request is not sent again (the route's `max-attempts`, a
+        // body the retry buffer cannot replay) this error is what it ends
+        // with, and it is counted here like any other. So is the attempt at
+        // which the server's limit of 16 stops the request: it is never the
+        // first.
+        let replaced_unprocessed_first_attempt = ctx.request_attempts <= 1
+            && enhanced_error.retry == RetryType::Decided(true)
+            && upstream_did_not_process(origin, &error_type);
+        if is_upstream_error(&enhanced_error)
+            && !ctx.response_blocked
+            && !ctx.request_refused_by_agent
+            && !replaced_unprocessed_first_attempt
+        {
+            // Counted here, once for this attempt; `logging` leaves it out.
+            ctx.attempt_failure_reported = true;
+            // The target this attempt selected, as configured, which the
+            // pool's breakers are keyed by. It is recorded when the peer is
+            // selected; the peer's address is the target only when that was
+            // configured as an address.
+            let target = ctx
+                .selected_upstream_target
+                .clone()
+                .unwrap_or_else(|| peer.address().to_string());
+            let upstream_pools = self.upstream_pools.clone();
+            let upstream_id_owned = upstream_id.to_string();
+            tokio::spawn(async move {
+                if let Some(pool) = upstream_pools.get(&upstream_id_owned).await {
+                    pool.report_result(&target, false).await;
+                }
+            });
         }
 
         enhanced_error
@@ -4991,6 +5012,28 @@ impl RetryOrigin {
             Self::DecidedHere
         }
     }
+}
+
+/// Whether the upstream is known not to have processed the request an attempt
+/// sent, from who decided to send it again and the type of the error.
+///
+/// Pingora's HTTP/2 client returns an `H2Error` already marked retryable for a
+/// stream the upstream reset with REFUSED_STREAM, and for a GOAWAY with
+/// NO_ERROR that reached the stream before its response header: when the
+/// request header is sent on a connection that has already received the
+/// GOAWAY, and when the response header is read. RFC 9113 section 8.7 says the
+/// upstream processed neither. A write of the request body to a stream that
+/// has closed is not marked: `send_data` fails with a `WriteError`, and a wait
+/// for capacity with an `H2Error` that has no `h2` error behind it. They are
+/// decided here, and are not retried.
+///
+/// The other errors Pingora marks do not say so: `H2Downgrade`
+/// (HTTP_1_1_REQUIRED) is the upstream asking for HTTP/1.1, which section 8.7
+/// does not cover, and `InvalidH2` is [decided here](RetryOrigin::DecidedHere).
+/// A response status that `should_retry_response` approved is an answer from
+/// the upstream.
+fn upstream_did_not_process(origin: RetryOrigin, error_type: &ErrorType) -> bool {
+    origin == RetryOrigin::MarkedOnArrival && matches!(error_type, ErrorType::H2Error)
 }
 
 /// What decides whether a request that failed after it may have been sent to
@@ -8258,7 +8301,9 @@ mod target_outcome_tests {
 
 #[cfg(test)]
 mod replay_refusal_tests {
-    use super::{attempts_used_up, ReplayCheck, ReplayRefusal, RetryOrigin};
+    use super::{
+        attempts_used_up, upstream_did_not_process, ReplayCheck, ReplayRefusal, RetryOrigin,
+    };
     use pingora::prelude::{ErrorType, RetryType};
 
     /// The check for a retry decided in `error_while_proxy`.
@@ -8458,6 +8503,45 @@ mod replay_refusal_tests {
             RetryOrigin::of(RetryType::ReusedOnly, &ErrorType::ConnectionClosed),
             RetryOrigin::DecidedHere
         );
+    }
+
+    /// The errors Pingora's HTTP/2 client marks for a stream the upstream
+    /// refused or a GOAWAY that reached the stream are the ones the upstream
+    /// did not process (RFC 9113 section 8.7).
+    #[test]
+    fn a_marked_h2_error_is_one_the_upstream_did_not_process() {
+        let origin = RetryOrigin::of(RetryType::Decided(true), &ErrorType::H2Error);
+        assert!(upstream_did_not_process(origin, &ErrorType::H2Error));
+    }
+
+    /// HTTP_1_1_REQUIRED is the upstream asking for HTTP/1.1, which section
+    /// 8.7 does not cover; a status that `should_retry_response` approved is
+    /// an answer; `InvalidH2` is decided here. All three are counted.
+    #[test]
+    fn the_other_marked_errors_are_not_ones_the_upstream_did_not_process() {
+        for error_type in [
+            ErrorType::H2Downgrade,
+            ErrorType::HTTPStatus(503),
+            ErrorType::InvalidH2,
+        ] {
+            let origin = RetryOrigin::of(RetryType::Decided(true), &error_type);
+            assert!(
+                !upstream_did_not_process(origin, &error_type),
+                "{error_type:?}"
+            );
+        }
+    }
+
+    /// An `H2Error` that reaches the hook unmarked, such as an I/O error on a
+    /// reused connection, is decided here: the upstream may have processed the
+    /// request.
+    #[test]
+    fn an_unmarked_h2_error_is_not_one_the_upstream_did_not_process() {
+        for arrived in [RetryType::ReusedOnly, RetryType::Decided(false)] {
+            let origin = RetryOrigin::of(arrived, &ErrorType::H2Error);
+            assert_eq!(origin, RetryOrigin::DecidedHere);
+            assert!(!upstream_did_not_process(origin, &ErrorType::H2Error));
+        }
     }
 
     #[test]
