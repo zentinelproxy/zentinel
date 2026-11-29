@@ -648,6 +648,10 @@ attempt that a retry replaces included. Any other outcome counts once, for the
 last attempt. A connection failure that a retry replaces, and a 5xx response
 that is discarded for a retry, are not counted.
 
+A tool call on an MCP route that fronts several servers is proxied to the
+upstream its prefix names, and is reported the same way. The `initialize` and
+listing requests the gateway makes itself are not reported.
+
 Shadow requests are never half-open trials: while a target's breaker is open
 or half-open it receives no shadow traffic.
 
