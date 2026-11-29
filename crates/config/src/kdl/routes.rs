@@ -10,17 +10,19 @@ use zentinel_common::budget::{
     TokenBudgetConfig,
 };
 
-use crate::agentic::{A2aConfig, McpConfig, McpUpstream, UninspectableBody, UnknownMethods};
+use crate::agentic::{
+    A2aConfig, McpAuthorization, McpConfig, McpUpstream, UninspectableBody, UnknownMethods,
+};
 use crate::filters::RateLimitKey;
 use crate::{kdl::retrypolicy_helper::parse_retry_policy, routes::*};
 use zentinel_common::types::ByteSize;
 
 use super::helpers::{
-    get_arg_string, get_bool_entry, get_first_arg_string, get_float_entry, get_status_entry,
-    get_string_entry, get_u32_entry, get_u64_entry, get_unique, get_unique_child, get_usize_entry,
-    int_setting, node_args, node_value, number_of, property_string, reject_repeated,
-    reject_repeated_header_names, reject_repeated_names, status_args, string_arg_at, string_args,
-    EXPECT_NUMBER,
+    get_arg_string, get_bool_entry, get_first_arg_string, get_float_entry, get_int_entry,
+    get_status_entry, get_string_entry, get_u32_entry, get_u64_entry, get_unique, get_unique_child,
+    get_usize_entry, int_setting, node_args, node_value, number_of, property_string,
+    reject_repeated, reject_repeated_header_names, reject_repeated_names, status_args,
+    string_arg_at, string_args, string_args_of_children, EXPECT_NUMBER,
 };
 
 /// Recognized child node names inside a `route` block.
@@ -761,7 +763,7 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
 
     if let Some(children) = node.children() {
         reject_repeated(children, |name| {
-            matches!(name, "methods" | "tools" | "upstreams")
+            matches!(name, "methods" | "tools" | "upstreams" | "authorization")
         })?;
         for child in children.nodes() {
             match child.name().value() {
@@ -778,6 +780,9 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                 "upstreams" => {
                     config.upstreams = parse_mcp_upstreams(child)?;
                 }
+                "authorization" => {
+                    config.authorization = Some(parse_mcp_authorization(child)?);
+                }
                 // Scalars already read above; anything else is a mistake worth
                 // naming, since a silently ignored key in a security policy is
                 // how a policy stops applying without anyone noticing.
@@ -790,7 +795,8 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                     return Err(anyhow::anyhow!(
                         "Unknown setting '{other}' in mcp block. Valid settings: \
                          require-validated-version, validate-param-headers, filter-tool-list, \
-                         session-key, on-uninspectable-body, methods, tools, upstreams"
+                         session-key, on-uninspectable-body, methods, tools, upstreams, \
+                         authorization"
                     ))
                 }
             }
@@ -798,6 +804,139 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
     }
 
     Ok(config)
+}
+
+/// Settings an `mcp { authorization { } }` block takes.
+const MCP_AUTHORIZATION_KEYS: &[&str] = &[
+    "resource",
+    "authorization-server",
+    "issuer",
+    "jwks-uri",
+    "algorithms",
+    "leeway-secs",
+    "scopes-supported",
+    "challenge-scope",
+    "require-at-jwt-typ",
+];
+
+/// Parse the `authorization` block of a route's `mcp` block.
+///
+/// ```kdl
+/// authorization {
+///     resource "https://gw.example.com/mcp"
+///     authorization-server "https://auth.example.com"
+///     issuer "https://auth.example.com"            // default: the only server
+///     jwks-uri "https://auth.example.com/jwks.json"
+///     algorithms "RS256" "ES256" "EdDSA"           // default: all supported
+///     leeway-secs 60
+///     scopes-supported "mcp:read" "mcp:call"
+///     challenge-scope "mcp:read"
+///     require-at-jwt-typ #true                     // RFC 9068 `typ`
+/// }
+/// ```
+///
+/// Reads the block and fills the defaults; the checks on the values are
+/// [`McpAuthorization::validate`], shared with JSON and TOML configurations.
+fn parse_mcp_authorization(node: &kdl::KdlNode) -> Result<McpAuthorization> {
+    use crate::agentic::{
+        DEFAULT_AUTH_LEEWAY_SECS, MAX_AUTH_LEEWAY_SECS, SUPPORTED_JWT_ALGORITHMS,
+    };
+
+    if let Some(children) = node.children() {
+        reject_repeated(children, |name| {
+            name != "authorization-server" && name != "scopes-supported" && name != "algorithms"
+        })?;
+        for child in children.nodes() {
+            let name = child.name().value();
+            if !MCP_AUTHORIZATION_KEYS.contains(&name) {
+                return Err(anyhow::anyhow!(
+                    "Unknown setting '{name}' in mcp authorization block. Valid settings: {}",
+                    MCP_AUTHORIZATION_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "mcp authorization takes a block of settings, not values on the same line"
+        ));
+    }
+
+    let resource = get_string_entry(node, "resource")?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "mcp authorization needs a resource: the URL clients use to reach this route, \
+             e.g. resource \"https://gw.example.com/mcp\""
+        )
+    })?;
+
+    let authorization_servers = string_args_of_children(node, "authorization-server")?;
+    if authorization_servers.is_empty() {
+        return Err(anyhow::anyhow!(
+            "mcp authorization needs at least one authorization-server"
+        ));
+    }
+
+    let issuer = match get_string_entry(node, "issuer")? {
+        Some(issuer) => issuer,
+        None if authorization_servers.len() == 1 => authorization_servers[0].clone(),
+        None => {
+            return Err(anyhow::anyhow!(
+                "mcp authorization lists {} authorization servers and so needs an issuer: \
+                 the 'iss' every token must carry",
+                authorization_servers.len()
+            ))
+        }
+    };
+
+    let jwks_uri = get_string_entry(node, "jwks-uri")?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "mcp authorization needs a jwks-uri: where the issuer publishes its signing keys"
+        )
+    })?;
+
+    let written = string_args_of_children(node, "algorithms")?;
+    let algorithms = if written.is_empty() && get_unique_child(node, "algorithms")?.is_none() {
+        SUPPORTED_JWT_ALGORITHMS
+            .iter()
+            .map(|a| a.to_string())
+            .collect()
+    } else {
+        let mut algorithms: Vec<String> = Vec::new();
+        for alg in written {
+            if !algorithms.contains(&alg) {
+                algorithms.push(alg);
+            }
+        }
+        algorithms
+    };
+
+    let leeway_secs = match get_int_entry(node, "leeway-secs")? {
+        None => DEFAULT_AUTH_LEEWAY_SECS,
+        Some(value) => {
+            let leeway = get_unique_child(node, "leeway-secs")?.unwrap_or(node);
+            super::helpers::int_setting_in(
+                leeway,
+                "leeway-secs",
+                value,
+                0,
+                i128::from(MAX_AUTH_LEEWAY_SECS),
+            )?
+        }
+    };
+
+    let auth = McpAuthorization {
+        resource,
+        authorization_servers,
+        issuer,
+        jwks_uri,
+        algorithms,
+        leeway_secs,
+        scopes_supported: string_args_of_children(node, "scopes-supported")?,
+        challenge_scope: get_string_entry(node, "challenge-scope")?,
+        require_at_jwt_typ: get_bool_entry(node, "require-at-jwt-typ")?.unwrap_or(true),
+    };
+    auth.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(auth)
 }
 
 /// Parse a route's `a2a` block.
@@ -2773,6 +2912,233 @@ mod tests {
         fn filter_tool_list_defaults_on() {
             let route = route_with("    mcp {\n      tools {\n        deny \"x\"\n      }\n    }");
             assert!(route.mcp.expect("parsed").filter_tool_list);
+        }
+
+        mod authorization {
+            use super::*;
+
+            fn block(settings: &str) -> String {
+                format!("    mcp {{\n      authorization {{\n{settings}\n      }}\n    }}")
+            }
+
+            const MINIMAL: &str = "        resource \"https://gw.example.com/mcp\"\n\
+                 \x20       authorization-server \"https://auth.example.com\"\n\
+                 \x20       jwks-uri \"https://auth.example.com/jwks.json\"";
+
+            fn parsed(settings: &str) -> McpAuthorization {
+                route_with(&block(settings))
+                    .mcp
+                    .expect("mcp")
+                    .authorization
+                    .expect("authorization")
+            }
+
+            fn refused(settings: &str) -> String {
+                route_result(&block(settings))
+                    .expect_err("should refuse")
+                    .to_string()
+            }
+
+            #[test]
+            fn a_route_without_the_block_authenticates_nobody() {
+                let route =
+                    route_with("    mcp {\n      tools {\n        deny \"x\"\n      }\n    }");
+                assert!(route.mcp.expect("parsed").authorization.is_none());
+            }
+
+            #[test]
+            fn the_minimal_block_gets_its_defaults() {
+                let auth = parsed(MINIMAL);
+                assert_eq!(auth.resource, "https://gw.example.com/mcp");
+                assert_eq!(auth.authorization_servers, ["https://auth.example.com"]);
+                assert_eq!(auth.issuer, "https://auth.example.com", "the only server");
+                assert_eq!(auth.jwks_uri, "https://auth.example.com/jwks.json");
+                assert_eq!(auth.leeway_secs, 60);
+                assert_eq!(
+                    auth.algorithms,
+                    crate::agentic::SUPPORTED_JWT_ALGORITHMS
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                );
+                assert!(auth.scopes_supported.is_empty());
+                assert!(auth.challenge_scope.is_none());
+            }
+
+            #[test]
+            fn every_setting_is_read() {
+                let auth = parsed(
+                    "        resource \"https://gw.example.com/mcp\"\n\
+                     \x20       authorization-server \"https://a.example.com\"\n\
+                     \x20       authorization-server \"https://b.example.com\"\n\
+                     \x20       issuer \"https://b.example.com\"\n\
+                     \x20       jwks-uri \"https://b.example.com/jwks\"\n\
+                     \x20       algorithms \"ES256\" \"EdDSA\"\n\
+                     \x20       leeway-secs 5\n\
+                     \x20       scopes-supported \"mcp:read\" \"mcp:call\"\n\
+                     \x20       challenge-scope \"mcp:read\"",
+                );
+                assert_eq!(
+                    auth.authorization_servers,
+                    ["https://a.example.com", "https://b.example.com"]
+                );
+                assert_eq!(auth.issuer, "https://b.example.com");
+                assert_eq!(auth.algorithms, ["ES256", "EdDSA"]);
+                assert_eq!(auth.leeway_secs, 5);
+                assert_eq!(auth.scopes_supported, ["mcp:read", "mcp:call"]);
+                assert_eq!(auth.challenge_scope.as_deref(), Some("mcp:read"));
+            }
+
+            #[test]
+            fn several_servers_need_an_issuer() {
+                let err = refused(
+                    "        resource \"https://gw.example.com/mcp\"\n\
+                     \x20       authorization-server \"https://a.example.com\"\n\
+                     \x20       authorization-server \"https://b.example.com\"\n\
+                     \x20       jwks-uri \"https://b.example.com/jwks\"",
+                );
+                assert!(err.contains("needs an issuer"), "{err}");
+            }
+
+            #[test]
+            fn each_required_setting_is_required() {
+                let without = |key: &str| {
+                    MINIMAL
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with(key))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                assert!(refused(&without("resource")).contains("needs a resource"));
+                assert!(refused(&without("authorization-server"))
+                    .contains("at least one authorization-server"));
+                assert!(refused(&without("jwks-uri")).contains("needs a jwks-uri"));
+            }
+
+            #[test]
+            fn none_and_hmac_algorithms_are_refused() {
+                for alg in ["none", "HS256", "hs512", "NONE"] {
+                    let err = refused(&format!(
+                        "{MINIMAL}\n        algorithms \"RS256\" \"{alg}\""
+                    ));
+                    assert!(err.contains("is refused"), "{alg}: {err}");
+                }
+            }
+
+            #[test]
+            fn an_unknown_algorithm_is_refused() {
+                let err = refused(&format!("{MINIMAL}\n        algorithms \"RS1\""));
+                assert!(err.contains("Unknown mcp authorization algorithm"), "{err}");
+            }
+
+            #[test]
+            fn an_empty_algorithm_list_is_refused() {
+                let err = refused(&format!("{MINIMAL}\n        algorithms"));
+                assert!(err.contains("would accept no token"), "{err}");
+            }
+
+            #[test]
+            fn leeway_is_bounded() {
+                assert_eq!(
+                    parsed(&format!("{MINIMAL}\n        leeway-secs 300")).leeway_secs,
+                    300
+                );
+                assert_eq!(
+                    parsed(&format!("{MINIMAL}\n        leeway-secs 0")).leeway_secs,
+                    0
+                );
+                let err = refused(&format!("{MINIMAL}\n        leeway-secs 301"));
+                assert!(err.contains("leeway-secs"), "{err}");
+                assert!(
+                    refused(&format!("{MINIMAL}\n        leeway-secs -1")).contains("leeway-secs")
+                );
+            }
+
+            #[test]
+            fn plain_http_is_refused_except_to_loopback() {
+                let err = refused(&MINIMAL.replace(
+                    "https://auth.example.com/jwks.json",
+                    "http://auth.example.com/jwks.json",
+                ));
+                assert!(
+                    err.contains("jwks-uri") && err.contains("https://"),
+                    "{err}"
+                );
+                let auth = parsed(
+                    &MINIMAL
+                        .replace(
+                            "https://auth.example.com/jwks.json",
+                            "http://127.0.0.1:9/jwks",
+                        )
+                        .replace("https://gw.example.com/mcp", "http://localhost:8080/mcp"),
+                );
+                assert_eq!(auth.jwks_uri, "http://127.0.0.1:9/jwks");
+                let err = refused(
+                    &MINIMAL.replace("https://gw.example.com/mcp", "http://gw.example.com/mcp"),
+                );
+                assert!(err.contains("resource"), "{err}");
+            }
+
+            #[test]
+            fn a_resource_that_is_not_an_absolute_url_is_refused() {
+                for bad in ["/mcp", "gw.example.com/mcp", "https://gw.example.com/mcp#x"] {
+                    let err = refused(&MINIMAL.replace("https://gw.example.com/mcp", bad));
+                    assert!(err.contains("resource"), "{bad}: {err}");
+                }
+                let err = refused(&MINIMAL.replace(
+                    "https://gw.example.com/mcp",
+                    "https://gw.example.com/mcp?tenant=a",
+                ));
+                assert!(err.contains("must not have a query"), "{err}");
+            }
+
+            #[test]
+            fn a_challenge_scope_must_be_supported_when_scopes_are_listed() {
+                let err = refused(&format!(
+                    "{MINIMAL}\n        scopes-supported \"mcp:read\"\n        challenge-scope \"mcp:write\""
+                ));
+                assert!(err.contains("not in scopes-supported"), "{err}");
+                let auth = parsed(&format!("{MINIMAL}\n        challenge-scope \"a b\""));
+                assert_eq!(auth.challenge_scope.as_deref(), Some("a b"));
+            }
+
+            #[test]
+            fn a_scope_that_would_break_the_challenge_header_is_refused() {
+                let err = refused(&format!("{MINIMAL}\n        challenge-scope \"a\\\"b\""));
+                assert!(err.contains("challenge-scope"), "{err}");
+                let err = refused(&format!(
+                    "{MINIMAL}\n        scopes-supported \"two words\""
+                ));
+                assert!(err.contains("not a valid scope"), "{err}");
+            }
+
+            #[test]
+            fn unknown_and_repeated_settings_are_refused() {
+                let err = refused(&format!("{MINIMAL}\n        audience \"x\""));
+                assert!(err.contains("Unknown setting 'audience'"), "{err}");
+                let err = refused(&format!(
+                    "{MINIMAL}\n        jwks-uri \"https://x.example.com/j\""
+                ));
+                assert!(err.contains("jwks-uri"), "{err}");
+            }
+
+            #[test]
+            fn the_typ_check_is_on_unless_turned_off() {
+                assert!(parsed(MINIMAL).require_at_jwt_typ);
+                assert!(
+                    !parsed(&format!("{MINIMAL}\n        require-at-jwt-typ #false"))
+                        .require_at_jwt_typ
+                );
+            }
+
+            #[test]
+            fn the_block_is_written_once() {
+                let err = route_result(&format!(
+                    "    mcp {{\n      authorization {{\n{MINIMAL}\n      }}\n      authorization {{\n{MINIMAL}\n      }}\n    }}"
+                ))
+                .expect_err("should refuse");
+                assert!(err.to_string().contains("authorization"), "{err}");
+            }
         }
 
         mod multiplexing {
