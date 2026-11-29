@@ -19,6 +19,10 @@
 # agents (WAF, rate limiter, denylist).
 # See https://zentinelproxy.io/docs/deployment/bundle/
 #
+# Verification: the archive is checked against its .sha256 file and, when
+# cosign is installed, against its Sigstore signature from the release
+# workflow. ZENTINEL_REQUIRE_SIGNATURE=1 makes the signature check mandatory.
+#
 # Options:
 #   --help              Show help message
 #   --enable-service    Enable and start zentinel.service after install
@@ -129,6 +133,51 @@ get_latest_version() {
     rm -f "$tmp_releases"
 }
 
+# Check the archive's Sigstore signature. The release workflow signs every archive with cosign (keyless), so a
+# valid signature shows the file was built and signed by .github/workflows/release.yml in this repository at a
+# release tag, not uploaded by hand. The checksum next to the file cannot show that: whoever can replace the
+# archive can replace its .sha256 too.
+#
+# Runs when cosign is installed. ZENTINEL_REQUIRE_SIGNATURE=1 makes a missing cosign or bundle an error;
+# ZENTINEL_SKIP_SIGNATURE=1 skips the check.
+SIGNER_IDENTITY_REGEXP="^https://github\\.com/${REPO}/\\.github/workflows/release\\.yml@refs/tags/"
+SIGNER_ISSUER="https://token.actions.githubusercontent.com"
+
+verify_signature() {
+    local url="$1"
+    local file="$2"
+
+    if [ "${ZENTINEL_SKIP_SIGNATURE:-0}" = "1" ]; then
+        warn "Skipping signature verification (ZENTINEL_SKIP_SIGNATURE=1)"
+        return 0
+    fi
+
+    if ! command -v cosign >/dev/null 2>&1; then
+        if [ "${ZENTINEL_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+            error "cosign is required to verify the signature (ZENTINEL_REQUIRE_SIGNATURE=1) but was not found"
+        fi
+        info "cosign not found; skipping the signature check (install cosign to verify releases)"
+        return 0
+    fi
+
+    info "Verifying signature..."
+    if ! curl -fsSL -o "${file}.bundle" "${url}.bundle" 2>/dev/null; then
+        if [ "${ZENTINEL_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+            error "No signature bundle for this release (ZENTINEL_REQUIRE_SIGNATURE=1)"
+        fi
+        warn "Signature bundle not available (releases before signing began), skipping"
+        return 0
+    fi
+
+    if ! cosign verify-blob --bundle "${file}.bundle" \
+        --certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP" \
+        --certificate-oidc-issuer "$SIGNER_ISSUER" \
+        "$file" >/dev/null 2>&1; then
+        error "Signature verification failed! The archive was not signed by the ${REPO} release workflow."
+    fi
+    success "Signature verified (signed by the ${REPO} release workflow)"
+}
+
 # Download and verify the binary
 download_binary() {
     local version="$1"
@@ -176,6 +225,8 @@ download_binary() {
     else
         warn "Checksum file not available, skipping verification"
     fi
+
+    verify_signature "$url" "${tmp_dir}/${artifact}"
 
     # Extract the tarball
     info "Extracting..."
