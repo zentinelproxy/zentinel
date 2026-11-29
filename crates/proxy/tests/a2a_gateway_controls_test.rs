@@ -1,7 +1,9 @@
 //! An `a2a` route gets the gateway controls an `mcp` route has: a refused
 //! method is answered as a JSON-RPC error and never forwarded, rate limits can
 //! be keyed on the method, calls are counted per method and decision, and the
-//! agent card is served rewritten to the route's policy.
+//! agent card is served rewritten to the route's policy. The streaming
+//! methods are policed and limited when the stream starts, and are held to
+//! the upstream read timeout per read, not for the whole stream.
 //!
 //! Runs the real binary against an A2A agent stub.
 
@@ -16,9 +18,10 @@ mod support;
 use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An A2A agent stub. Serves its card at the well-known path, answers
-/// `SendStreamingMessage` with three events a second and a half apart, and
-/// any other call with a result. Records `"<METHOD> <path> <body>"` for every
-/// request it is sent.
+/// `SendStreamingMessage` and `SubscribeToTask` with three events a second
+/// and a half apart (three and a half seconds apart when the body says
+/// `"slow"`), and any other call with a result. Records
+/// `"<METHOD> <path> <body>"` for every request it is sent.
 fn spawn_agent(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -78,7 +81,13 @@ fn spawn_agent(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
                     .ok()
                     .and_then(|v| v.get("id").cloned())
                     .unwrap_or(serde_json::Value::Null);
-                if body.contains("\"SendStreamingMessage\"") {
+                if body.contains("\"SendStreamingMessage\"") || body.contains("\"SubscribeToTask\"")
+                {
+                    let gap = if body.contains("\"slow\"") {
+                        3500
+                    } else {
+                        1500
+                    };
                     if write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -90,7 +99,7 @@ fn spawn_agent(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
                     }
                     for n in 0..3 {
                         if n > 0 {
-                            std::thread::sleep(Duration::from_millis(1500));
+                            std::thread::sleep(Duration::from_millis(gap));
                         }
                         let event = serde_json::json!({"jsonrpc":"2.0","id":id,
                             "result":{"statusUpdate":{"n":n}}});
@@ -134,15 +143,24 @@ fn send(port: u16, request: &str) -> (u16, String) {
 
 /// Call an A2A method with JSON-RPC id 42.
 fn call(port: u16, method: &str) -> (u16, String) {
+    call_at(
+        port,
+        "/",
+        method,
+        serde_json::json!({"message": {"role": "ROLE_USER", "parts": [{"text": "hi"}]}}),
+    )
+}
+
+/// Call an A2A method at `path` with `params` and JSON-RPC id 42.
+fn call_at(port: u16, path: &str, method: &str, params: serde_json::Value) -> (u16, String) {
     let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 42, "method": method,
-        "params": {"message": {"role": "ROLE_USER", "parts": [{"text": "hi"}]}}
+        "jsonrpc": "2.0", "id": 42, "method": method, "params": params
     })
     .to_string();
     send(
         port,
         &format!(
-            "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
              Content-Type: application/json\r\nA2A-Version: 1.0\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         ),
@@ -202,7 +220,9 @@ impl Setup {
 
 /// An `a2a` route in front of the stub: `CancelTask` and push-notification
 /// configuration refused, one call per second per method, the card's
-/// JSON-RPC URL pointed at the gateway, and a 2-second read timeout.
+/// JSON-RPC URL pointed at the gateway, and a 2-second read timeout. Under
+/// `/read-only`, a route refusing both streaming methods. The listener's
+/// request timeout is one second, shorter than any stream the stub sends.
 fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let (agent_listener, agent_port) = listen_local();
@@ -217,6 +237,7 @@ listeners {{
     listener "http" {{
         address "127.0.0.1:{port}"
         protocol "http"
+        request-timeout-secs 1
     }}
 }}
 upstreams {{
@@ -233,6 +254,15 @@ filters {{
     }}
 }}
 routes {{
+    route "read-only" {{
+        matches {{ path-prefix "/read-only" }}
+        upstream "agent"
+        a2a {{
+            methods {{
+                deny "SendStreamingMessage" "SubscribeToTask"
+            }}
+        }}
+    }}
     route "agent" {{
         matches {{ path-prefix "/" }}
         upstream "agent"
@@ -372,4 +402,99 @@ fn limits_apply_to_a_stream_and_the_timeout_is_per_read() {
     );
     assert_eq!(setup.forwarded("SendStreamingMessage"), 1);
     assert_eq!(setup.calls("SendStreamingMessage", "rate_limited"), 1);
+}
+
+/// `SubscribeToTask`, the other streaming method, is limited at stream start
+/// in the same way, and a route that refuses the streaming methods refuses
+/// them before a stream is opened: a JSON-RPC error, nothing forwarded.
+#[test]
+fn subscribing_is_limited_and_policed_when_the_stream_starts() {
+    let setup = setup();
+    let port = setup.port;
+    let params = serde_json::json!({"id": "task-1"});
+    let first = {
+        let params = params.clone();
+        std::thread::spawn(move || call_at(port, "/", "SubscribeToTask", params))
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let (status, raw) = call_at(setup.port, "/", "SubscribeToTask", params.clone());
+    assert_eq!(status, 429, "{raw}");
+    assert_eq!(json_body(&raw)["id"], 42, "{raw}");
+
+    let (status, raw) = first.join().unwrap();
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(raw.matches("statusUpdate").count(), 3, "{raw}");
+    assert_eq!(setup.calls("SubscribeToTask", "rate_limited"), 1);
+
+    for method in ["SendStreamingMessage", "SubscribeToTask"] {
+        let (status, raw) = call_at(setup.port, "/read-only/", method, params.clone());
+        assert_eq!(status, 403, "{method}: {raw}");
+        let doc = json_body(&raw);
+        assert_eq!(doc["error"]["code"], -32600, "{method}: {raw}");
+        assert!(
+            !raw.contains("text/event-stream"),
+            "{method}: a refused call must not open a stream: {raw}"
+        );
+    }
+    assert_eq!(
+        setup.forwarded("SubscribeToTask"),
+        1,
+        "only the first, permitted subscription reaches the agent"
+    );
+    assert_eq!(setup.forwarded("SendStreamingMessage"), 0);
+}
+
+/// A stream whose agent stays silent for longer than the read timeout is
+/// closed: the client keeps the events it already had, and the stream ends
+/// when the timeout runs out rather than when the agent next speaks.
+#[test]
+fn a_stream_silent_for_longer_than_the_read_timeout_is_closed() {
+    let setup = setup();
+    let started = std::time::Instant::now();
+    let (status, raw) = call_at(
+        setup.port,
+        "/",
+        "SubscribeToTask",
+        serde_json::json!({"id": "task-1", "metadata": {"pace": "slow"}}),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "the stream had started: {raw}");
+    assert_eq!(
+        raw.matches("statusUpdate").count(),
+        1,
+        "only the event sent before the silence arrives: {raw}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(3400),
+        "the stream should end at the 2 s read timeout, not when the agent \
+         speaks again at 3.5 s; took {elapsed:?}"
+    );
+}
+
+/// The listener's one-second request timeout, which the streams above outlive,
+/// is in force: a client that sends half a request body and then nothing is
+/// cut off. It bounds reading the request, not how long the response may
+/// stream.
+#[test]
+fn the_listener_request_timeout_bounds_the_request_not_the_stream() {
+    let setup = setup();
+    let mut stream = TcpStream::connect(("127.0.0.1", setup.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+              Content-Length: 100\r\n\r\n{\"jsonrpc\":",
+        )
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a stalled request should be cut at the 1 s request timeout; took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(setup.forwarded(""), 0, "nothing reaches the agent");
 }
