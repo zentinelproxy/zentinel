@@ -76,7 +76,14 @@ The `mcp-*` and `a2a-*` keys are read from the JSON-RPC body on a route with
 an `mcp` or `a2a` block, after the body has arrived and the route's policy
 has allowed the call; never from a header. A request that names no tool or
 method counts against one shared `unknown` bucket. A refused A2A call is
-answered with a JSON-RPC error body.
+answered with a JSON-RPC error body. The A2A streaming methods
+(`SendStreamingMessage`, `SubscribeToTask`) are counted once, when the stream
+is opened; an open stream is not cut by a limit.
+
+There is no key for an A2A skill: an A2A v1.0 request does not name the skill
+it wants (skills appear only in the agent card, and the agent picks one), so
+there is nothing in the request to key on. See the `a2a` block in the config
+schema.
 
 ```kdl
 policies {

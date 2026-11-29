@@ -40,13 +40,27 @@
 //! is per read, not per response: a stream stays open while the agent sends
 //! something at least that often.
 //!
+//! An agent that stays silent for longer than the read timeout is cut off; the
+//! listener's request timeout bounds reading the request, not the stream.
+//!
+//! # Skills
+//!
+//! There is no per-skill policy, limit or metric, because an A2A v1.0 request
+//! does not name a skill. Skills are declared only in the agent card
+//! (`AgentSkill`, spec section 4.4.5); neither `SendMessageRequest` (3.2.1) nor
+//! `Message` (4.1.4) has a field that selects one, and the agent decides which
+//! skill handles a message. A skill id carried in free-form `metadata` would be
+//! one agent's convention, and keying on it would let a client choose its own
+//! bucket.
+//!
 //! # One agent per route
 //!
-//! Unlike an `mcp` block, an `a2a` block fronts one agent. Several agents
-//! behind one endpoint would need the gateway to own task ids (a task id is
-//! only meaningful to the agent that issued it, and `GetTask` names nothing
-//! else to route by), and to compose one agent card out of several. Each agent
-//! gets its own route and its own card instead.
+//! Unlike an `mcp` block, an `a2a` block fronts one agent, and fronting several
+//! is out of scope. An endpoint is one agent with one card; several agents
+//! behind one would need the gateway to compose one card out of several, and
+//! to own task ids (a task id is only meaningful to the agent that issued it,
+//! and `GetTask` names nothing else to route by). Each agent gets its own route
+//! and its own card instead.
 
 use std::collections::HashSet;
 
