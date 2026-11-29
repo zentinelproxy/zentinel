@@ -14,13 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// A free port from a small fixed range, so the test stays clear of ports
-/// other local services are likely to use.
-fn free_port() -> u16 {
-    (19940..19950)
-        .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .expect("a free port in 19940..19950")
-}
+mod support;
+use support::unused_ports;
 
 #[test]
 fn sighup_during_startup_is_applied_once_ready() {
@@ -52,7 +47,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-            free_port(),
+            // The proxy is signalled before it listens, so it is started
+            // directly rather than by `start_proxy`; whether it gets this
+            // port does not matter to the test.
+            unused_ports(1)[0],
             // Never connected to: only the listener is bound.
             19949
         ),

@@ -11,22 +11,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Ports this test may use. The proxy's listeners need fixed ports, and the
-/// backends take theirs from the same small range.
-const PORTS: std::ops::Range<u16> = 19480..19500;
-
-/// Bind `n` free ports from [`PORTS`], keeping the listeners bound.
-fn bind_ports(n: usize) -> Vec<TcpListener> {
-    let found: Vec<TcpListener> = PORTS
-        .filter_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .take(n)
-        .collect();
-    assert_eq!(found.len(), n, "{n} free ports in {PORTS:?}");
-    found
-}
+mod support;
+use support::{listen_local, start_proxy};
 
 /// A backend answering every request with `<name> <path>`.
 fn backend(listener: TcpListener, name: &'static str) -> u16 {
@@ -81,15 +69,6 @@ fn get(port: u16, path: &str) -> (u16, String) {
         .map(|(_, b)| b.to_string())
         .unwrap_or_default();
     (status, body)
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 fn config(public: u16, internal: u16, pay: u16, b: &Backends, api_prefix: &str) -> String {
@@ -201,38 +180,20 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 
 #[test]
 fn namespace_and_service_routes_are_served_on_the_right_listeners() {
-    let mut ports = bind_ports(8);
     let b = Backends {
-        shared: backend(ports.pop().unwrap(), "shared"),
-        api: backend(ports.pop().unwrap(), "api"),
-        users: backend(ports.pop().unwrap(), "users"),
-        pay: backend(ports.pop().unwrap(), "pay"),
-        internal: backend(ports.pop().unwrap(), "internal"),
+        shared: backend(listen_local().0, "shared"),
+        api: backend(listen_local().0, "api"),
+        users: backend(listen_local().0, "users"),
+        pay: backend(listen_local().0, "pay"),
+        internal: backend(listen_local().0, "internal"),
     };
-    // The proxy's own ports: released just before it binds them.
-    let proxy_ports: Vec<u16> = ports
-        .drain(..)
-        .map(|l| l.local_addr().unwrap().port())
-        .collect();
-    let (public, internal, pay) = (proxy_ports[0], proxy_ports[1], proxy_ports[2]);
 
     let dir = tempfile::tempdir().unwrap();
+    let (mut proxy, ports) = start_proxy(dir.path(), 3, |p| config(p[0], p[1], p[2], &b, "/api/"));
+    let (public, internal, pay) = (ports[0], ports[1], ports[2]);
+    // The proxy writes its config here, where the reload below rewrites it.
     let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(public, internal, pay, &b, "/api/")).unwrap();
-
-    let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let proxy = Proxy(child);
-    wait_for("the proxy to serve", || {
-        TcpStream::connect(("127.0.0.1", public)).is_ok()
-            && TcpStream::connect(("127.0.0.1", pay)).is_ok()
-            && get(public, "/health").0 == 200
-    });
+    wait_for("the proxy to serve", || get(public, "/health").0 == 200);
 
     // The global listener serves the global routes, and the routes of the
     // namespace and service that have no listener of their own. Each route
@@ -258,7 +219,7 @@ fn namespace_and_service_routes_are_served_on_the_right_listeners() {
     std::fs::write(&path, config(public, internal, pay, &b, "/v2/")).unwrap();
     // SAFETY: plain kill(2) on our own child's pid.
     assert_eq!(
-        unsafe { libc::kill(proxy.0.id() as libc::pid_t, libc::SIGHUP) },
+        unsafe { libc::kill(proxy.child().id() as libc::pid_t, libc::SIGHUP) },
         0
     );
     wait_for("the reloaded namespace route", || {

@@ -21,28 +21,15 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Larger than the 64 KiB retry buffer the proxy uses by default.
 const LARGE_BODY_BYTES: usize = 128 * 1024;
 
-/// The ports of the proxy and of its metrics listener come from this range,
-/// which no other test uses.
-const PORTS: std::ops::Range<u16> = 23410..23450;
-static NEXT_PORT: AtomicU16 = AtomicU16::new(PORTS.start);
-
-/// A port of [`PORTS`] that nothing listens on.
-fn next_port() -> u16 {
-    loop {
-        let port = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
-        assert!(PORTS.contains(&port), "no free port left in {PORTS:?}");
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
+mod support;
+use support::unused_ports;
 
 /// How often a proxy is started again, on new ports, when another process
 /// holds one of its ports.
@@ -299,7 +286,8 @@ impl Proxy {
     fn launch(dir: &Path, make_config: impl Fn(u16, u16) -> String) -> Proxy {
         let mut taken = Vec::new();
         for attempt in 0..START_ATTEMPTS {
-            let (port, metrics_port) = (next_port(), next_port());
+            let ports = unused_ports(2);
+            let (port, metrics_port) = (ports[0], ports[1]);
             let config = make_config(port, metrics_port);
             match Proxy::spawn(dir, attempt, port, metrics_port, &config) {
                 Ok(proxy) => return proxy,

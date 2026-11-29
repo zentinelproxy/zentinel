@@ -21,7 +21,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +32,9 @@ use zentinel_agent_protocol::v2::uds::{read_message, write_message, MessageType}
 use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestHeadersEvent};
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// What the backend answers with, so a response can be told from the proxy's.
 const BACKEND_BODY: &str = "from the backend";
@@ -251,15 +253,6 @@ impl Drop for AgentProcess {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn config(port: u16, backend: u16, closed: &Path, open: &Path) -> String {
     format!(
         r#"
@@ -343,7 +336,7 @@ fn wait_served(port: u16, path: &str) {
 struct Rig {
     // Fields drop in this order: the proxy is killed first, then the agents
     // stop, and the directory with their sockets goes last.
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     closed: AgentProcess,
     open: AgentProcess,
     backend_hits: Arc<AtomicUsize>,
@@ -357,37 +350,14 @@ impl Rig {
         let closed = AgentProcess::start("closed-agent", dir.path(), garbling);
         let open = AgentProcess::start("open-agent", dir.path(), garbling);
 
-        let backend_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let backend = backend_listener.local_addr().unwrap().port();
+        let (backend_listener, backend) = listen_local();
         let backend_hits = Arc::new(AtomicUsize::new(0));
         spawn_backend(backend_listener, Arc::clone(&backend_hits));
 
-        // The proxy binds its own listener, so the port is found and released.
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let kdl = dir.path().join("zentinel.kdl");
-        std::fs::write(
-            &kdl,
-            config(port, backend, &closed.relay_socket, &open.relay_socket),
-        )
-        .unwrap();
-        let proxy = Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&kdl)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let (proxy, ports) = start_proxy(dir.path(), 1, |ports| {
+            config(ports[0], backend, &closed.relay_socket, &open.relay_socket)
+        });
+        let port = ports[0];
 
         Self {
             _proxy: proxy,

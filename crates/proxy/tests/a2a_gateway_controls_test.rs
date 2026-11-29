@@ -9,23 +9,18 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-fn free_port(range: std::ops::Range<u16>) -> u16 {
-    range
-        .clone()
-        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .unwrap_or_else(|| panic!("a free port in {range:?}"))
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An A2A agent stub. Serves its card at the well-known path, answers
 /// `SendStreamingMessage` with three events a second and a half apart, and
 /// any other call with a result. Records `"<METHOD> <path> <body>"` for every
 /// request it is sent.
-fn spawn_agent(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_agent(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
+    let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -119,15 +114,6 @@ fn spawn_agent(port: u16, seen: Arc<Mutex<Vec<String>>>) {
     });
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Send one request; return the status and the whole raw response.
 fn send(port: u16, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -178,7 +164,7 @@ struct Setup {
     port: u16,
     metrics_port: u16,
     seen: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
@@ -217,15 +203,15 @@ impl Setup {
 /// An `a2a` route in front of the stub: `CancelTask` and push-notification
 /// configuration refused, one call per second per method, the card's
 /// JSON-RPC URL pointed at the gateway, and a 2-second read timeout.
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port(ports.clone());
-    let metrics_port = free_port(port + 1..ports.end);
-    let agent_port = free_port(metrics_port + 1..ports.end);
+    let (agent_listener, agent_port) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_agent(agent_port, seen.clone());
-    let config = format!(
-        r#"
+    spawn_agent(agent_listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let (port, metrics_port) = (ports[0], ports[1]);
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -268,28 +254,10 @@ observability {{
     }}
 }}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok()
-            && TcpStream::connect(("127.0.0.1", metrics_port)).is_ok()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 2, config);
+    let (port, metrics_port) = (ports[0], ports[1]);
     Setup {
         port,
         metrics_port,
@@ -303,7 +271,7 @@ observability {{
 /// agent never sees the call. Counted as denied under its own method.
 #[test]
 fn a_denied_method_is_refused_as_a_jsonrpc_error_and_not_forwarded() {
-    let setup = setup(20600..20620);
+    let setup = setup();
     let (status, raw) = call(setup.port, "CancelTask");
     assert_eq!(status, 403, "{raw}");
     let doc = json_body(&raw);
@@ -335,7 +303,7 @@ fn a_denied_method_is_refused_as_a_jsonrpc_error_and_not_forwarded() {
 /// JSON-RPC error, without spending another method's quota.
 #[test]
 fn a_per_method_rate_limit_refuses_the_second_call() {
-    let setup = setup(20620..20640);
+    let setup = setup();
     let (first, raw) = call(setup.port, "SendMessage");
     assert_eq!(first, 200, "{raw}");
     let (second, raw) = call(setup.port, "SendMessage");
@@ -362,7 +330,7 @@ fn a_per_method_rate_limit_refuses_the_second_call() {
 /// interface pointed at the gateway.
 #[test]
 fn the_agent_card_is_served_rewritten_to_the_routes_policy() {
-    let setup = setup(20640..20660);
+    let setup = setup();
     let (status, raw) = send(
         setup.port,
         "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -386,7 +354,7 @@ fn the_agent_card_is_served_rewritten_to_the_routes_policy() {
 /// the stub's stream lasts three seconds against a two-second timeout.
 #[test]
 fn limits_apply_to_a_stream_and_the_timeout_is_per_read() {
-    let setup = setup(20660..20680);
+    let setup = setup();
     let port = setup.port;
     let stream = std::thread::spawn(move || call(port, "SendStreamingMessage"));
 

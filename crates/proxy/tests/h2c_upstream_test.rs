@@ -10,19 +10,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// A port nothing listens on yet.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An HTTP/2-only backend that answers every request, after `delay`, with
 /// 200 and the request's HTTP version as the body. Returns the number of TCP
@@ -115,26 +108,11 @@ fn get(proxy: u16) -> (Option<u16>, String) {
     (status, body)
 }
 
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Start the proxy on `proxy` with one upstream on `backend` whose block body
-/// is `upstream_settings`.
-fn start_proxy(
-    dir: &tempfile::TempDir,
-    proxy: u16,
-    backend: u16,
-    upstream_settings: &str,
-) -> KillOnDrop {
-    let config = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &config,
+/// Start the proxy with one upstream on `backend` whose block body is
+/// `upstream_settings`; returns it and its port.
+fn proxy_to(dir: &tempfile::TempDir, backend: u16, upstream_settings: &str) -> (ProxyProcess, u16) {
+    let (proxy, ports) = start_proxy(dir.path(), 1, |ports| {
+        let proxy = ports[0];
         format!(
             r#"
 system {{ worker-threads 1 }}
@@ -160,38 +138,17 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-        ),
-    )
-    .unwrap();
-
-    let child = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", proxy)).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "the proxy never started listening"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    child
+        )
+    });
+    (proxy, ports[0])
 }
 
 #[test]
 fn an_h2c_upstream_is_spoken_to_over_http2() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = listener.local_addr().unwrap().port();
+    let (listener, backend) = listen_local();
     h2c_backend(listener, Duration::ZERO);
-    let proxy = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let _proxy = start_proxy(&dir, proxy, backend, "h2c #true");
+    let (_proxy, proxy) = proxy_to(&dir, backend, "h2c #true");
 
     for _ in 0..3 {
         assert_eq!(get(proxy), (Some(200), "HTTP/2.0".to_string()));
@@ -202,12 +159,10 @@ fn an_h2c_upstream_is_spoken_to_over_http2() {
 /// HTTP/1.1 fails the request instead of being spoken to over HTTP/1.1.
 #[test]
 fn an_h2c_upstream_never_falls_back_to_http1() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = listener.local_addr().unwrap().port();
+    let (listener, backend) = listen_local();
     http1_backend(listener);
-    let proxy = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let _proxy = start_proxy(&dir, proxy, backend, "h2c #true");
+    let (_proxy, proxy) = proxy_to(&dir, backend, "h2c #true");
 
     let (status, body) = get(proxy);
     assert_ne!(status, Some(200), "served over HTTP/1.1: {body}");
@@ -222,14 +177,11 @@ fn an_h2c_upstream_never_falls_back_to_http1() {
 /// applied, so Pingora's default of one stream per connection held.
 #[test]
 fn concurrent_requests_share_an_h2c_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = listener.local_addr().unwrap().port();
+    let (listener, backend) = listen_local();
     let connections = h2c_backend(listener, Duration::from_millis(800));
-    let proxy = free_port();
     let dir = tempfile::tempdir().unwrap();
-    let _proxy = start_proxy(
+    let (_proxy, proxy) = proxy_to(
         &dir,
-        proxy,
         backend,
         "h2c #true\n        http-version { max-h2-streams 100 }",
     );

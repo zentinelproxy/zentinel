@@ -11,16 +11,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// An HTTP/1.1 backend answering 200 `ok` to every request.
 fn http1_backend(listener: TcpListener) {
@@ -110,37 +104,25 @@ fn h2c_get(port: u16) -> Result<(u16, String), String> {
         })
 }
 
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Proxy {
     h2c: u16,
     http: u16,
-    _child: KillOnDrop,
+    _child: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
-fn start_proxy() -> Proxy {
-    start_proxy_with("")
+fn run_proxy() -> Proxy {
+    run_proxy_with("")
 }
 
 /// `extra` is appended to the config as top-level nodes.
-fn start_proxy_with(extra: &str) -> Proxy {
-    let backend_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let backend = backend_listener.local_addr().unwrap().port();
+fn run_proxy_with(extra: &str) -> Proxy {
+    let (backend_listener, backend) = listen_local();
     http1_backend(backend_listener);
-    let (h2c, http) = (free_port(), free_port());
 
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &config,
+    let (child, ports) = start_proxy(dir.path(), 2, |ports| {
+        let (h2c, http) = (ports[0], ports[1]);
         format!(
             r#"
 system {{ worker-threads 1 }}
@@ -170,32 +152,11 @@ observability {{
 }}
 {extra}
 "#
-        ),
-    )
-    .unwrap();
-
-    let child = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for port in [h2c, http] {
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "the proxy never started listening on {port}"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+        )
+    });
     Proxy {
-        h2c,
-        http,
+        h2c: ports[0],
+        http: ports[1],
         _child: child,
         _dir: dir,
     }
@@ -203,7 +164,7 @@ observability {{
 
 #[test]
 fn an_h2c_listener_serves_http2_with_prior_knowledge() {
-    let proxy = start_proxy();
+    let proxy = run_proxy();
     for _ in 0..3 {
         assert_eq!(h2c_get(proxy.h2c), Ok((200, "ok".to_string())));
     }
@@ -213,7 +174,7 @@ fn an_h2c_listener_serves_http2_with_prior_knowledge() {
 /// rather than served.
 #[test]
 fn an_h2c_listener_refuses_http1_with_a_505() {
-    let proxy = start_proxy();
+    let proxy = run_proxy();
     let (status, body) = http1_get(proxy.h2c);
     assert_eq!(status, Some(505), "{body}");
     assert!(body.contains("h2c"), "{body}");
@@ -223,7 +184,7 @@ fn an_h2c_listener_refuses_http1_with_a_505() {
 /// before: HTTP/1.1 is served, HTTP/2 with prior knowledge is not.
 #[test]
 fn a_plain_http_listener_beside_it_is_unchanged() {
-    let proxy = start_proxy();
+    let proxy = run_proxy();
     assert_eq!(http1_get(proxy.http), (Some(200), "ok".to_string()));
     assert!(
         h2c_get(proxy.http).is_err(),
@@ -235,7 +196,7 @@ fn a_plain_http_listener_beside_it_is_unchanged() {
 /// the same limits as every other listener's.
 #[test]
 fn h2c_connections_count_against_the_shared_connection_limit() {
-    let proxy = start_proxy_with("limits { max-total-connections 1 }");
+    let proxy = run_proxy_with("limits { max-total-connections 1 }");
 
     // The startup probes may still hold the slot for a moment.
     let deadline = Instant::now() + Duration::from_secs(10);

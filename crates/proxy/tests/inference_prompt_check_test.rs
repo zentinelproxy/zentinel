@@ -17,8 +17,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +33,9 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, GuardrailDetection, GuardrailInspectEvent, GuardrailResponse,
     RequestBodyChunkEvent, RequestHeadersEvent,
 };
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 const MARKER: &str = "UPSTREAM-MARKER";
 /// With a quote and a backslash in it: the refusal's JSON must stay valid.
@@ -299,15 +301,6 @@ impl AgentHandlerV2 for Recorder {
 // Proxy
 // ---------------------------------------------------------------------------
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// A prompt check that refuses with 422 and checks within 500 ms.
 fn prompt_check(failure_mode: &str) -> String {
     let block_message = BLOCK_MESSAGE.replace('\\', "\\\\").replace('"', "\\\"");
@@ -330,34 +323,6 @@ fn prompt_check(failure_mode: &str) -> String {
     )
 }
 
-/// Ports of the proxy's listener come from a range of its own, one for each
-/// call, so that tests running side by side do not take each other's. A port
-/// chosen by the OS would be free again once probed, and a connection made
-/// by another test in the meantime may be given it.
-const PROXY_PORTS: std::ops::Range<u16> = 47200..47400;
-static NEXT_PROXY_PORT: AtomicU16 = AtomicU16::new(PROXY_PORTS.start);
-
-/// Held while a port is probed and while a proxy is started. A child process
-/// started while another thread has a probe listener open can inherit it
-/// (sockets are not created close-on-exec in one step on every platform, macOS
-/// among them), and the proxy that inherits it keeps that port in use until it
-/// exits, so the proxy that is meant to listen there never gets it.
-static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
-
-fn free_proxy_port() -> u16 {
-    let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let port = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            PROXY_PORTS.contains(&port),
-            "no free port in {PROXY_PORTS:?}"
-        );
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 struct Setup {
     port: u16,
     metrics_port: u16,
@@ -365,7 +330,7 @@ struct Setup {
     backend: Arc<Backend>,
     guard: Arc<Guard>,
     first_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -393,18 +358,17 @@ fn setup() -> Setup {
     }
 
     // The backend's listener is handed over as bound, on a port the OS chose.
-    let backend_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend_listener.local_addr().unwrap().port();
+    let (backend_listener, backend_port) = listen_local();
     let backend = Arc::new(Backend::default());
     spawn_backend(backend_listener, backend.clone());
-    let port = free_proxy_port();
-    let metrics_port = free_proxy_port();
     let audit_log = dir.path().join("audit.log");
 
     let closed = prompt_check("closed");
     let open = prompt_check("open");
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let (port, metrics_port) = (ports[0], ports[1]);
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -500,31 +464,14 @@ observability {{
     }}
 }}
 "#,
-        audit_log = audit_log.display(),
-        error_log = dir.path().join("error.log").display(),
-        guard_socket = guard_socket.display(),
-        first_socket = first_socket.display(),
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = {
-        let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+            audit_log = audit_log.display(),
+            error_log = dir.path().join("error.log").display(),
+            guard_socket = guard_socket.display(),
+            first_socket = first_socket.display(),
         )
     };
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (proxy, ports) = start_proxy(dir.path(), 2, config);
+    let (port, metrics_port) = (ports[0], ports[1]);
     // The guardrail agent is connected, and so is the body agent: a body that
     // passes the route's other checks reaches it.
     let deadline = Instant::now() + Duration::from_secs(10);

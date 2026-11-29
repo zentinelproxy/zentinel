@@ -13,7 +13,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,17 +24,10 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, HeaderOp, RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
-const MARKER: &str = "UPSTREAM-MARKER-608";
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
-fn free_ports(range: std::ops::Range<u16>, n: usize) -> Vec<u16> {
-    let ports: Vec<u16> = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .take(n)
-        .collect();
-    assert_eq!(ports.len(), n, "{n} free ports in {range:?}");
-    ports
-}
+const MARKER: &str = "UPSTREAM-MARKER-608";
 
 #[derive(Default)]
 struct Backend {
@@ -57,8 +49,7 @@ impl Backend {
     }
 }
 
-fn spawn_backend(port: u16, backend: Arc<Backend>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, backend: Arc<Backend>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -135,15 +126,6 @@ impl AgentHandlerV2 for Judge {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn post(port: u16, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -172,12 +154,12 @@ fn post(port: u16, path: &str, body: &str) -> (u16, String) {
 struct Setup {
     port: u16,
     backend: Arc<Backend>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut sockets = Vec::new();
@@ -195,12 +177,13 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let ports = free_ports(ports, 2);
-    let (port, backend_port) = (ports[0], ports[1]);
+    let (listener, backend_port) = listen_local();
     let backend = Arc::new(Backend::default());
-    spawn_backend(backend_port, backend.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, backend.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -254,25 +237,12 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        first = sockets[0].display(),
-        buffered = sockets[1].display(),
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            first = sockets[0].display(),
+            buffered = sockets[1].display(),
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until both agents are consulted: a clean body comes back with
     // the agent's header applied or at least proxied.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -300,7 +270,7 @@ observability {{
 
 #[test]
 fn inspect_first_decides_before_the_upstream_is_contacted() {
-    let setup = setup(19960..20060);
+    let setup = setup();
 
     // A refused body: the agent's 403, and the upstream never contacted --
     // no connection, no request.
@@ -339,7 +309,7 @@ fn inspect_first_decides_before_the_upstream_is_contacted() {
 /// header change cannot be applied.
 #[test]
 fn the_default_mode_is_unchanged() {
-    let setup = setup(20060..20160);
+    let setup = setup();
 
     let (status, body) = post(setup.port, "/buffered/upload", "some evil payload");
     assert_eq!(status, 403, "{body}");
