@@ -18,7 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
- [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
+ [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)); circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
  [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits ([GHSA-22x2-x9p8-m3q4](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-22x2-x9p8-m3q4)); inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
 | [26.11_10](#261110---2026-11-26) | 0.6.64 | 2026-11-26 | **Security fixes in two bundled agents: Content Scanner 0.6.0 scans uploads without a `Content-Type`, MQTT Gateway 0.6.0 checks every packet in a WebSocket frame** (read the upgrade notes); `chunk-timeout-ms` applies and new `body-agent-time-ms` bounds agent time per streamed body; streamed-body metrics; a replacement chunk of another length is refused when the length was declared |
 | [26.11_9](#26119---2026-11-26) | 0.6.63 | 2026-11-26 | **Security fixes in two bundled agents: WAF 0.5.0 matches encoded headers and bodies, GraphQL Security 0.6.0 analyzes named fragments** (read the upgrade notes); a streaming request chunk replacement reaches the upstream as its bytes |
@@ -113,6 +113,14 @@ for details.
 **Crate version:** 0.6.66
 
 ### Upgrade notes
+- **Multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)).**
+  On a route that fronts several MCP servers (`mcp { upstreams { ... } }`
+  with two or more), the route's agent filters now run on every request,
+  including `initialize`, `tools/list` and the other methods the proxy answers
+  itself, before the body is read or an upstream is contacted. From 0.6.40 to 0.6.65 these
+  requests were answered without consulting them, so an `auth` agent on such a
+  route did not gate them. Expect agent decisions (for example `401`s) on these
+  requests where there were none.
 - **Hostname targets (#864).** For a target written as a hostname
   (`target "api.internal:8080"`), request results were recorded under the
   address the name resolved to, so the target's circuit breaker never counted
