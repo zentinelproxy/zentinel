@@ -6,7 +6,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,21 +16,12 @@ use zentinel_agent_protocol::{
     AgentResponse, EventType, RequestCompleteEvent, RequestHeadersEvent,
 };
 
+mod support;
+use support::{listen_local, start_proxy};
+
 const MARKER: &str = "UPSTREAM-MARKER-RC";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -50,15 +40,6 @@ fn spawn_backend(port: u16) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 struct Recorder {
@@ -121,10 +102,12 @@ fn get_without_body_still_delivers_request_complete() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(41000..42000);
-    spawn_backend(backend);
-    let config = format!(
-        r#"
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -163,24 +146,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let _proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (_proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

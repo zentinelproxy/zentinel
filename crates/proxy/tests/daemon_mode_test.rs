@@ -13,19 +13,13 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A port the OS has just handed out and that is free again.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::unused_ports;
 
 fn config(port: u16, pid_file: &Path, path: &str, daemon_in_config: bool) -> String {
     format!(
@@ -134,14 +128,32 @@ impl Drop for Daemon {
 }
 
 /// Start the proxy as a daemon. Returns once the launcher has exited and the
-/// daemon serves `/v1`.
+/// daemon serves `/v1`. The daemon binds its port itself, so a port taken in
+/// the meantime is retried on a fresh one (#868).
 fn start_daemon(dir: &Path, cli_flag: bool) -> (Daemon, PathBuf, u16) {
-    let port = free_port();
+    for attempt in 1..=5 {
+        if let Some(started) = try_start_daemon(dir, cli_flag, attempt) {
+            return started;
+        }
+    }
+    panic!("the daemon's port was taken on every attempt");
+}
+
+/// Whether the daemon found its port taken: Pingora logs "is in use" while
+/// it retries the bind, and the OS error once it gives up.
+fn port_taken(log: &str) -> bool {
+    log.contains("is in use") || log.contains("Address already in use")
+}
+
+/// One attempt of [`start_daemon`]; `None` when the port was taken.
+fn try_start_daemon(dir: &Path, cli_flag: bool, attempt: u32) -> Option<(Daemon, PathBuf, u16)> {
+    let port = unused_ports(1)[0];
     let pid_file = dir.join("zentinel.pid");
+    let _ = std::fs::remove_file(&pid_file);
     let config_path = dir.join("zentinel.kdl");
     std::fs::write(&config_path, config(port, &pid_file, "/v1", !cli_flag)).unwrap();
 
-    let log = dir.join("daemon.log");
+    let log = dir.join(format!("daemon-{attempt}.log"));
     let out = std::fs::File::create(&log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_zentinel"));
     if cli_flag {
@@ -173,15 +185,23 @@ fn start_daemon(dir: &Path, cli_flag: bool) -> (Daemon, PathBuf, u16) {
             daemon.log()
         );
     };
+    if !exit.success() && port_taken(&daemon.log()) {
+        return None;
+    }
     assert!(
         exit.success(),
         "launcher exited with {exit}; log:\n{}",
         daemon.log()
     );
 
+    let live = wait_until(Duration::from_secs(20), || {
+        read_pid(&pid_file).is_some_and(alive) || port_taken(&daemon.log())
+    });
+    if port_taken(&daemon.log()) {
+        return None;
+    }
     assert!(
-        wait_until(Duration::from_secs(20), || read_pid(&pid_file)
-            .is_some_and(alive)),
+        live,
         "the pid file does not name a live process; log:\n{}",
         daemon.log()
     );
@@ -190,12 +210,18 @@ fn start_daemon(dir: &Path, cli_flag: bool) -> (Daemon, PathBuf, u16) {
         launcher.id(),
         "the daemon is a new process"
     );
+    let served = wait_until(Duration::from_secs(30), || {
+        status(port, "/v1") == 200 || port_taken(&daemon.log())
+    });
+    if port_taken(&daemon.log()) {
+        return None;
+    }
     assert!(
-        wait_until(Duration::from_secs(30), || status(port, "/v1") == 200),
+        served,
         "the daemon does not serve /v1; log:\n{}",
         daemon.log()
     );
-    (daemon, config_path, port)
+    Some((daemon, config_path, port))
 }
 
 fn signals_work_in_the_daemon(cli_flag: bool) {

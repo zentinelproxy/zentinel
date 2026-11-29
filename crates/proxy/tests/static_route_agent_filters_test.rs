@@ -10,9 +10,8 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,24 +29,14 @@ const PLAIN_FILE: &str = "PLAIN-FILE-CONTENT";
 const DENIED: &str = "DENIED-BY-AGENT";
 const TARGET: &str = "https://login.example/start?next=%2F";
 
+mod support;
+use support::{start_proxy, ProxyProcess};
+
 /// The proxy process, and the directory holding its config and files (kept alive).
-struct Proxy(Child, #[allow(dead_code)] tempfile::TempDir);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A port the OS chose for 127.0.0.1, free when this returns.
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+struct Proxy(
+    #[allow(dead_code)] ProxyProcess,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -156,25 +145,10 @@ fn write_files(root: &Path) {
     std::fs::write(root.join("page.html"), PLAIN_FILE).unwrap();
 }
 
-fn spawn_proxy(dir: tempfile::TempDir, config: &str, port: u16) -> Proxy {
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        dir,
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    proxy
+/// Starts the proxy with `config(port)`; returns it and its port.
+fn spawn_proxy(dir: tempfile::TempDir, config: impl Fn(u16) -> String) -> (Proxy, u16) {
+    let (proxy, ports) = start_proxy(dir.path(), 1, |ports| config(ports[0]));
+    (Proxy(proxy, dir), ports[0])
 }
 
 struct Setup {
@@ -218,9 +192,9 @@ fn setup() -> Setup {
 
     let root = dir.path().join("www");
     write_files(&root);
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -264,10 +238,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display(),
-        root = root.display()
-    );
-    let proxy = spawn_proxy(dir, &config, port);
+            socket = socket.display(),
+            root = root.display()
+        )
+    };
+    let (proxy, port) = spawn_proxy(dir, config);
 
     // Wait until the agent is connected: the closed filter answers 503 until
     // then. Serving the file is never right, whether the agent is up or not.
@@ -407,9 +382,9 @@ fn static_route_agent_filter_failure_mode_applies() {
     let socket = dir.path().join("gone.sock");
     let root = dir.path().join("www");
     write_files(&root);
-    let port = free_port();
-    let config = format!(
-        r#"
+    let config = |port: u16| {
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -459,10 +434,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display(),
-        root = root.display()
-    );
-    let _proxy = spawn_proxy(dir, &config, port);
+            socket = socket.display(),
+            root = root.display()
+        )
+    };
+    let (_proxy, port) = spawn_proxy(dir, config);
 
     let resp = get(port, "/closed/page.html");
     assert_eq!(resp.status, 503, "{resp:?}");

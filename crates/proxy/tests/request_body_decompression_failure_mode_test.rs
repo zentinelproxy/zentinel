@@ -12,7 +12,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,24 +20,15 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestBodyChunkEvent};
 
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
+
 const MARKER: &str = "UPSTREAM-MARKER-597";
 /// Sent as `Content-Encoding: gzip`, but is no gzip stream.
 const NOT_GZIP: &str = "this-is-not-gzip-597";
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering 200 with [`MARKER`], recording each body it gets.
-fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -71,15 +61,6 @@ fn spawn_backend(port: u16, seen: Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Status and body of a POST of `body`, optionally claimed to be gzip.
@@ -137,12 +118,12 @@ impl AgentHandlerV2 for Inspector {
 struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>, filter_mode: &str, route_mode: &str) -> Setup {
+fn setup(filter_mode: &str, route_mode: &str) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("inspector.sock");
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -156,11 +137,13 @@ fn setup(ports: std::ops::Range<u16>, filter_mode: &str, route_mode: &str) -> Se
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
+    let (listener, backend) = listen_local();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    spawn_backend(backend, seen.clone());
-    let config = format!(
-        r#"
+    spawn_backend(listener, seen.clone());
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -207,24 +190,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
     // Wait until the agent is connected and consulted on bodies.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -257,7 +227,7 @@ impl Setup {
 /// Filter `open` on a `closed` route: the body goes on undecompressed.
 #[test]
 fn open_filter_passes_an_undecompressable_body_on_a_closed_route() {
-    let setup = setup(19680..19686, "open", "closed");
+    let setup = setup("open", "closed");
     let (status, raw) = post(setup.port, NOT_GZIP, true);
     assert_eq!(status, 200, "{raw}");
     assert!(raw.contains(MARKER), "{raw}");
@@ -267,7 +237,7 @@ fn open_filter_passes_an_undecompressable_body_on_a_closed_route() {
 /// Filter `closed` on an `open` route: refused with 400, never forwarded.
 #[test]
 fn closed_filter_refuses_an_undecompressable_body_on_an_open_route() {
-    let setup = setup(19686..19692, "closed", "open");
+    let setup = setup("closed", "open");
     let (status, raw) = post(setup.port, NOT_GZIP, true);
     assert_eq!(status, 400, "{raw}");
     assert!(!raw.contains(MARKER), "{raw}");

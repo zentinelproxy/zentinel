@@ -16,13 +16,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The proxy's port is released just before it binds it, so the tests run one
-/// at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 // ---------------------------------------------------------------------------
 // A MaxMind database file
@@ -131,13 +128,6 @@ fn the_test_database_says_every_ipv4_address_is_in_its_country() {
 // The proxy under test
 // ---------------------------------------------------------------------------
 
-/// `n` listeners on ports the OS picked, kept bound.
-fn free_ports(n: usize) -> Vec<TcpListener> {
-    (0..n)
-        .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("bind"))
-        .collect()
-}
-
 /// A backend answering 200 `ok` to every request.
 fn backend(listener: TcpListener) -> u16 {
     let port = listener.local_addr().unwrap().port();
@@ -181,48 +171,21 @@ fn get(port: u16) -> u16 {
         .unwrap_or(0)
 }
 
-struct Proxy {
-    child: Child,
-    /// Everything the proxy printed.
-    log: Arc<Mutex<Vec<String>>>,
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+struct Proxy(ProxyProcess);
 
 impl Proxy {
-    fn sighup(&self) {
+    fn sighup(&mut self) {
         // SAFETY: plain kill(2) on our own child's pid.
         assert_eq!(
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGHUP) },
+            unsafe { libc::kill(self.0.child().id() as libc::pid_t, libc::SIGHUP) },
             0
         );
     }
 
+    /// Everything the proxy printed.
     fn log(&self) -> String {
-        self.log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .join("\n")
+        self.0.output()
     }
-}
-
-/// Collect the lines of `stream` into `log` until it closes, so the proxy
-/// never blocks on a full pipe.
-fn collect(stream: impl Read + Send + 'static, log: &Arc<Mutex<Vec<String>>>) {
-    let log = Arc::clone(log);
-    std::thread::spawn(move || {
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { break };
-            log.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line);
-        }
-    });
 }
 
 fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
@@ -236,23 +199,10 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-fn start(path: &Path, listen: u16) -> Proxy {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    collect(child.stdout.take().unwrap(), &log);
-    collect(child.stderr.take().unwrap(), &log);
-    let proxy = Proxy { child, log };
-    wait_for("the proxy to serve", || {
-        TcpStream::connect(("127.0.0.1", listen)).is_ok()
-    });
-    proxy
+/// Start the proxy with `config(listen)` in `dir`: the proxy and its port.
+fn start(dir: &Path, config: impl Fn(u16) -> String) -> (Proxy, u16) {
+    let (proxy, ports) = start_proxy(dir, 1, |ports| config(ports[0]));
+    (Proxy(proxy), ports[0])
 }
 
 /// The geo filter `region`, as the configuration declares it.
@@ -312,33 +262,28 @@ observability {{
 }
 
 /// Rewrite the configuration and SIGHUP.
-fn reload(proxy: &Proxy, path: &Path, new_config: &str) {
+fn reload(proxy: &mut Proxy, path: &Path, new_config: &str) {
     std::fs::write(path, new_config).unwrap();
     proxy.sighup();
 }
 
 #[test]
 fn a_reload_applies_added_and_changed_geo_filters() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ports = free_ports(2);
-    let backend = backend(ports.pop().unwrap());
-    let listen = ports.pop().unwrap().local_addr().unwrap().port();
+    let backend = backend(listen_local().0);
 
     let dir = tempfile::tempdir().unwrap();
     let us = write_database(dir.path(), "us.mmdb", "US");
     let de = write_database(dir.path(), "de.mmdb", "DE");
 
+    let (mut proxy, listen) = start(dir.path(), |listen| config(listen, backend, None));
+    // Where the proxy's config was written, for the reloads to rewrite.
     let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(listen, backend, None)).unwrap();
-    let proxy = start(&path, listen);
     assert_eq!(get(listen), 200, "no filter yet");
 
     // The reload adds the filter, and its route's `filters`: the database
     // says the client is in the US, which the filter blocks.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,
@@ -356,7 +301,7 @@ fn a_reload_applies_added_and_changed_geo_filters() {
 
     // The same filter, now blocking another country: the client passes.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,
@@ -375,7 +320,7 @@ fn a_reload_applies_added_and_changed_geo_filters() {
     // The same countries on another database, which says the client is in
     // Germany: blocked again.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,
@@ -394,7 +339,7 @@ fn a_reload_applies_added_and_changed_geo_filters() {
     // The same filter as an allowlist of the country the database says: the
     // client passes.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,
@@ -415,20 +360,13 @@ fn a_reload_applies_added_and_changed_geo_filters() {
 
 #[test]
 fn a_reload_naming_a_geo_database_that_does_not_open_is_rejected() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ports = free_ports(2);
-    let backend = backend(ports.pop().unwrap());
-    let listen = ports.pop().unwrap().local_addr().unwrap().port();
+    let backend = backend(listen_local().0);
 
     let dir = tempfile::tempdir().unwrap();
     let us = write_database(dir.path(), "us.mmdb", "US");
     let missing = dir.path().join("missing-country.mmdb");
 
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &path,
+    let (mut proxy, listen) = start(dir.path(), |listen| {
         config(
             listen,
             backend,
@@ -437,14 +375,14 @@ fn a_reload_naming_a_geo_database_that_does_not_open_is_rejected() {
                 action: "block",
                 countries: r#""US""#,
             }),
-        ),
-    )
-    .unwrap();
-    let proxy = start(&path, listen);
+        )
+    });
+    // Where the proxy's config was written, for the reloads to rewrite.
+    let path = dir.path().join("zentinel.kdl");
     assert_eq!(get(listen), 403, "the filter blocks the client");
 
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,
@@ -482,7 +420,7 @@ fn a_reload_naming_a_geo_database_that_does_not_open_is_rejected() {
 
     // A reload with a database that opens is applied afterwards.
     reload(
-        &proxy,
+        &mut proxy,
         &path,
         &config(
             listen,

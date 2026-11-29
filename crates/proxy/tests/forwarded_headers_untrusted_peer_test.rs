@@ -19,7 +19,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +26,9 @@ use zentinel_agent_protocol::v2::server::AgentHandlerV2;
 use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, HeaderOp, RequestHeadersEvent};
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// Headers the proxy does not pass on from a peer outside `trusted-proxies`.
 const FORWARDING_HEADERS: &[&str] = &[
@@ -143,32 +145,14 @@ impl AgentHandlerV2 for Recorder {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Setup {
     /// Listener without `trusted-proxies`, and the one that lists `127.0.0.1`.
     untrusted_port: u16,
     trusted_port: u16,
     seen: Arc<Seen>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
-}
-
-/// An address the OS had free a moment ago.
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// GET `path` from `127.0.0.1` with `extra` request headers; returns the status.
@@ -208,12 +192,12 @@ fn setup() -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend.local_addr().unwrap().port();
+    let (backend, backend_port) = listen_local();
     spawn_backend(backend, seen.clone());
-    let (untrusted_port, trusted_port) = (free_port(), free_port());
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let (untrusted_port, trusted_port) = (ports[0], ports[1]);
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "public" {{
@@ -272,26 +256,11 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#,
-        socket = socket.display()
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", untrusted_port)).is_err()
-        || TcpStream::connect(("127.0.0.1", trusted_port)).is_err()
-    {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            socket = socket.display()
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 2, config);
+    let (untrusted_port, trusted_port) = (ports[0], ports[1]);
     // Wait until the agent is connected and consulted.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

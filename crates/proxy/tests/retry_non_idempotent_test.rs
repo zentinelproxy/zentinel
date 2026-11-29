@@ -11,9 +11,8 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::net::TcpStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,13 +20,8 @@ use std::time::{Duration, Instant};
 /// Larger than the 64 KiB retry buffer the proxy uses by default.
 const LARGE_BODY_BYTES: usize = 128 * 1024;
 
-fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::{listen_local, ProxyProcess};
 
 /// A backend that counts the requests it is sent.
 struct Backend {
@@ -67,8 +61,7 @@ fn read_head(reader: &mut BufReader<TcpStream>) -> Option<usize> {
 /// answering when a second request arrives on it, as an upstream does with a
 /// connection it timed out.
 fn spawn_backend(drop_every_request: bool) -> Backend {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = listen_local();
     let received = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicUsize::new(0));
     let (received_counter, dropped_counter) = (received.clone(), dropped.clone());
@@ -110,43 +103,23 @@ fn spawn_backend(drop_every_request: bool) -> Backend {
 }
 
 struct Proxy {
-    child: Child,
+    process: ProxyProcess,
     port: u16,
     metrics_port: u16,
-    log: PathBuf,
 }
 
 impl Proxy {
-    fn start(dir: &Path, port: u16, metrics_port: u16, config: &str) -> Proxy {
-        let path = dir.join("zentinel.kdl");
-        std::fs::write(&path, config).unwrap();
-        let log = dir.join("zentinel.log");
-        let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
-        let proxy = Proxy {
-            child,
-            port,
-            metrics_port,
-            log,
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err()
-            || TcpStream::connect(("127.0.0.1", metrics_port)).is_err()
-        {
-            assert!(Instant::now() < deadline, "the proxy never listened");
-            std::thread::sleep(Duration::from_millis(100));
+    fn start(dir: &Path, config: impl Fn(u16, u16) -> String) -> Proxy {
+        let (process, ports) = support::start_proxy(dir, 2, |ports| config(ports[0], ports[1]));
+        Proxy {
+            process,
+            port: ports[0],
+            metrics_port: ports[1],
         }
-        proxy
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        self.process.output()
     }
 
     /// Waits for `text` to appear in the log; the log is written by another
@@ -183,13 +156,6 @@ impl Proxy {
             .find_map(|line| line.strip_prefix(series.as_str()))
             .and_then(|value| value.trim().parse::<f64>().ok())
             .map_or(0, |value| value as u64)
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -252,13 +218,9 @@ observability {{
 }
 
 fn start_proxy(dir: &Path, backend: &Backend, retry_policy: &str) -> Proxy {
-    let (port, metrics_port) = (free_port(), free_port());
-    Proxy::start(
-        dir,
-        port,
-        metrics_port,
-        &config(port, metrics_port, backend.port, retry_policy),
-    )
+    Proxy::start(dir, |port, metrics_port| {
+        config(port, metrics_port, backend.port, retry_policy)
+    })
 }
 
 /// A `retry-policy` with a short backoff. `max-attempts` is left out, so its

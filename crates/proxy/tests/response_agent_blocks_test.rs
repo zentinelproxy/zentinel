@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use zentinel_agent_protocol::v2::server::AgentHandlerV2;
@@ -25,6 +24,9 @@ use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{
     AgentResponse, Decision, EventType, ResponseBodyChunkEvent, ResponseHeadersEvent,
 };
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 /// In every upstream body; never in anything the proxy or the agent sends.
 const MARKER: &str = "UPSTREAM-MARKER-584";
@@ -53,17 +55,6 @@ fn trigger_for(request_line: &str) -> &'static str {
 
 /// Two free ports from a small fixed range, so the test stays clear of
 /// ports other local services are likely to use.
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend whose response says what the agent should do with it:
 ///
 /// - `/…/block`, `/…/bare`: an `X-Test-Verdict` header the agent blocks on
@@ -78,8 +69,7 @@ fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
 /// - `/…/hdr-redirect`, `/…/hdr-challenge`, `/…/hdr-auth`: an
 ///   `X-Test-Verdict` the agent redirects or challenges on;
 /// - anything else: a plain 200.
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -145,15 +135,6 @@ fn spawn_backend(port: u16) {
             });
         }
     });
-}
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[derive(Debug)]
@@ -422,12 +403,12 @@ observability {{
 /// The proxy with the response-blocking agent running, and its port.
 struct Setup {
     port: u16,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
 
-fn setup(ports: std::ops::Range<u16>) -> Setup {
+fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("resp-blocker.sock");
     let dead = dir.path().join("nobody-listens.sock");
@@ -442,24 +423,12 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (port, backend) = free_ports(ports);
-    spawn_backend(backend);
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config(port, backend, &socket, &dead)).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
+    let (proxy, ports) = start_proxy(dir.path(), 1, |ports| {
+        config(ports[0], backend, &socket, &dead)
+    });
+    let port = ports[0];
 
     // Wait until the agent is connected and consulted: an allowed response
     // passes, a blocked one does not.
@@ -485,7 +454,7 @@ fn setup(ports: std::ops::Range<u16>) -> Setup {
 /// page for the status. No upstream byte reaches the client.
 #[test]
 fn a_block_on_response_headers_replaces_the_upstream_response() {
-    let setup = setup(19584..19590);
+    let setup = setup();
     let port = setup.port;
 
     for route in ["/paged", "/open"] {
@@ -519,7 +488,7 @@ fn a_block_on_response_headers_replaces_the_upstream_response() {
 /// them -- the body is withheld until the agent decides, so none at all.
 #[test]
 fn a_block_on_the_response_body_aborts_the_response() {
-    let setup = setup(19590..19596);
+    let setup = setup();
     let port = setup.port;
 
     for path in ["/paged/leak", "/open/leak"] {
@@ -580,7 +549,7 @@ fn a_block_on_the_response_body_aborts_the_response() {
 /// filter's `open` wins over the agent's `closed`.
 #[test]
 fn the_filters_failure_mode_decides_on_the_response_path() {
-    let setup = setup(19596..19602);
+    let setup = setup();
     let port = setup.port;
 
     let resp = get(port, "/fail-closed/x");
@@ -598,7 +567,7 @@ fn the_filters_failure_mode_decides_on_the_response_path() {
 /// response once the status is out), open sends it on uninspected -- whole.
 #[test]
 fn a_response_body_over_the_agents_limit_follows_the_filter() {
-    let setup = setup(19602..19608);
+    let setup = setup();
     let port = setup.port;
 
     let resp = get(port, "/small-closed/chunked");
@@ -625,7 +594,7 @@ fn a_response_body_over_the_agents_limit_follows_the_filter() {
 /// response sent.
 #[test]
 fn a_redirect_or_challenge_on_response_headers_replaces_the_upstream_response() {
-    let setup = setup(19880..19886);
+    let setup = setup();
     let port = setup.port;
 
     let resp = get(port, "/open/hdr-redirect");
@@ -661,7 +630,7 @@ fn a_redirect_or_challenge_on_response_headers_replaces_the_upstream_response() 
 /// none of the body; before, the redirect or challenge replaces it.
 #[test]
 fn a_redirect_or_challenge_on_the_response_body_is_handled_like_a_block() {
-    let setup = setup(19886..19892);
+    let setup = setup();
     let port = setup.port;
 
     for (kind, trigger) in [

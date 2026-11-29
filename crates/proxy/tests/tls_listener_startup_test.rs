@@ -20,6 +20,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod support;
+
 /// How long a started process gets before the test gives up on it.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -660,8 +662,7 @@ impl FakeCa {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let port = free_port();
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (listener, port) = support::listen_local();
         listener.set_nonblocking(true).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));

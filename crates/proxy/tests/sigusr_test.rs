@@ -10,27 +10,23 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// A port the kernel just handed out for 127.0.0.1. It is released before the
-/// proxy binds it, so `start_proxy` retries when someone else takes it first.
-fn ephemeral_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .unwrap()
-        .port()
-}
+// The proxy's stdout is read line by line here, so it is started by hand
+// rather than with `support::start_proxy`; its port is released before the
+// proxy binds it, so `start_proxy` below retries when someone else takes it
+// first.
+mod support;
+use support::{listen_local, unused_ports};
 
 /// Start a backend on a port of its own choosing and return that port. The
 /// listener is never released, so this cannot race.
 fn backend() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind backend");
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = listen_local();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -71,15 +67,17 @@ struct Proxy {
     child: Child,
     lines: mpsc::Receiver<String>,
     log: Vec<String>,
+    stderr: PathBuf,
 }
 
 impl Proxy {
     fn try_start(config: &Path, port: u16) -> Result<Self, String> {
+        let stderr = config.with_extension("stderr");
         let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
             .arg("-c")
             .arg(config)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap();
         let (tx, lines) = mpsc::channel();
@@ -96,6 +94,7 @@ impl Proxy {
             child,
             lines,
             log: Vec::new(),
+            stderr,
         };
         proxy.try_wait_for("Zentinel proxy started successfully")?;
         // The line is logged before the listeners are bound.
@@ -119,7 +118,8 @@ impl Proxy {
         while let Ok(line) = self.lines.try_recv() {
             self.log.push(line);
         }
-        self.log.join("\n")
+        let stderr = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+        format!("{}\n--- stderr ---\n{stderr}", self.log.join("\n"))
     }
 
     fn wait_for(&mut self, needle: &str) {
@@ -166,7 +166,7 @@ impl Proxy {
         assert!(
             status.is_none(),
             "the proxy exited ({status:?}) after {after}; log:\n{}",
-            self.log.join("\n")
+            self.drain_log()
         );
     }
 }
@@ -243,7 +243,7 @@ fn start_proxy(dir: &Path, backend_port: u16, access: &Path) -> (Proxy, u16) {
     let pid_file = dir.join("zentinel.pid");
     let mut last = String::new();
     for _ in 0..5 {
-        let proxy_port = ephemeral_port();
+        let proxy_port = unused_ports(1)[0];
         std::fs::write(
             &config,
             config_text(dir, proxy_port, backend_port, access, &pid_file),
@@ -363,7 +363,7 @@ fn sigusr1_reopens_the_logs_and_sigusr2_is_ignored_in_a_daemon() {
     let rotated = dir.path().join("access.log.1");
     let config = dir.path().join("zentinel.kdl");
     let pid_file = dir.path().join("zentinel.pid");
-    let proxy_port = ephemeral_port();
+    let proxy_port = unused_ports(1)[0];
     std::fs::write(
         &config,
         config_text(dir.path(), proxy_port, backend_port, &access, &pid_file),

@@ -11,10 +11,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 // ---------------------------------------------------------------------------
 // Backend
@@ -118,63 +119,30 @@ fn spawn_backend(listener: TcpListener, backend: Arc<Backend>, name: &'static st
 // Proxy
 // ---------------------------------------------------------------------------
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Ports of the proxy's listener come from a range of its own, so that tests
-/// running side by side do not take each other's.
-const PROXY_PORTS: std::ops::Range<u16> = 47400..47500;
-static NEXT_PROXY_PORT: AtomicU16 = AtomicU16::new(PROXY_PORTS.start);
-
-/// Held while a port is probed and while a proxy is started, so that a proxy
-/// does not inherit another test's probe listener.
-static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
-
-fn free_proxy_port() -> u16 {
-    let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let port = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            PROXY_PORTS.contains(&port),
-            "no free port in {PROXY_PORTS:?}"
-        );
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 struct Setup {
     port: u16,
     first: Arc<Backend>,
     second: Arc<Backend>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
 fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
 
-    let first_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let first_port = first_listener.local_addr().unwrap().port();
+    let (first_listener, first_port) = listen_local();
     let first = Arc::new(Backend::default());
     spawn_backend(first_listener, first.clone(), "first");
-    let second_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let second_port = second_listener.local_addr().unwrap().port();
+    let (second_listener, second_port) = listen_local();
     let second = Arc::new(Backend::default());
     spawn_backend(second_listener, second.clone(), "second");
-    let port = free_proxy_port();
 
     // A prompt of 4000 characters is estimated at 1000 tokens (`chars`: four
     // characters a token); an empty body at 1.
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -244,28 +212,14 @@ routes {{
         }}
     }}
 }}
+observability {{
+    metrics {{ enabled #false }}
+}}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = {
-        let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
         )
     };
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let port = ports[0];
 
     Setup {
         port,

@@ -10,8 +10,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 fn page() -> String {
     format!(
@@ -20,20 +22,8 @@ fn page() -> String {
     )
 }
 
-fn free_ports(range: std::ops::Range<u16>) -> (u16, u16) {
-    let mut free = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    (
-        free.next().expect("a free port"),
-        free.next()
-            .unwrap_or_else(|| panic!("two free ports in {range:?}")),
-    )
-}
-
 /// A backend answering every request with [`page`] as uncompressed HTML.
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -56,22 +46,20 @@ fn spawn_backend(port: u16) {
 }
 
 /// The proxy process, and the directory holding its config (kept alive).
-struct Proxy(Child, #[allow(dead_code)] tempfile::TempDir);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+struct Proxy(
+    #[allow(dead_code)] ProxyProcess,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 
 /// Start the proxy with a compress filter whose body is `filter_settings`.
-fn start(ports: std::ops::Range<u16>, filter_settings: &str) -> (u16, Proxy) {
-    let (port, backend) = free_ports(ports);
-    spawn_backend(backend);
+fn start(filter_settings: &str) -> (u16, Proxy) {
+    let (listener, backend) = listen_local();
+    spawn_backend(listener);
     let dir = tempfile::tempdir().unwrap();
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -101,25 +89,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        dir,
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    (port, proxy)
+        )
+    };
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    (ports[0], Proxy(proxy, dir))
 }
 
 struct Response {
@@ -217,7 +190,7 @@ fn decoded(resp: &Response) -> String {
 /// Before the fix this response came back empty or truncated.
 #[test]
 fn compressed_responses_arrive_whole() {
-    let (port, _proxy) = start(19810..19816, r#"algorithms "gzip" "zstd""#);
+    let (port, _proxy) = start(r#"algorithms "gzip" "zstd""#);
     for _ in 0..5 {
         let resp = get(port, Some("gzip"));
         assert_eq!(resp.status, 200);
@@ -236,7 +209,7 @@ fn compressed_responses_arrive_whole() {
 /// #591: a gzip-only filter against a client that prefers br.
 #[test]
 fn gzip_only_filter_never_produces_brotli() {
-    let (port, _proxy) = start(19816..19822, r#"algorithms "gzip""#);
+    let (port, _proxy) = start(r#"algorithms "gzip""#);
 
     let resp = get(port, Some("br, gzip"));
     assert_eq!(resp.content_encoding.as_deref(), Some("gzip"));
@@ -253,7 +226,7 @@ fn gzip_only_filter_never_produces_brotli() {
 /// The configured order wins among the codings the client accepts.
 #[test]
 fn configured_order_is_the_preference() {
-    let (port, _proxy) = start(19822..19828, r#"algorithms "zstd" "gzip""#);
+    let (port, _proxy) = start(r#"algorithms "zstd" "gzip""#);
 
     let resp = get(port, Some("gzip, zstd"));
     assert_eq!(resp.content_encoding.as_deref(), Some("zstd"));
@@ -272,7 +245,7 @@ fn configured_order_is_the_preference() {
 /// so clients could not decode it. The next listed coding is used.
 #[test]
 fn brotli_is_skipped() {
-    let (port, _proxy) = start(19834..19840, r#"algorithms "br" "gzip""#);
+    let (port, _proxy) = start(r#"algorithms "br" "gzip""#);
 
     let resp = get(port, Some("br, gzip"));
     assert_eq!(resp.content_encoding.as_deref(), Some("gzip"));
@@ -287,7 +260,7 @@ fn brotli_is_skipped() {
 /// nothing is compressed.
 #[test]
 fn defaults() {
-    let (port, _proxy) = start(19828..19834, "");
+    let (port, _proxy) = start("");
 
     let resp = get(port, Some("br, zstd, gzip"));
     assert_eq!(resp.content_encoding.as_deref(), Some("gzip"));

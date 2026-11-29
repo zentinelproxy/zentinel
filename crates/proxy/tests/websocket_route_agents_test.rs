@@ -13,8 +13,6 @@
 
 #![cfg(unix)]
 
-use std::net::TcpListener as StdTcpListener;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,19 +27,13 @@ use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{AgentResponse, EventType, RequestHeadersEvent, WebSocketFrameEvent};
 
-fn free_ports(range: std::ops::Range<u16>, n: usize) -> Vec<u16> {
-    let ports: Vec<u16> = range
-        .clone()
-        .filter(|&port| StdTcpListener::bind(("127.0.0.1", port)).is_ok())
-        .take(n)
-        .collect();
-    assert_eq!(ports.len(), n, "{n} free ports in {range:?}");
-    ports
-}
+mod support;
+use support::{start_proxy, ProxyProcess};
 
-/// A WebSocket backend that echoes every text frame.
-async fn spawn_echo_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+/// A WebSocket backend that echoes every text frame; its port.
+async fn spawn_echo_backend() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -56,6 +48,7 @@ async fn spawn_echo_backend(port: u16) {
             });
         }
     });
+    port
 }
 
 /// Drops client frames containing "secret"; counts the frames it sees.
@@ -89,20 +82,11 @@ impl AgentHandlerV2 for Guard {
     }
 }
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct Setup {
     port: u16,
     guard_frames: Arc<AtomicUsize>,
     bystander_frames: Arc<AtomicUsize>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _dir: tempfile::TempDir,
 }
 
@@ -120,7 +104,7 @@ async fn start_agent(dir: &std::path::Path, name: &str, frames: Arc<AtomicUsize>
     socket.display().to_string()
 }
 
-async fn setup(ports: std::ops::Range<u16>) -> Setup {
+async fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let guard_frames = Arc::new(AtomicUsize::new(0));
     let bystander_frames = Arc::new(AtomicUsize::new(0));
@@ -128,16 +112,16 @@ async fn setup(ports: std::ops::Range<u16>) -> Setup {
     let bystander = start_agent(dir.path(), "bystander", bystander_frames.clone()).await;
     let down = dir.path().join("down.sock").display().to_string();
 
-    let ports = free_ports(ports, 2);
-    let (port, backend) = (ports[0], ports[1]);
-    spawn_echo_backend(backend).await;
+    let backend = spawn_echo_backend().await;
 
     // `guard` is on route "/guarded"; `bystander` subscribes to frames but
     // is on no route's filters, and closes nothing -- it only counts. `down`
     // is never reachable: its own failure-mode says open, its filter on
     // "/closed" says closed.
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let port = ports[0];
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -200,23 +184,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        )
+    };
+    let (proxy, ports) = tokio::task::block_in_place(|| start_proxy(dir.path(), 1, config));
+    let port = ports[0];
     Setup {
         port,
         guard_frames,
@@ -254,7 +225,7 @@ async fn next_message(ws: &mut Client, wait: Duration) -> Option<Message> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frames_go_to_the_routes_agents_under_the_routes_failure_mode() {
-    let setup = setup(19860..19960).await;
+    let setup = setup().await;
 
     // The route's agent inspects frames: it drops the one with "secret",
     // and the others are echoed.

@@ -16,7 +16,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,20 +29,11 @@ const CONFIG_HEADER: &str = "x-agent-config";
 /// What an agent writes there when it has been given no configuration.
 const UNCONFIGURED: &str = "<unconfigured>";
 
-/// Free ports from a fixed range, clear of the other integration tests.
-fn free_ports<const N: usize>(range: std::ops::Range<u16>) -> [u16; N] {
-    let free: Vec<u16> = range
-        .clone()
-        .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .take(N)
-        .collect();
-    free.try_into()
-        .unwrap_or_else(|_| panic!("{N} free ports in {range:?}"))
-}
+mod support;
+use support::{listen_local, start_proxy};
 
 /// A backend that answers with the agent's header: `config=<value>`.
-fn spawn_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+fn spawn_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -165,7 +155,13 @@ struct AgentProcess {
 }
 
 impl AgentProcess {
-    fn start(name: &'static str, transport: &Transport, accept: bool) -> Self {
+    /// `listener`, when given, is the gRPC agent's port, already bound.
+    fn start(
+        name: &'static str,
+        transport: &Transport,
+        accept: bool,
+        listener: Option<TcpListener>,
+    ) -> Self {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let handler = ConfigEcho {
             name,
@@ -191,15 +187,30 @@ impl AgentProcess {
             }
             Transport::Grpc(addr) => {
                 let addr = *addr;
-                // The port can still be held briefly by the run before.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while TcpListener::bind(addr).is_err() {
-                    assert!(Instant::now() < deadline, "{name}: port {addr} stays busy");
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                let listener = listener.unwrap_or_else(|| {
+                    // The port can still be held briefly by the run before.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match TcpListener::bind(addr) {
+                            Ok(listener) => break listener,
+                            Err(_) => {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{name}: port {addr} stays busy"
+                                );
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                    }
+                });
+                listener.set_nonblocking(true).unwrap();
                 let server = GrpcAgentServerV2::new(name, Box::new(handler));
                 rt.spawn(async move {
-                    let _ = server.run(addr).await;
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let _ = tonic::transport::Server::builder()
+                        .add_service(server.into_service())
+                        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                        .await;
                 });
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while TcpStream::connect(addr).is_err() {
@@ -227,15 +238,6 @@ impl Drop for AgentProcess {
 }
 
 use std::os::unix::net::UnixStream;
-
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn config(port: u16, backend: u16, uds: &Path, grpc: SocketAddr, refuser: &Path) -> String {
     format!(
@@ -377,38 +379,23 @@ fn agent_config_reaches_the_agent_on_both_transports_and_after_a_restart() {
     let uds = Transport::Uds(dir.path().join("echo.sock"));
     let refuser_path = dir.path().join("refuser.sock");
     let refuser = Transport::Uds(refuser_path.clone());
-    let [port, backend, grpc_port] = free_ports::<3>(19700..19720);
+    let (grpc_listener, grpc_port) = listen_local();
     let grpc_addr: SocketAddr = ([127, 0, 0, 1], grpc_port).into();
     let grpc = Transport::Grpc(grpc_addr);
+    let (backend_listener, backend) = listen_local();
 
-    let uds_agent = AgentProcess::start("echo-uds", &uds, true);
-    let grpc_agent = AgentProcess::start("echo-grpc", &grpc, true);
-    let refuser_agent = AgentProcess::start("refuser", &refuser, false);
-    spawn_backend(backend);
+    let uds_agent = AgentProcess::start("echo-uds", &uds, true, None);
+    let grpc_agent = AgentProcess::start("echo-grpc", &grpc, true, Some(grpc_listener));
+    let refuser_agent = AgentProcess::start("refuser", &refuser, false, None);
+    spawn_backend(backend_listener);
 
     let Transport::Uds(uds_path) = &uds else {
         unreachable!()
     };
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &path,
-        config(port, backend, uds_path, grpc_addr, &refuser_path),
-    )
-    .unwrap();
-    let _proxy = Proxy(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (_proxy, ports) = start_proxy(dir.path(), 1, |ports| {
+        config(ports[0], backend, uds_path, grpc_addr, &refuser_path)
+    });
+    let port = ports[0];
 
     // The configuration reaches the agent, on both transports, nested
     // blocks included.
@@ -436,8 +423,8 @@ fn agent_config_reaches_the_agent_on_both_transports_and_after_a_restart() {
     // configuration they serve came from the proxy reconnecting.
     uds_agent.kill();
     grpc_agent.kill();
-    let uds_agent = AgentProcess::start("echo-uds", &uds, true);
-    let grpc_agent = AgentProcess::start("echo-grpc", &grpc, true);
+    let uds_agent = AgentProcess::start("echo-uds", &uds, true, None);
+    let grpc_agent = AgentProcess::start("echo-grpc", &grpc, true, None);
 
     let config = wait_configured(port, "/uds/b", "uds after restart");
     assert_eq!(config["greeting"], "hello-over-uds");

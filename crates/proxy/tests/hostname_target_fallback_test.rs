@@ -14,27 +14,28 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// A port from a small fixed range with nothing on either loopback address.
-fn free_port(range: std::ops::Range<u16>, skip: u16) -> u16 {
-    range
-        .filter(|&port| port != skip)
-        .find(|&port| {
-            TcpListener::bind(("127.0.0.1", port)).is_ok()
-                && TcpStream::connect_timeout(
-                    &SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
-                    Duration::from_millis(50),
-                )
-                .is_err()
-        })
-        .expect("a free port")
+mod support;
+use support::{listen_local, start_proxy};
+
+/// A listener on 127.0.0.1 whose port has nothing on `::1`.
+fn ipv4_only_listener() -> (TcpListener, u16) {
+    loop {
+        let (listener, port) = listen_local();
+        if TcpStream::connect_timeout(
+            &SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+            Duration::from_millis(50),
+        )
+        .is_err()
+        {
+            return (listener, port);
+        }
+    }
 }
 
 /// An HTTP backend on 127.0.0.1 only, answering 200 to everything.
-fn ipv4_only_backend(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind backend");
+fn ipv4_only_backend(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -68,20 +69,10 @@ fn status_of_get(proxy: u16) -> Option<u16> {
     response.split_whitespace().nth(1)?.parse().ok()
 }
 
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn localhost_target_reaches_an_ipv4_only_backend_without_a_health_check() {
-    let backend = free_port(19524..19530, 0);
-    ipv4_only_backend(backend);
-    let proxy = free_port(19530..19536, backend);
+    let (listener, backend) = ipv4_only_listener();
+    ipv4_only_backend(listener);
 
     let resolved: Vec<SocketAddr> = ("localhost", backend)
         .to_socket_addrs()
@@ -94,15 +85,14 @@ fn localhost_target_reaches_an_ipv4_only_backend_without_a_health_check() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("zentinel.kdl");
-    std::fs::write(
-        &config,
+    let config = |ports: &[u16]| {
+        let port = ports[0];
         format!(
             r#"
 system {{ worker-threads 1 }}
 listeners {{
     listener "http" {{
-        address "127.0.0.1:{proxy}"
+        address "127.0.0.1:{port}"
         protocol "http"
     }}
 }}
@@ -121,28 +111,10 @@ observability {{
     metrics {{ enabled #false }}
 }}
 "#
-        ),
-    )
-    .unwrap();
-
-    let _child = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", proxy)).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "the proxy never started listening"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        )
+    };
+    let (_proxy, ports) = start_proxy(dir.path(), 1, config);
+    let proxy = ports[0];
 
     let statuses: Vec<Option<u16>> = (0..10).map(|_| status_of_get(proxy)).collect();
     assert!(

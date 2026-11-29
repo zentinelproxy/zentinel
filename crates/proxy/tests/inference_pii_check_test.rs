@@ -13,8 +13,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +27,9 @@ use zentinel_agent_protocol::{
     AgentResponse, GuardrailDetection, GuardrailInspectEvent, GuardrailInspectionType,
     GuardrailResponse,
 };
+
+mod support;
+use support::{listen_local, start_proxy, ProxyProcess};
 
 const MARKER: &str = "UPSTREAM-MARKER";
 const SSN: &str = "123-45-6789";
@@ -190,15 +192,6 @@ async fn guard_connection(stream: UnixStream, guard: Arc<Guard>) -> Option<()> {
 // Proxy
 // ---------------------------------------------------------------------------
 
-struct Proxy(Child);
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// A route's PII guardrail.
 fn pii_check(action: &str, failure_mode: &str, extra: &str) -> String {
     format!(
@@ -220,35 +213,12 @@ fn pii_check(action: &str, failure_mode: &str, extra: &str) -> String {
     )
 }
 
-/// Ports of the proxy's listeners come from a range of their own, so that
-/// tests running side by side do not take each other's.
-const PROXY_PORTS: std::ops::Range<u16> = 47500..47600;
-static NEXT_PROXY_PORT: AtomicU16 = AtomicU16::new(PROXY_PORTS.start);
-
-/// Held while a port is probed and while a proxy is started, so that a
-/// proxy does not inherit another test's probe listener.
-static PROBE_OR_SPAWN: Mutex<()> = Mutex::new(());
-
-fn free_proxy_port() -> u16 {
-    let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let port = NEXT_PROXY_PORT.fetch_add(1, Ordering::SeqCst);
-        assert!(
-            PROXY_PORTS.contains(&port),
-            "no free port in {PROXY_PORTS:?}"
-        );
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 struct Setup {
     port: u16,
     metrics_port: u16,
     requests: Requests,
     guard: Arc<Guard>,
-    _proxy: Proxy,
+    _proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -272,12 +242,9 @@ fn setup() -> Setup {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let backend_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let backend_port = backend_listener.local_addr().unwrap().port();
+    let (backend_listener, backend_port) = listen_local();
     let requests = Requests::default();
     spawn_backend(backend_listener, requests.clone());
-    let port = free_proxy_port();
-    let metrics_port = free_proxy_port();
 
     let closed = pii_check(
         "block",
@@ -286,8 +253,10 @@ fn setup() -> Setup {
     );
     let open = pii_check("block", "open", "");
     let log = pii_check("log", "closed", "");
-    let config = format!(
-        r#"
+    let config = |ports: &[u16]| {
+        let (port, metrics_port) = (ports[0], ports[1]);
+        format!(
+            r#"
 system {{ worker-threads 2 }}
 listeners {{
     listener "http" {{
@@ -341,29 +310,12 @@ observability {{
     }}
 }}
 "#,
-        error_log = dir.path().join("error.log").display(),
-        guard_socket = guard_socket.display(),
-    );
-    let path = dir.path().join("zentinel.kdl");
-    std::fs::write(&path, config).unwrap();
-    let proxy = {
-        let _held = PROBE_OR_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        Proxy(
-            Command::new(env!("CARGO_BIN_EXE_zentinel"))
-                .arg("-c")
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+            error_log = dir.path().join("error.log").display(),
+            guard_socket = guard_socket.display(),
         )
     };
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the proxy never listened");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (proxy, ports) = start_proxy(dir.path(), 2, config);
+    let (port, metrics_port) = (ports[0], ports[1]);
     let deadline = Instant::now() + Duration::from_secs(10);
     while guard.handshakes.load(Ordering::SeqCst) == 0 {
         assert!(
