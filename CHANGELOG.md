@@ -106,6 +106,20 @@ for details.
 
 ## [Unreleased]
 
+### Documentation
+- A2A streaming (#796): policy and method-keyed rate limits apply when a
+  `SendStreamingMessage` or `SubscribeToTask` stream is opened (a refused call
+  opens no stream), now tested end to end for both. The config schema says
+  which timeouts apply to an open stream: the upstream read timeout per read
+  (an agent silent for longer is cut off), the listener's
+  `request-timeout-secs` only while the request is read, and nothing to its
+  total duration.
+- A2A skills (#796): there are no per-skill rate-limit keys or metrics,
+  because an A2A v1.0 request does not name a skill (skills are only declared
+  in the agent card, and the agent picks one).
+- Fronting several A2A agents behind one endpoint is out of scope; the config
+  schema says why (#796).
+
 ---
 
 ## [26.11_12] - 2026-11-28

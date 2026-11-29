@@ -485,9 +485,8 @@ gets `403`, or a JSON-RPC error on a route with `upstreams`.
 
 The route's `a2a` block, for an Agent2Agent agent on the v1.0 JSON-RPC
 binding. The method is resolved from the JSON-RPC request body; A2A mirrors
-nothing into headers. One `a2a` route fronts one agent: several agents behind
-one endpoint are not supported, because a task id only means something to the
-agent that issued it and there is nothing else in a `GetTask` to route by.
+nothing into headers. One `a2a` route fronts one agent (see
+[One agent per route](#one-agent-per-route)).
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -511,14 +510,6 @@ card loses its `signatures`, which no longer verify. A card that cannot be
 rewritten (compressed, an event stream, larger than 1 MiB, or not a JSON
 object) is refused with `502` rather than forwarded.
 
-Policy and method-keyed rate limits are decided on the request, before
-anything is forwarded, so they apply to `SendStreamingMessage` and
-`SubscribeToTask` as to any other call; a stream that was let through is not
-cut later by a limit. The upstream read timeout (`timeouts { read-secs }`, or
-the route's `policies { timeout-secs }`) applies to each read, not to the
-whole response: a stream stays open as long as the agent sends something at
-least that often.
-
 Calls are counted in `zentinel_a2a_calls_total{route,method,decision}`, with
 `decision` one of `allowed`, `denied`, `rate_limited`; each call is counted
 once (unlike `zentinel_mcp_calls_total`, where a rate-limited call is also
@@ -540,6 +531,57 @@ route "agent" {
     }
 }
 ```
+
+#### Streaming methods
+
+Policy and method-keyed rate limits are decided on the request, before
+anything is forwarded, so they apply to `SendStreamingMessage` and
+`SubscribeToTask` as to any other call: a refused or rate-limited call gets its
+JSON-RPC error and no stream is opened. A limit counts the call that opens a
+stream, once; a stream that was let through is not cut later by a limit. The
+timeouts that apply to an open stream:
+
+- The upstream read timeout (`timeouts { read-secs }` on the upstream,
+  overridden by the route's `policies { timeout-secs }`) applies to each read,
+  not to the whole response. A stream stays open as long as the agent sends
+  something at least that often; an agent that stays silent for longer is cut
+  off when the timeout runs out, and the client keeps the events it already
+  had. For agents that go quiet while they work, set it above the longest
+  pause, or have the agent send SSE comments (`: keepalive`) as a heartbeat.
+- The listener's `request-timeout-secs` bounds reading the request body, not
+  how long the response may stream.
+- Nothing bounds a stream's total duration. The upstream `timeouts
+  { request-secs }` is read but not applied.
+
+#### Skills
+
+There are no rate-limit keys or metric labels per skill, because an A2A v1.0
+request does not name one. In the
+[A2A v1.0 specification](https://a2a-protocol.org/v1.0.0/specification/),
+skills are declared only in the agent card (`AgentCard.skills`, `AgentSkill`,
+section 4.4.5). A `SendMessage` or
+`SendStreamingMessage` request carries `tenant`, `message`, `configuration`
+and `metadata` (section 3.2.1), and the `Message` carries `messageId`,
+`contextId`, `taskId`, `role`, `parts`, `metadata`, `extensions` and
+`referenceTaskIds` (section 4.1.4); none of them selects a skill. The agent
+decides which skill handles a message, and the specification leaves
+authorization by "specific skills requested" to the agent's own implementation
+(section 7.5). A skill id an agent reads from free-form `metadata` is a
+convention of that agent, not of A2A, so the gateway does not key on it. To
+limit an agent's work, key on the method (`SendMessage`,
+`SendStreamingMessage`); an agent per skill can be given its own route.
+
+#### One agent per route
+
+Fronting several A2A agents behind one endpoint is out of scope for now. An
+A2A endpoint is one agent: it has one identity and one agent card, and a
+client discovers what it can do from that card. Several agents behind one
+endpoint would need the gateway to compose one card out of several (with
+conflicting names, skills, capabilities and security schemes) and to own the
+routing state of every task: a task id only means something to the agent that
+issued it, and `GetTask`, `CancelTask` or `SubscribeToTask` name nothing else
+to route by, so the gateway would have to remember which agent issued each
+task. Give each agent its own route and its own card instead.
 
 ---
 
