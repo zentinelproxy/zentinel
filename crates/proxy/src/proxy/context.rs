@@ -308,8 +308,7 @@ pub struct RequestContext {
     /// The configured target the current attempt selected, as written in the
     /// upstream (`host:port` for a hostname). The pool's circuit breakers and
     /// load balancer are keyed by it, so results are reported under it rather
-    /// than under `selected_upstream_address`. Not set for a multiplexed MCP
-    /// tool call, which selects its own peer.
+    /// than under `selected_upstream_address`.
     pub(crate) selected_upstream_target: Option<String>,
     /// The pool the peer was selected from, for `fail_to_connect`, which is
     /// synchronous and so cannot look it up in the registry.
@@ -1095,6 +1094,50 @@ impl RequestContext {
         self.selected_upstream_address = Some(address.into());
     }
 
+    /// Start a new attempt at the request by ending the one before it.
+    ///
+    /// Pingora re-enters `upstream_peer` to retry, and the selection that
+    /// follows replaces the target the earlier attempt recorded. If that
+    /// attempt was a half-open trial that reported nothing, its slot is given
+    /// back first. (Where it did report a failure the breaker has moved on, and
+    /// the slot is no longer there to give back.) The mark `error_while_proxy`
+    /// sets belongs to one attempt, and is cleared for the attempt that starts.
+    pub(crate) async fn end_earlier_attempt(&mut self) {
+        if let (Some(pool), Some(ticket)) =
+            (self.selected_pool.clone(), self.half_open_trial.take())
+        {
+            pool.release_half_open_slot(ticket).await;
+        }
+        self.attempt_failure_reported = false;
+    }
+
+    /// Record the target the current attempt selected, from `pool`.
+    ///
+    /// `peer_addr` is the address the peer connects to (the access log's
+    /// `upstream_addr`), `target` the configured target the pool's breakers
+    /// and balancer are keyed by, and `trial` the half-open slot the selection
+    /// took, if any: the result of the attempt is reported under `target`, or
+    /// the slot given back by `logging` or [`end_earlier_attempt`].
+    ///
+    /// [`end_earlier_attempt`]: Self::end_earlier_attempt
+    pub(crate) fn record_selection(
+        &mut self,
+        pool: &Arc<crate::upstream::UpstreamPool>,
+        peer_addr: String,
+        target: String,
+        trial: Option<crate::upstream::TrialTicket>,
+    ) {
+        // The request counts as active once: Pingora re-enters `upstream_peer`
+        // on a retry, and `logging` decrements once.
+        if self.selected_pool.is_none() {
+            pool.increment_active();
+        }
+        self.selected_upstream_address = Some(peer_addr);
+        self.selected_upstream_target = Some(target);
+        self.selected_pool = Some(pool.clone());
+        self.half_open_trial = trial;
+    }
+
     /// Increment upstream attempt counter.
     #[inline]
     pub fn inc_upstream_attempts(&mut self) {
@@ -1333,6 +1376,103 @@ mod tests {
         ctx.body_inspection_agents
             .push(agent("b", FailureMode::Closed));
         assert!(ctx.request_body_agents_fail_closed());
+    }
+
+    mod selection_record {
+        use super::super::RequestContext;
+        use crate::upstream::UpstreamPool;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use zentinel_common::types::{CircuitBreakerConfig, LoadBalancingAlgorithm};
+        use zentinel_config::{
+            ConnectionPoolConfig, HttpVersionConfig, UpstreamConfig, UpstreamTarget,
+            UpstreamTimeouts,
+        };
+
+        async fn pool() -> Arc<UpstreamPool> {
+            let config = UpstreamConfig {
+                id: "selection-record-test".to_string(),
+                targets: vec![UpstreamTarget {
+                    address: "127.0.0.1:19545".to_string(),
+                    weight: 1,
+                    max_requests: None,
+                    metadata: HashMap::new(),
+                }],
+                load_balancing: LoadBalancingAlgorithm::RoundRobin,
+                sticky_session: None,
+                health_check: None,
+                connection_pool: ConnectionPoolConfig::default(),
+                circuit_breaker: Some(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_seconds: 300,
+                    half_open_max_requests: 1,
+                }),
+                timeouts: UpstreamTimeouts::default(),
+                tls: None,
+                http_version: HttpVersionConfig::default(),
+                discovery: None,
+            };
+            Arc::new(UpstreamPool::new(config).await.expect("pool"))
+        }
+
+        /// The address the peer connects to and the configured target are
+        /// kept apart: a result is reported under the second.
+        #[tokio::test]
+        async fn a_selection_is_recorded_under_the_configured_target() {
+            let pool = pool().await;
+            let mut ctx = RequestContext::new();
+            ctx.record_selection(
+                &pool,
+                "192.0.2.1:19545".to_string(),
+                "a.example:19545".to_string(),
+                None,
+            );
+
+            assert_eq!(ctx.selected_upstream_address(), Some("192.0.2.1:19545"));
+            assert_eq!(
+                ctx.selected_upstream_target.as_deref(),
+                Some("a.example:19545")
+            );
+            assert!(ctx
+                .selected_pool
+                .as_ref()
+                .is_some_and(|selected| Arc::ptr_eq(selected, &pool)));
+            assert!(ctx.half_open_trial.is_none());
+        }
+
+        /// Pingora re-enters `upstream_peer` for each attempt, and `logging`
+        /// decrements the pool's active count once.
+        #[tokio::test]
+        async fn a_request_that_retries_is_active_once() {
+            let pool = pool().await;
+            let mut ctx = RequestContext::new();
+            for target in ["a.example:19545", "b.example:19545", "c.example:19545"] {
+                ctx.end_earlier_attempt().await;
+                ctx.record_selection(
+                    &pool,
+                    "192.0.2.1:19545".to_string(),
+                    target.to_string(),
+                    None,
+                );
+                assert_eq!(pool.active_request_count(), 1);
+            }
+            assert_eq!(
+                ctx.selected_upstream_target.as_deref(),
+                Some("c.example:19545"),
+                "the last attempt's target replaces the earlier ones"
+            );
+        }
+
+        /// A failure `error_while_proxy` counted belongs to the attempt that
+        /// ended: the attempt that follows is counted for itself.
+        #[tokio::test]
+        async fn a_new_attempt_starts_without_the_failure_mark_of_the_one_before() {
+            let mut ctx = RequestContext::new();
+            ctx.attempt_failure_reported = true;
+            ctx.end_earlier_attempt().await;
+            assert!(!ctx.attempt_failure_reported);
+        }
     }
 
     mod agent_block {
