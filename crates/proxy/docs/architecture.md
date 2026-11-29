@@ -493,6 +493,16 @@ after 16 attempts.
 `backoff` and `max-backoff` delay each attempt after the first, whichever of
 these made the proxy try again.
 
+## MCP Routes
+
+A route with an `mcp` block either proxies to one MCP server, with policy
+applied from the request body, or fronts several servers as one endpoint
+(`agentic/multiplex.rs`, `agentic/gateway.rs`). On a route that fronts
+several servers, Zentinel answers some requests itself, so a protocol feature
+is available there only if the gateway implements it.
+[MCP Protocol Features by Route Kind](mcp-protocol-features.md) lists each
+feature for both kinds of route.
+
 ## Rate Limiting Architecture
 
 ```

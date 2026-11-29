@@ -200,6 +200,49 @@ pub fn can_merge(method: &str) -> bool {
     !method.starts_with("resources/")
 }
 
+/// What a client POSTed to a multiplexing route, by JSON-RPC shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientMessage {
+    /// A request: a method and an id. Answered.
+    Request,
+    /// A notification: a method and no id. Answered `202 Accepted`.
+    Notification,
+    /// Anything without a method: in practice a client's *response* to a
+    /// request a server sent it (2025-11-25 and earlier). Refused with `400`,
+    /// because the gateway cannot tell which upstream asked: the request
+    /// reached the client on an upstream's stream, under that upstream's id.
+    Response,
+}
+
+impl ClientMessage {
+    /// Classify a parsed envelope.
+    pub fn of(envelope: &super::jsonrpc::Envelope) -> Self {
+        match (&envelope.method, envelope.is_notification) {
+            (None, _) => Self::Response,
+            (Some(_), true) => Self::Notification,
+            (Some(_), false) => Self::Request,
+        }
+    }
+}
+
+/// Whether a client notification is forwarded to the upstreams.
+///
+/// Only `notifications/cancelled`: on 2025-11-25 and earlier, disconnecting
+/// "SHOULD NOT be interpreted as the client cancelling its request", so this
+/// notification is the only way a client cancels a call the gateway proxied.
+/// It goes to every upstream the client holds a session with, since the call
+/// it names kept the client's own id and the gateway keeps no record of which
+/// upstream that was; a receiver "MAY ignore" a cancellation for a request it
+/// does not know, and a client never reuses an id within its session.
+///
+/// Everything else is the gateway's own business (`notifications/initialized`
+/// completes a handshake the gateway answered itself) or about a capability
+/// the gateway never declared upstream (`notifications/roots/list_changed`),
+/// and is accepted without being forwarded.
+pub fn forwards_notification(method: &str) -> bool {
+    method == "notifications/cancelled"
+}
+
 /// Remove from a merged listing the entries a call would be refused.
 ///
 /// The route's allow/deny lists name tools as the client sees them —
@@ -470,6 +513,32 @@ mod tests {
         assert!(!can_merge("resources/list"));
         assert!(!can_merge("resources/read"));
         assert!(!can_merge("resources/templates/list"));
+    }
+
+    #[test]
+    fn client_messages_are_classified_by_shape() {
+        let of = |b: &str| ClientMessage::of(&super::super::jsonrpc::parse(b.as_bytes()).unwrap());
+        assert_eq!(
+            of(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+            ClientMessage::Request
+        );
+        assert_eq!(
+            of(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#),
+            ClientMessage::Notification
+        );
+        assert_eq!(
+            of(r#"{"jsonrpc":"2.0","id":"srv-1","result":{}}"#),
+            ClientMessage::Response
+        );
+        assert_eq!(of(r#"{"jsonrpc":"2.0"}"#), ClientMessage::Response);
+    }
+
+    #[test]
+    fn only_cancellation_is_forwarded() {
+        assert!(forwards_notification("notifications/cancelled"));
+        assert!(!forwards_notification("notifications/initialized"));
+        assert!(!forwards_notification("notifications/roots/list_changed"));
+        assert!(!forwards_notification("notifications/progress"));
     }
 
     #[test]
