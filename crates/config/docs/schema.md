@@ -371,7 +371,7 @@ budget count the prompt. See
 | `limit` | `u64` | **required** | Total tokens allowed in the period |
 | `alert-thresholds` | `[f64]` | `[0.80, 0.90, 0.95]` | Usage fractions that fire alerts |
 | `enforce` | `bool` | `true` | Block requests when exhausted |
-| `rollover` | `bool` | `false` | Carry unused tokens into the next period |
+| `rollover` | `bool` | `false` | Carry unused tokens into the next period, raising its allowance; at most one period's `limit` carries over |
 | `burst-allowance` | `f64` | - | Soft-limit burst fraction above the limit |
 | `max-tenants` | `usize` | `10000` | Max distinct tenants (keys) tracked in memory; expired tenants are evicted at the cap (see `zentinel_inference_budget_tenants` / `zentinel_inference_budget_tenant_evictions_total` metrics) |
 | `key` | `string` | `"client-ip"` | What a request is counted against: `client-ip` (the client address, IPv6 by network prefix) or `header:<name>` (the first value of that header, held as a SHA-256 hash, never raw). An empty header name is an error |

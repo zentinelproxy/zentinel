@@ -45,7 +45,8 @@ pub struct TokenBudgetConfig {
     #[serde(default = "default_true")]
     pub enforce: bool,
 
-    /// Allow unused tokens to roll over to the next period
+    /// Carry the tokens a period leaves unused into the next one, raising its
+    /// allowance; at most one period's `limit` carries over
     #[serde(default)]
     pub rollover: bool,
 
@@ -378,8 +379,12 @@ impl BudgetAlert {
 pub struct TenantBudgetStatus {
     /// Tokens used in current period
     pub tokens_used: u64,
-    /// Budget limit
+    /// Tokens the current period allows: the configured limit plus any
+    /// tokens carried over into it
     pub tokens_limit: u64,
+    /// Unused tokens of the previous period carried into this one (with
+    /// `rollover`), included in `tokens_limit`
+    pub tokens_carried_over: u64,
     /// Tokens remaining
     pub tokens_remaining: u64,
     /// Usage percentage

@@ -5,12 +5,15 @@
 
 use anyhow::{Context, Result};
 use prometheus::{
-    register_counter_vec, register_gauge, register_histogram_vec, register_int_counter_vec,
-    register_int_gauge, register_int_gauge_vec, CounterVec, Gauge, HistogramVec, IntCounterVec,
-    IntGauge, IntGaugeVec,
+    register_counter_vec_with_registry, register_gauge_with_registry,
+    register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_gauge_vec_with_registry, register_int_gauge_with_registry, CounterVec, Gauge,
+    HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry,
 };
 use std::time::Duration;
 use tracing::{error, info};
+
+use crate::types::CircuitBreakerState;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// Initialize the tracing/logging subsystem
@@ -76,7 +79,8 @@ pub struct RequestMetrics {
     upstream_failures: IntCounterVec,
     /// Requests not sent to the upstream again after an error, by reason
     retries_refused: IntCounterVec,
-    /// Circuit breaker state (0 = closed, 1 = open)
+    /// Circuit breaker state per upstream target (0 = closed, 1 = open,
+    /// 2 = half-open)
     circuit_breaker_state: IntGaugeVec,
     /// Agent call latency
     agent_latency: HistogramVec,
@@ -182,6 +186,15 @@ fn status_str(status: u16) -> &'static str {
 impl RequestMetrics {
     /// Create new metrics collector and register with Prometheus
     pub fn new() -> Result<Self> {
+        Self::new_with_registry(prometheus::default_registry())
+    }
+
+    /// Create a metrics collector registered with `registry` instead of the
+    /// process-global default registry.
+    ///
+    /// The default registry accepts each metric name once per process, so a
+    /// test that needs its own collector uses a registry of its own.
+    pub fn new_with_registry(registry: &Registry) -> Result<Self> {
         // Define buckets for latency histograms (in seconds)
         let latency_buckets = vec![
             0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
@@ -198,74 +211,84 @@ impl RequestMetrics {
             100_000_000.0,
         ];
 
-        let request_duration = register_histogram_vec!(
+        let request_duration = register_histogram_vec_with_registry!(
             "zentinel_request_duration_seconds",
             "Request duration in seconds",
             &["route", "method"],
-            latency_buckets.clone()
+            latency_buckets.clone(),
+            registry
         )
         .context("Failed to register request_duration metric")?;
 
-        let request_count = register_int_counter_vec!(
+        let request_count = register_int_counter_vec_with_registry!(
             "zentinel_requests_total",
             "Total number of requests",
-            &["route", "method", "status"]
+            &["route", "method", "status"],
+            registry
         )
         .context("Failed to register request_count metric")?;
 
-        let active_requests = register_int_gauge!(
+        let active_requests = register_int_gauge_with_registry!(
             "zentinel_active_requests",
-            "Number of currently active requests"
+            "Number of currently active requests",
+            registry
         )
         .context("Failed to register active_requests metric")?;
 
-        let upstream_attempts = register_int_counter_vec!(
+        let upstream_attempts = register_int_counter_vec_with_registry!(
             "zentinel_upstream_attempts_total",
-            "Total upstream connection attempts",
-            &["upstream", "route"]
+            "Total attempts at sending a request to an upstream",
+            &["upstream", "route"],
+            registry
         )
         .context("Failed to register upstream_attempts metric")?;
 
-        let upstream_failures = register_int_counter_vec!(
+        let upstream_failures = register_int_counter_vec_with_registry!(
             "zentinel_upstream_failures_total",
-            "Total upstream connection failures",
-            &["upstream", "route", "reason"]
+            "Total upstream attempts that failed, counted against the target's circuit breaker",
+            &["upstream", "route", "reason"],
+            registry
         )
         .context("Failed to register upstream_failures metric")?;
 
-        let retries_refused = register_int_counter_vec!(
+        let retries_refused = register_int_counter_vec_with_registry!(
             "zentinel_upstream_retries_refused_total",
             "Total requests not sent to the upstream again after an error, by reason",
-            &["reason"]
+            &["reason"],
+            registry
         )
         .context("Failed to register retries_refused metric")?;
 
-        let circuit_breaker_state = register_int_gauge_vec!(
+        let circuit_breaker_state = register_int_gauge_vec_with_registry!(
             "zentinel_circuit_breaker_state",
-            "Circuit breaker state (0=closed, 1=open)",
-            &["component", "route"]
+            "Circuit breaker state of an upstream target (0=closed, 1=open, 2=half-open)",
+            &["upstream", "target"],
+            registry
         )
         .context("Failed to register circuit_breaker_state metric")?;
 
-        let agent_latency = register_histogram_vec!(
+        let agent_latency = register_histogram_vec_with_registry!(
             "zentinel_agent_latency_seconds",
             "Agent call latency in seconds",
             &["agent", "event"],
-            latency_buckets.clone()
+            latency_buckets.clone(),
+            registry
         )
         .context("Failed to register agent_latency metric")?;
 
-        let agent_timeouts = register_int_counter_vec!(
+        let agent_timeouts = register_int_counter_vec_with_registry!(
             "zentinel_agent_timeouts_total",
             "Total agent call timeouts",
-            &["agent", "event"]
+            &["agent", "event"],
+            registry
         )
         .context("Failed to register agent_timeouts metric")?;
 
-        let blocked_requests = register_counter_vec!(
+        let blocked_requests = register_counter_vec_with_registry!(
             "zentinel_blocked_requests_total",
             "Total blocked requests by reason",
-            &["reason"]
+            &["reason"],
+            registry
         )
         .context("Failed to register blocked_requests metric")?;
 
@@ -273,44 +296,49 @@ impl RequestMetrics {
         // and would be unbounded as a label. The caller passes only names the
         // route's own configuration lists, and `<other>` for anything else, so
         // series count is bounded by config rather than by traffic.
-        let mcp_calls = register_int_counter_vec!(
+        let mcp_calls = register_int_counter_vec_with_registry!(
             "zentinel_mcp_calls_total",
             "MCP calls by route, JSON-RPC method, target and decision",
-            &["route", "method", "target", "decision"]
+            &["route", "method", "target", "decision"],
+            registry
         )
         .context("Failed to register mcp_calls metric")?;
 
         // Counts entries, not responses: the useful question is how much of an
         // upstream's surface a route hides, and one response can hide many.
         // Both labels are bounded by configuration, not by traffic.
-        let mcp_listing_filtered = register_int_counter_vec!(
+        let mcp_listing_filtered = register_int_counter_vec_with_registry!(
             "zentinel_mcp_listing_entries_hidden_total",
             "MCP listing entries removed from a response because the route forbids calling them",
-            &["route", "method"]
+            &["route", "method"],
+            registry
         )
         .context("Failed to register mcp_listing_filtered metric")?;
 
         // Subject and client are deliberately not labels: both are unbounded.
         // `outcome` is one of a fixed set, `route` comes from config.
-        let mcp_auth_decisions = register_int_counter_vec!(
+        let mcp_auth_decisions = register_int_counter_vec_with_registry!(
             "zentinel_mcp_auth_decisions_total",
             "Authentication decisions on MCP routes that are OAuth protected resources, by route \
              and outcome",
-            &["route", "outcome"]
+            &["route", "outcome"],
+            registry
         )
         .context("Failed to register mcp_auth_decisions metric")?;
 
-        let mcp_auth_jwks_refresh = register_int_counter_vec!(
+        let mcp_auth_jwks_refresh = register_int_counter_vec_with_registry!(
             "zentinel_mcp_auth_jwks_refresh_total",
             "Fetches of an MCP route's authorization server signing keys, by route and result",
-            &["route", "result"]
+            &["route", "result"],
+            registry
         )
         .context("Failed to register mcp_auth_jwks_refresh metric")?;
 
-        let mcp_auth_jwks_age = register_int_gauge_vec!(
+        let mcp_auth_jwks_age = register_int_gauge_vec_with_registry!(
             "zentinel_mcp_auth_jwks_age_seconds",
             "Seconds since an MCP route's signing keys were last fetched successfully",
-            &["route"]
+            &["route"],
+            registry
         )
         .context("Failed to register mcp_auth_jwks_age metric")?;
 
@@ -318,91 +346,108 @@ impl RequestMetrics {
         // from the request body; the caller bounds it to the specification's
         // methods and those the route names, so series count is bounded by
         // the spec and config rather than by traffic.
-        let a2a_calls = register_int_counter_vec!(
+        let a2a_calls = register_int_counter_vec_with_registry!(
             "zentinel_a2a_calls_total",
             "A2A calls by route, JSON-RPC method and decision",
-            &["route", "method", "decision"]
+            &["route", "method", "decision"],
+            registry
         )
         .context("Failed to register a2a_calls metric")?;
 
-        let a2a_card_filtered = register_int_counter_vec!(
+        let a2a_card_filtered = register_int_counter_vec_with_registry!(
             "zentinel_a2a_card_capabilities_hidden_total",
             "Agent-card capabilities turned off in a response because the route refuses the method behind them",
-            &["route"]
+            &["route"],
+            registry
         )
         .context("Failed to register a2a_card_filtered metric")?;
 
-        let request_body_size = register_histogram_vec!(
+        let request_body_size = register_histogram_vec_with_registry!(
             "zentinel_request_body_size_bytes",
             "Request body size in bytes",
             &["route"],
-            size_buckets.clone()
+            size_buckets.clone(),
+            registry
         )
         .context("Failed to register request_body_size metric")?;
 
-        let response_body_size = register_histogram_vec!(
+        let response_body_size = register_histogram_vec_with_registry!(
             "zentinel_response_body_size_bytes",
             "Response body size in bytes",
             &["route"],
-            size_buckets.clone()
+            size_buckets.clone(),
+            registry
         )
         .context("Failed to register response_body_size metric")?;
 
-        let tls_handshake_duration = register_histogram_vec!(
+        let tls_handshake_duration = register_histogram_vec_with_registry!(
             "zentinel_tls_handshake_duration_seconds",
             "TLS handshake duration in seconds",
             &["version"],
-            latency_buckets
+            latency_buckets,
+            registry
         )
         .context("Failed to register tls_handshake_duration metric")?;
 
-        let connection_pool_size = register_int_gauge_vec!(
+        let connection_pool_size = register_int_gauge_vec_with_registry!(
             "zentinel_connection_pool_size",
             "Total connections in pool",
-            &["upstream"]
+            &["upstream"],
+            registry
         )
         .context("Failed to register connection_pool_size metric")?;
 
-        let connection_pool_idle = register_int_gauge_vec!(
+        let connection_pool_idle = register_int_gauge_vec_with_registry!(
             "zentinel_connection_pool_idle",
             "Idle connections in pool",
-            &["upstream"]
+            &["upstream"],
+            registry
         )
         .context("Failed to register connection_pool_idle metric")?;
 
-        let connection_pool_acquired = register_int_counter_vec!(
+        let connection_pool_acquired = register_int_counter_vec_with_registry!(
             "zentinel_connection_pool_acquired_total",
             "Total connections acquired from pool",
-            &["upstream"]
+            &["upstream"],
+            registry
         )
         .context("Failed to register connection_pool_acquired metric")?;
 
-        let memory_usage = register_int_gauge!(
+        let memory_usage = register_int_gauge_with_registry!(
             "zentinel_memory_usage_bytes",
-            "Current memory usage in bytes"
+            "Current memory usage in bytes",
+            registry
         )
         .context("Failed to register memory_usage metric")?;
 
-        let cpu_usage =
-            register_gauge!("zentinel_cpu_usage_percent", "Current CPU usage percentage")
-                .context("Failed to register cpu_usage metric")?;
+        let cpu_usage = register_gauge_with_registry!(
+            "zentinel_cpu_usage_percent",
+            "Current CPU usage percentage",
+            registry
+        )
+        .context("Failed to register cpu_usage metric")?;
 
-        let open_connections =
-            register_int_gauge!("zentinel_open_connections", "Number of open connections")
-                .context("Failed to register open_connections metric")?;
+        let open_connections = register_int_gauge_with_registry!(
+            "zentinel_open_connections",
+            "Number of open connections",
+            registry
+        )
+        .context("Failed to register open_connections metric")?;
 
         // WebSocket metrics
-        let websocket_frames_total = register_int_counter_vec!(
+        let websocket_frames_total = register_int_counter_vec_with_registry!(
             "zentinel_websocket_frames_total",
             "Total WebSocket frames processed",
-            &["route", "direction", "opcode", "decision"]
+            &["route", "direction", "opcode", "decision"],
+            registry
         )
         .context("Failed to register websocket_frames_total metric")?;
 
-        let websocket_connections_total = register_int_counter_vec!(
+        let websocket_connections_total = register_int_counter_vec_with_registry!(
             "zentinel_websocket_connections_total",
             "Total WebSocket connections with inspection enabled",
-            &["route"]
+            &["route"],
+            registry
         )
         .context("Failed to register websocket_connections_total metric")?;
 
@@ -411,11 +456,12 @@ impl RequestMetrics {
             0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
         ];
 
-        let websocket_inspection_duration = register_histogram_vec!(
+        let websocket_inspection_duration = register_histogram_vec_with_registry!(
             "zentinel_websocket_inspection_duration_seconds",
             "WebSocket frame inspection duration in seconds",
             &["route"],
-            frame_latency_buckets
+            frame_latency_buckets,
+            registry
         )
         .context("Failed to register websocket_inspection_duration metric")?;
 
@@ -424,77 +470,86 @@ impl RequestMetrics {
             64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0,
         ];
 
-        let websocket_frame_size = register_histogram_vec!(
+        let websocket_frame_size = register_histogram_vec_with_registry!(
             "zentinel_websocket_frame_size_bytes",
             "WebSocket frame payload size in bytes",
             &["route", "direction", "opcode"],
-            frame_size_buckets
+            frame_size_buckets,
+            registry
         )
         .context("Failed to register websocket_frame_size metric")?;
 
         // Streamed request bodies sent to agents (#833)
-        let agent_body_chunks_total = register_int_counter_vec!(
+        let agent_body_chunks_total = register_int_counter_vec_with_registry!(
             "zentinel_agent_body_chunks_total",
             "Request body chunks sent to body agents in stream or hybrid mode",
-            &["route"]
+            &["route"],
+            registry
         )
         .context("Failed to register agent_body_chunks_total metric")?;
 
-        let agent_body_bytes_total = register_int_counter_vec!(
+        let agent_body_bytes_total = register_int_counter_vec_with_registry!(
             "zentinel_agent_body_bytes_total",
             "Request body bytes sent to body agents in stream or hybrid mode",
-            &["route"]
+            &["route"],
+            registry
         )
         .context("Failed to register agent_body_bytes_total metric")?;
 
-        let agent_body_chunk_duration = register_histogram_vec!(
+        let agent_body_chunk_duration = register_histogram_vec_with_registry!(
             "zentinel_agent_body_chunk_duration_seconds",
             "How long the body agents took over one streamed request body chunk; \
              the upload waits this long",
             &["route"],
-            vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+            vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
+            registry
         )
         .context("Failed to register agent_body_chunk_duration metric")?;
 
-        let agent_body_time_exceeded_total = register_int_counter_vec!(
+        let agent_body_time_exceeded_total = register_int_counter_vec_with_registry!(
             "zentinel_agent_body_time_exceeded_total",
             "Request bodies whose agents spent their body-agent-time-ms, by the \
              failure mode that answered them",
-            &["route", "failure_mode"]
+            &["route", "failure_mode"],
+            registry
         )
         .context("Failed to register agent_body_time_exceeded_total metric")?;
 
         // Body decompression metrics
-        let decompression_total = register_int_counter_vec!(
+        let decompression_total = register_int_counter_vec_with_registry!(
             "zentinel_decompression_total",
             "Total body decompression operations",
-            &["encoding", "result"]
+            &["encoding", "result"],
+            registry
         )
         .context("Failed to register decompression_total metric")?;
 
         // Decompression ratio buckets (compressed:decompressed)
         let ratio_buckets = vec![1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
-        let decompression_ratio = register_histogram_vec!(
+        let decompression_ratio = register_histogram_vec_with_registry!(
             "zentinel_decompression_ratio",
             "Decompression ratio (decompressed_size / compressed_size)",
             &["encoding"],
-            ratio_buckets
+            ratio_buckets,
+            registry
         )
         .context("Failed to register decompression_ratio metric")?;
 
         // Shadow / traffic mirroring metrics
-        let shadow_requests_total = register_int_counter_vec!(
+        let shadow_requests_total = register_int_counter_vec_with_registry!(
             "zentinel_shadow_requests_total",
             "Total shadow requests sent to mirror upstream",
-            &["route", "upstream", "result"]
+            &["route", "upstream", "result"],
+            registry
         )
         .context("Failed to register shadow_requests_total metric")?;
 
-        let shadow_errors_total = register_int_counter_vec!(
+        let shadow_errors_total = register_int_counter_vec_with_registry!(
             "zentinel_shadow_errors_total",
             "Total shadow request errors",
-            &["route", "upstream", "error_type"]
+            &["route", "upstream", "error_type"],
+            registry
         )
         .context("Failed to register shadow_errors_total metric")?;
 
@@ -503,18 +558,20 @@ impl RequestMetrics {
             0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
         ];
 
-        let shadow_latency_seconds = register_histogram_vec!(
+        let shadow_latency_seconds = register_histogram_vec_with_registry!(
             "zentinel_shadow_latency_seconds",
             "Shadow request latency in seconds",
             &["route", "upstream"],
-            shadow_latency_buckets
+            shadow_latency_buckets,
+            registry
         )
         .context("Failed to register shadow_latency_seconds metric")?;
 
-        let pii_detected_total = register_int_counter_vec!(
+        let pii_detected_total = register_int_counter_vec_with_registry!(
             "zentinel_pii_detected_total",
             "Total PII detections in inference responses",
-            &["route", "category"]
+            &["route", "category"],
+            registry
         )
         .context("Failed to register pii_detected_total metric")?;
 
@@ -612,7 +669,10 @@ impl RequestMetrics {
             .inc();
     }
 
-    /// Increment active request counter
+    /// Increment active request counter.
+    ///
+    /// The proxy counts a request from its first hook to its access-log hook;
+    /// every increment is paired with one [`Self::dec_active_requests`].
     pub fn inc_active_requests(&self) {
         self.active_requests.inc();
     }
@@ -622,14 +682,21 @@ impl RequestMetrics {
         self.active_requests.dec();
     }
 
-    /// Record an upstream attempt
+    /// Record an attempt at sending a request to `upstream`: one per target
+    /// selection, the first try and each retry alike.
+    ///
+    /// `upstream` and `route` are ids from the configuration.
     pub fn record_upstream_attempt(&self, upstream: &str, route: &str) {
         self.upstream_attempts
             .with_label_values(&[upstream, route])
             .inc();
     }
 
-    /// Record an upstream failure
+    /// Record an attempt that failed at the upstream, once per attempt, where
+    /// the failure is reported to the target's circuit breaker.
+    ///
+    /// `reason` is one of a fixed set of values (see
+    /// [`Self::UPSTREAM_FAILURE_REASONS`]), never taken from the request.
     pub fn record_upstream_failure(&self, upstream: &str, route: &str, reason: &str) {
         self.upstream_failures
             .with_label_values(&[upstream, route, reason])
@@ -647,12 +714,47 @@ impl RequestMetrics {
         self.retries_refused.with_label_values(&[reason]).inc();
     }
 
-    /// Update circuit breaker state
-    pub fn set_circuit_breaker_state(&self, component: &str, route: &str, is_open: bool) {
-        let state = if is_open { 1 } else { 0 };
+    /// The `reason` values [`Self::record_upstream_failure`] is given.
+    pub const UPSTREAM_FAILURE_REASONS: &'static [&'static str] = &[
+        "connect_timeout",
+        "connect_refused",
+        "connect_error",
+        "tls_error",
+        "read_timeout",
+        "write_timeout",
+        "read_error",
+        "write_error",
+        "connection_closed",
+        "h2_error",
+        "status_5xx",
+        "no_response",
+        "other",
+    ];
+
+    /// The gauge value of a circuit breaker state: 0 closed, 1 open,
+    /// 2 half-open.
+    #[must_use]
+    pub fn circuit_breaker_state_value(state: CircuitBreakerState) -> i64 {
+        match state {
+            CircuitBreakerState::Closed => 0,
+            CircuitBreakerState::Open => 1,
+            CircuitBreakerState::HalfOpen => 2,
+        }
+    }
+
+    /// Set the circuit breaker state of `target` in `upstream`.
+    ///
+    /// `target` is the target as configured (or discovered), the key the
+    /// upstream's breakers are kept under; never a value from the request.
+    pub fn set_circuit_breaker_state(
+        &self,
+        upstream: &str,
+        target: &str,
+        state: CircuitBreakerState,
+    ) {
         self.circuit_breaker_state
-            .with_label_values(&[component, route])
-            .set(state);
+            .with_label_values(&[upstream, target])
+            .set(Self::circuit_breaker_state_value(state));
     }
 
     /// Record agent call latency
