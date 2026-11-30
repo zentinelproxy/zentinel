@@ -1,10 +1,12 @@
-//! Static credentials for upstream MCP servers (#793, phase 3).
+//! Credentials for upstream MCP servers (#793, phases 3 and 4).
 //!
 //! A route with `mcp { authorization }` never passes the client's access
 //! token on: it was issued for the proxy, not for the upstream (MCP
 //! "Access Token Privilege Restriction"). An upstream that needs a
-//! credential of its own gets the one the operator configured, from an
-//! environment variable or a file, as `Authorization: Bearer <token>`.
+//! credential of its own gets the one the operator configured, as
+//! `Authorization: Bearer <token>`: a static token from an environment
+//! variable or a file, or one the proxy obtains itself with the OAuth
+//! `client_credentials` grant ([`grant`]).
 //!
 //! # Where the secret goes, and where it does not
 //!
@@ -26,6 +28,13 @@
 //! Every reload reads every credential again, so a rotated file or
 //! variable is picked up by `SIGHUP`. A file readable by group or others
 //! is used, with a warning.
+//!
+//! A `client-credentials` source reads its client secret the same way. Its
+//! tokens are fetched when first needed and kept in the [`grant`] cache; a
+//! reload that leaves a source (its settings and its secret) unchanged
+//! keeps the cache, any other change starts a new one.
+
+pub mod grant;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,57 +43,174 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use http::HeaderValue;
 use tracing::{info, warn};
+use zentinel_common::observability::RequestMetrics;
 use zentinel_config::agentic::McpCredentials;
 use zentinel_config::Config;
+
+use grant::TokenSource;
+pub use grant::Unavailable;
 
 /// The header a credential is sent in.
 pub const HEADER: &str = "authorization";
 
 /// A credential read from where the configuration said, ready to be sent.
 pub struct Credential {
-    /// `Bearer <token>`, marked sensitive.
-    value: HeaderValue,
+    kind: Kind,
     /// Where it was read from, for messages.
     source: String,
 }
 
+enum Kind {
+    /// `Bearer <token>`, marked sensitive.
+    Static(HeaderValue),
+    /// Tokens from a `client_credentials` grant.
+    Grant(Box<TokenSource>),
+}
+
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credential")
-            .field("source", &self.source)
-            .field("value", &"<redacted>")
-            .finish()
+        let mut d = f.debug_struct("Credential");
+        d.field("source", &self.source);
+        match &self.kind {
+            Kind::Static(_) => d.field("value", &"<redacted>"),
+            Kind::Grant(grant) => d.field("grant", grant),
+        };
+        d.finish()
     }
 }
 
 impl Credential {
-    /// Read the credential `cfg` points at.
+    /// Read the credential `cfg` points at, for the upstream named
+    /// `upstream` (its configured id, used as a metric label and in
+    /// messages).
+    ///
+    /// For a `client-credentials` source this reads the client secret; no
+    /// token is requested until one is needed.
     ///
     /// # Errors
     ///
     /// When the variable is unset, the file cannot be read, or the value is
     /// empty or not one token. The message names the source, never the
     /// value.
-    pub fn load(cfg: &McpCredentials) -> Result<Self, String> {
+    pub fn load(cfg: &McpCredentials, upstream: &str) -> Result<Self, String> {
         let source = cfg.source();
-        let raw = match (&cfg.bearer_env, &cfg.bearer_file) {
-            (Some(var), None) => read_env(var)?,
-            (None, Some(path)) => read_file(path)?,
+        let kind = match (&cfg.bearer_env, &cfg.bearer_file, &cfg.client_credentials) {
+            (Some(var), None, None) => {
+                let raw = read_env(var)?;
+                Kind::Static(bearer_value(&raw).map_err(|why| format!("{source}: {why}"))?)
+            }
+            (None, Some(path), None) => {
+                let raw = read_file(path)?;
+                Kind::Static(bearer_value(&raw).map_err(|why| format!("{source}: {why}"))?)
+            }
+            (None, None, Some(cc)) => {
+                let raw = match (&cc.client_secret_env, &cc.client_secret_file) {
+                    (Some(var), None) => read_env(var)?,
+                    (None, Some(path)) => read_file(path)?,
+                    _ => {
+                        return Err(format!(
+                            "{source}: exactly one client secret source is required"
+                        ))
+                    }
+                };
+                let secret = client_secret(&raw)
+                    .map_err(|why| format!("{source} {}: {why}", cc.secret_source()))?;
+                Kind::Grant(Box::new(TokenSource::new(upstream, cc.clone(), secret)))
+            }
             _ => return Err(format!("{source}: exactly one source is required")),
         };
-        let value = bearer_value(&raw).map_err(|why| format!("{source}: {why}"))?;
-        Ok(Self { value, source })
+        Ok(Self { kind, source })
     }
 
-    /// The `Authorization` header value: `Bearer <token>`.
-    pub fn header_value(&self) -> &HeaderValue {
-        &self.value
+    /// The `Authorization` header value to send: `Bearer <token>`.
+    ///
+    /// A static credential answers at once. A grant answers from its cache,
+    /// fetching a token first when it holds none or the one it holds is due
+    /// for a refresh; concurrent callers share one fetch. A refresh that
+    /// fails leaves a token that has not expired in use.
+    ///
+    /// # Errors
+    ///
+    /// When a grant holds no usable token and cannot get one. Nothing must
+    /// then be sent to the upstream.
+    pub async fn bearer(&self) -> Result<HeaderValue, Unavailable> {
+        match &self.kind {
+            Kind::Static(value) => Ok(value.clone()),
+            Kind::Grant(grant) => grant.token().await,
+        }
+    }
+
+    /// The upstream refused `sent` as an invalid token (a `401` with
+    /// `WWW-Authenticate: Bearer error="invalid_token"`).
+    ///
+    /// A grant drops that token, if it is still the one it holds, so the
+    /// next request fetches a new one; at most once per
+    /// [`grant::REJECT_INTERVAL`], so an upstream that refuses every token
+    /// cannot drive the proxy into a loop of fetches. Returns whether the
+    /// token was dropped. A static credential cannot be renewed: `false`.
+    pub fn reject(&self, sent: &HeaderValue) -> bool {
+        match &self.kind {
+            Kind::Static(_) => false,
+            Kind::Grant(grant) => grant.reject(sent),
+        }
     }
 
     /// Where the credential was read from.
     pub fn source(&self) -> &str {
         &self.source
     }
+
+    /// Whether this is a `client-credentials` grant.
+    pub fn is_grant(&self) -> bool {
+        matches!(self.kind, Kind::Grant(_))
+    }
+
+    /// Whether `other` is the same grant, with the same secret, for the same
+    /// upstream: a reload keeps this one, and its cached token.
+    fn same_grant(&self, other: &Self) -> bool {
+        match (&self.kind, &other.kind) {
+            (Kind::Grant(a), Kind::Grant(b)) => a.same_as(b),
+            _ => false,
+        }
+    }
+
+    fn set_metrics(&self, metrics: &Arc<RequestMetrics>) {
+        if let Kind::Grant(grant) = &self.kind {
+            grant.set_metrics(metrics);
+        }
+    }
+
+    /// The header value of a static credential, for tests.
+    #[cfg(test)]
+    pub fn header_value(&self) -> &HeaderValue {
+        match &self.kind {
+            Kind::Static(value) => value,
+            Kind::Grant(_) => panic!("a grant has no static header value"),
+        }
+    }
+}
+
+/// Whether a `WWW-Authenticate` value says the token sent was invalid
+/// (RFC 6750 §3.1, `error="invalid_token"`).
+pub fn says_invalid_token(www_authenticate: &str) -> bool {
+    let lower = www_authenticate.to_ascii_lowercase();
+    lower.trim_start().starts_with("bearer")
+        && lower
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|p| p.split_once('='))
+            .any(|(k, v)| k.trim() == "error" && v.trim().trim_matches('"') == "invalid_token")
+}
+
+/// A client secret read from a source, trimmed of surrounding whitespace.
+fn client_secret(raw: &str) -> Result<grant::Secret, &'static str> {
+    let secret = raw.trim();
+    if secret.is_empty() {
+        return Err("the client secret is empty");
+    }
+    if secret.chars().any(char::is_control) {
+        return Err("the client secret holds a control character");
+    }
+    Ok(grant::Secret::new(secret.to_string()))
 }
 
 fn read_env(var: &str) -> Result<String, String> {
@@ -178,6 +304,7 @@ impl Prepared {
 /// The credentials of the running configuration.
 pub struct UpstreamCredentials {
     table: ArcSwap<Prepared>,
+    metrics: Option<Arc<RequestMetrics>>,
 }
 
 impl UpstreamCredentials {
@@ -186,9 +313,13 @@ impl UpstreamCredentials {
     /// # Errors
     ///
     /// When any credential cannot be read ([`Self::prepare`]).
-    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+    pub fn from_config(
+        config: &Config,
+        metrics: Option<Arc<RequestMetrics>>,
+    ) -> anyhow::Result<Self> {
         let store = Self {
             table: ArcSwap::from_pointee(Prepared::default()),
+            metrics,
         };
         store.apply(Self::prepare(config)?);
         Ok(store)
@@ -211,7 +342,8 @@ impl UpstreamCredentials {
                 continue;
             };
             if let Some(cfg) = &mcp.credentials {
-                match Credential::load(cfg) {
+                let upstream = route.upstream.as_deref().unwrap_or(route.id.as_str());
+                match Credential::load(cfg, upstream) {
                     Ok(c) => {
                         prepared.routes.insert(route.id.clone(), Arc::new(c));
                     }
@@ -222,7 +354,7 @@ impl UpstreamCredentials {
                 let Some(cfg) = &entry.credentials else {
                     continue;
                 };
-                match Credential::load(cfg) {
+                match Credential::load(cfg, &entry.upstream) {
                     Ok(c) => {
                         prepared
                             .upstreams
@@ -255,7 +387,34 @@ impl UpstreamCredentials {
     }
 
     /// Put credentials [`Self::prepare`]d from a configuration in use.
-    pub fn apply(&self, prepared: Prepared) {
+    ///
+    /// A `client-credentials` grant unchanged from the one in use for the
+    /// same route and upstream (same settings, same client secret) is kept,
+    /// with the token it holds; any other is new and fetches its first token
+    /// when it is first needed.
+    pub fn apply(&self, mut prepared: Prepared) {
+        {
+            let current = self.table.load();
+            for (key, credential) in prepared.routes.iter_mut() {
+                if let Some(old) = current.routes.get(key) {
+                    if old.same_grant(credential) {
+                        *credential = Arc::clone(old);
+                    }
+                }
+            }
+            for (key, credential) in prepared.upstreams.iter_mut() {
+                if let Some(old) = current.upstreams.get(key) {
+                    if old.same_grant(credential) {
+                        *credential = Arc::clone(old);
+                    }
+                }
+            }
+        }
+        if let Some(metrics) = &self.metrics {
+            for credential in prepared.routes.values().chain(prepared.upstreams.values()) {
+                credential.set_metrics(metrics);
+            }
+        }
         if !prepared.is_empty() {
             info!(
                 credentials = prepared.len(),
@@ -288,14 +447,14 @@ mod tests {
     fn env(var: &str) -> McpCredentials {
         McpCredentials {
             bearer_env: Some(var.to_string()),
-            bearer_file: None,
+            ..McpCredentials::default()
         }
     }
 
     fn file(path: &Path) -> McpCredentials {
         McpCredentials {
-            bearer_env: None,
             bearer_file: Some(path.to_path_buf()),
+            ..McpCredentials::default()
         }
     }
 
@@ -306,7 +465,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         std::fs::write(&path, format!("{SECRET}\n")).unwrap();
-        let c = Credential::load(&file(&path)).unwrap();
+        let c = Credential::load(&file(&path), "up").unwrap();
         assert_eq!(
             c.header_value().to_str().unwrap(),
             format!("Bearer {SECRET}")
@@ -319,7 +478,7 @@ mod tests {
         // Unique to this test: the environment is shared by the process.
         let var = "ZENTINEL_TEST_MCP_CREDENTIAL_ENV_READ";
         std::env::set_var(var, SECRET);
-        let c = Credential::load(&env(var)).unwrap();
+        let c = Credential::load(&env(var), "up").unwrap();
         assert_eq!(
             c.header_value().to_str().unwrap(),
             format!("Bearer {SECRET}")
@@ -329,7 +488,8 @@ mod tests {
 
     #[test]
     fn what_cannot_be_used_is_an_error_naming_the_source_and_not_the_value() {
-        let missing = Credential::load(&env("ZENTINEL_TEST_MCP_CREDENTIAL_UNSET")).unwrap_err();
+        let missing =
+            Credential::load(&env("ZENTINEL_TEST_MCP_CREDENTIAL_UNSET"), "up").unwrap_err();
         assert!(
             missing.contains("ZENTINEL_TEST_MCP_CREDENTIAL_UNSET"),
             "{missing}"
@@ -337,17 +497,17 @@ mod tests {
         assert!(missing.contains("not set"), "{missing}");
 
         let dir = tempfile::tempdir().unwrap();
-        let absent = Credential::load(&file(&dir.path().join("nope"))).unwrap_err();
+        let absent = Credential::load(&file(&dir.path().join("nope")), "up").unwrap_err();
         assert!(absent.contains("cannot be read"), "{absent}");
 
         let empty = dir.path().join("empty");
         std::fs::write(&empty, " \n").unwrap();
-        let e = Credential::load(&file(&empty)).unwrap_err();
+        let e = Credential::load(&file(&empty), "up").unwrap_err();
         assert!(e.contains("is empty"), "{e}");
 
         let spaced = dir.path().join("spaced");
         std::fs::write(&spaced, format!("Bearer {SECRET}\n")).unwrap();
-        let e = Credential::load(&file(&spaced)).unwrap_err();
+        let e = Credential::load(&file(&spaced), "up").unwrap_err();
         assert!(e.contains("not one token"), "{e}");
         assert!(!e.contains(SECRET), "{e}");
     }
@@ -357,7 +517,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         std::fs::write(&path, SECRET).unwrap();
-        let c = Credential::load(&file(&path)).unwrap();
+        let c = Credential::load(&file(&path), "up").unwrap();
         let debug = format!("{c:?} {:?}", c.header_value());
         assert!(!debug.contains(SECRET), "{debug}");
         assert!(debug.contains("redacted"), "{debug}");
@@ -411,7 +571,7 @@ routes {{
             &format!(r#"credentials {{ bearer-file "{}"; }}"#, plain.display()),
             &format!(r#"credentials {{ bearer-file "{}"; }}"#, a.display()),
         ));
-        let store = UpstreamCredentials::from_config(&cfg).unwrap();
+        let store = UpstreamCredentials::from_config(&cfg, None).unwrap();
         let value =
             |c: Option<Arc<Credential>>| c.map(|c| c.header_value().to_str().unwrap().to_string());
         assert_eq!(
@@ -443,5 +603,53 @@ routes {{
             value(store.for_upstream("mux", "a")).as_deref(),
             Some("Bearer rotated")
         );
+    }
+
+    /// A reload keeps a grant whose settings and secret are unchanged, with
+    /// its cache, and replaces one whose secret changed.
+    #[test]
+    fn a_reload_keeps_an_unchanged_grant_and_replaces_a_changed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "first-secret\n").unwrap();
+        let grant = format!(
+            r#"credentials {{ client-credentials {{
+                token-endpoint "https://auth.example.com/token"
+                client-id "gw"
+                client-secret-file "{}"
+            }} }}"#,
+            secret.display()
+        );
+        let cfg = config(&kdl(&grant, ""));
+        let store = UpstreamCredentials::from_config(&cfg, None).unwrap();
+        let first = store.for_route("plain").unwrap();
+        assert!(first.is_grant());
+        let debug = format!("{first:?}");
+        assert!(!debug.contains("first-secret"), "{debug}");
+
+        store.apply(UpstreamCredentials::prepare(&cfg).unwrap());
+        assert!(Arc::ptr_eq(&first, &store.for_route("plain").unwrap()));
+
+        std::fs::write(&secret, "second-secret").unwrap();
+        store.apply(UpstreamCredentials::prepare(&cfg).unwrap());
+        assert!(!Arc::ptr_eq(&first, &store.for_route("plain").unwrap()));
+
+        // An empty secret is an error naming the source, as for a token.
+        std::fs::write(&secret, "").unwrap();
+        let e = UpstreamCredentials::prepare(&cfg).unwrap_err().to_string();
+        assert!(e.contains("client-secret-file"), "{e}");
+        assert!(e.contains("empty"), "{e}");
+    }
+
+    #[test]
+    fn an_invalid_token_challenge_is_recognised() {
+        assert!(says_invalid_token(r#"Bearer error="invalid_token""#));
+        assert!(says_invalid_token(
+            r#"Bearer realm="mcp", error="invalid_token", error_description="expired""#
+        ));
+        assert!(says_invalid_token(r#"bearer error=invalid_token"#));
+        assert!(!says_invalid_token(r#"Bearer error="insufficient_scope""#));
+        assert!(!says_invalid_token(r#"Bearer realm="mcp""#));
+        assert!(!says_invalid_token(r#"Basic realm="invalid_token""#));
     }
 }
