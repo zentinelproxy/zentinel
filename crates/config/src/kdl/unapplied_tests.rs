@@ -193,10 +193,24 @@ fn a_fallback_upstream_written_as_upstream_is_reported() {
     );
     assert_quiet(&Doc::route(
         "fallback {\n max-attempts 2\n triggers {\n on-health-failure #true\n \
-         on-budget-exhausted #false\n on-latency-threshold-ms 5000\n on-error-codes 502 503\n \
+         on-budget-exhausted #false\n on-error-codes 502 503\n \
          on-connection-error #true\n }\n fallback-upstream \"u\" {\n provider \"openai\"\n \
          skip-if-unhealthy #true\n model-mapping {\n \"a\" \"b\"\n }\n }\n}",
     ));
+}
+
+/// Nothing times the response header alone, so a latency threshold does not
+/// send a request to the fallback (#890).
+#[test]
+fn a_fallback_latency_threshold_is_reported() {
+    assert_reported(
+        &Doc::route(
+            "fallback {\n triggers {\n on-latency-threshold-ms 5000\n on-error-codes 503\n }\n \
+             fallback-upstream \"u\"\n}",
+        ),
+        "on-latency-threshold-ms",
+        "route 'r'",
+    );
 }
 
 #[test]

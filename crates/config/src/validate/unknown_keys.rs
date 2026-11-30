@@ -3219,8 +3219,13 @@ mod tests {
                 "model-header",
                 "route 'api'",
             );
+            assert_one_for(
+                &route(r#"fallback { triggers { on-latency-threshold-ms 5000 } }"#),
+                "on-latency-threshold-ms",
+                "route 'api'",
+            );
             assert!(unapplied(&route(
-                r#"fallback { max-attempts 2; triggers { on-error-codes 502 }
+                r#"fallback { max-attempts 2; triggers { on-error-codes 502; on-connection-error #false }
                    fallback-upstream "u" { provider "openai"; model-mapping { "a" "b" } } }"#
             ))
             .is_empty());

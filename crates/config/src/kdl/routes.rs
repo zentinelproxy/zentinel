@@ -2043,7 +2043,6 @@ fn parse_fallback_config_opt(node: &kdl::KdlNode) -> Result<Option<FallbackConfi
 ///     triggers {
 ///         on-health-failure true
 ///         on-budget-exhausted true
-///         on-latency-threshold-ms 5000
 ///         on-error-codes 429 500 502 503 504
 ///         on-connection-error true
 ///     }

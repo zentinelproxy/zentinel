@@ -323,6 +323,9 @@ fn check_shape(node: &kdl::KdlNode, shape: &Shape, place: &str, found: &mut Vec<
 ///   `x-model` or `x-model-id` request header, else from the `model` field of
 ///   the request body.
 /// - `inference { routing { ... } }`: no upstream is chosen by it.
+/// - `fallback { triggers { on-latency-threshold-ms ... } }`: nothing times
+///   the upstream's response header on its own, so a slow answer does not
+///   send the request to the fallback.
 ///
 /// And every key or property in `fallback` and `inference`, and the blocks
 /// inside them, that the parser does not read.
@@ -339,7 +342,25 @@ pub(crate) fn route_settings(route: &kdl::KdlNode, route_id: &str) -> Vec<String
                 "it does not change how the route's requests are handled. What inspects a \
                  route's traffic is the agents its 'filters' list; remove the line.",
             )),
-            "fallback" => check_shape(setting, &FALLBACK, &place, &mut found),
+            "fallback" => {
+                check_shape(setting, &FALLBACK, &place, &mut found);
+                if child(setting, "triggers")
+                    .and_then(|triggers| child(triggers, "on-latency-threshold-ms"))
+                    .is_some()
+                {
+                    found.push(finding(
+                        &place,
+                        "triggers",
+                        "on-latency-threshold-ms",
+                        "a slow upstream does not send the request to the fallback. The proxy \
+                         has no timer for the response header alone: an upstream's read \
+                         timeout also bounds every read of the body, so it cannot stand in \
+                         for one without cutting off streamed responses. Remove the line; \
+                         a fallback catches an upstream that fails to connect or times out \
+                         ('on-connection-error') and the statuses in 'on-error-codes'.",
+                    ));
+                }
+            }
             "inference" => {
                 check_shape(setting, &INFERENCE, &place, &mut found);
                 for key in children(setting) {

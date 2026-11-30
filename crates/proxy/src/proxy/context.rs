@@ -19,11 +19,11 @@ pub enum FallbackReason {
     HealthCheckFailed,
     /// Token budget exhausted for the request
     BudgetExhausted,
-    /// Response latency exceeded threshold
-    LatencyThreshold { observed_ms: u64, threshold_ms: u64 },
     /// Upstream returned an error code that triggers fallback
     ErrorCode(u16),
-    /// Connection to upstream failed
+    /// Connection to upstream failed, or it failed before answering. Holds
+    /// the kind of error (Pingora's name for it, e.g. `ConnectRefused`), which
+    /// is safe in a header value.
     ConnectionError(String),
 }
 
@@ -32,14 +32,6 @@ impl std::fmt::Display for FallbackReason {
         match self {
             FallbackReason::HealthCheckFailed => write!(f, "health_check_failed"),
             FallbackReason::BudgetExhausted => write!(f, "budget_exhausted"),
-            FallbackReason::LatencyThreshold {
-                observed_ms,
-                threshold_ms,
-            } => write!(
-                f,
-                "latency_threshold_{}ms_exceeded_{}ms",
-                observed_ms, threshold_ms
-            ),
             FallbackReason::ErrorCode(code) => write!(f, "error_code_{}", code),
             FallbackReason::ConnectionError(msg) => write!(f, "connection_error_{}", msg),
         }
@@ -683,13 +675,9 @@ pub struct RequestContext {
     /// them off the earlier target), finished in `logging`, and taken off in
     /// any case when the context is dropped.
     pub(crate) token_queue: Option<crate::upstream::TokenQueueGuard>,
-    /// Whether fallback should be retried after response
-    // TODO(#883): never set or read. The response-time fallback triggers
-    // (`on-error-codes`, `on-latency-threshold-ms`, `on-connection-error`) are
-    // parsed, but `FallbackEvaluator::should_fallback_after_response` and
-    // `should_fallback_on_connection_error` are never called.
-    #[allow(dead_code)]
-    pub(crate) should_retry_with_fallback: bool,
+    /// A fallback the failed attempt decided on (`on-connection-error`,
+    /// `on-error-codes`), for the retry to apply in `upstream_peer`.
+    pub(crate) pending_fallback: Option<super::fallback::PendingFallback>,
 
     // === Semantic Guardrails ===
     /// Whether guardrails are enabled for this route
@@ -883,7 +871,7 @@ impl RequestContext {
             fallback_request_body: None,
             inference_queue_estimate: 0,
             token_queue: None,
-            should_retry_with_fallback: false,
+            pending_fallback: None,
             guardrails_enabled: false,
             guardrail_warning: false,
             guardrail_detection_categories: Vec::new(),
@@ -1153,9 +1141,16 @@ impl RequestContext {
         trial: Option<crate::upstream::TrialTicket>,
     ) {
         // The request counts as active once: Pingora re-enters `upstream_peer`
-        // on a retry, and `logging` decrements once.
-        if self.selected_pool.is_none() {
-            pool.increment_active();
+        // on a retry, and `logging` decrements once, on the pool of the last
+        // attempt. A retry that fell back to another upstream moves the count
+        // to that upstream's pool.
+        match self.selected_pool.as_ref() {
+            None => pool.increment_active(),
+            Some(earlier) if !Arc::ptr_eq(earlier, pool) => {
+                earlier.decrement_active();
+                pool.increment_active();
+            }
+            Some(_) => {}
         }
         self.selected_upstream_address = Some(peer_addr);
         self.selected_upstream_target = Some(target);
@@ -1844,14 +1839,6 @@ mod tests {
         assert_eq!(
             FallbackReason::BudgetExhausted.to_string(),
             "budget_exhausted"
-        );
-        assert_eq!(
-            FallbackReason::LatencyThreshold {
-                observed_ms: 5500,
-                threshold_ms: 5000
-            }
-            .to_string(),
-            "latency_threshold_5500ms_exceeded_5000ms"
         );
         assert_eq!(FallbackReason::ErrorCode(502).to_string(), "error_code_502");
         assert_eq!(

@@ -2,7 +2,7 @@
 //!
 //! This module provides the `FallbackEvaluator` which determines when to trigger
 //! fallback routing based on configurable conditions (health failures, budget
-//! exhaustion, latency thresholds, error codes).
+//! exhaustion, error codes, connection errors).
 //!
 //! It also handles cross-provider model mapping (e.g., `gpt-4` → `claude-3-opus`)
 //! with support for glob patterns in model names.
@@ -22,11 +22,23 @@ pub struct FallbackDecision {
     pub model_mapping: Option<(String, String)>,
 }
 
+/// A fallback decided when an attempt failed (a connection error, an error
+/// status listed in `on-error-codes`), applied by the attempt that follows:
+/// `upstream_peer`, which Pingora re-enters to retry, sends it to
+/// `decision.next_upstream`.
+#[derive(Debug, Clone)]
+pub struct PendingFallback {
+    /// The upstream the failed attempt was sent to.
+    pub from_upstream: String,
+    /// Where the next attempt goes, and why.
+    pub decision: FallbackDecision,
+}
+
 /// Evaluates fallback conditions and selects alternative upstreams.
 ///
 /// The evaluator checks both pre-request conditions (health, budget) and
-/// post-response conditions (error codes, latency) to determine if a
-/// fallback should be triggered.
+/// the conditions of a failed attempt (an error status, a connection error)
+/// to determine if a fallback should be triggered.
 pub struct FallbackEvaluator<'a> {
     config: &'a FallbackConfig,
     tried_upstreams: &'a [String],
@@ -103,16 +115,16 @@ impl<'a> FallbackEvaluator<'a> {
         None
     }
 
-    /// Check post-response conditions to determine if fallback should be used.
+    /// Check whether the status the upstream answered with should send the
+    /// request to the next fallback instead (`on-error-codes`).
     ///
-    /// This checks conditions that can only be evaluated after receiving a response:
-    /// - Error status codes (if `on_error_codes` is configured)
-    /// - Latency threshold exceeded (if `on_latency_threshold_ms` is configured)
+    /// The caller is responsible for the rest of what decides it: that no
+    /// byte of the response has reached the client yet, and that the request
+    /// can be sent again.
     ///
     /// # Arguments
-    /// * `upstream_id` - The upstream that was used
-    /// * `status_code` - HTTP status code from the response
-    /// * `latency_ms` - Request latency in milliseconds
+    /// * `upstream_id` - The upstream that answered
+    /// * `status_code` - HTTP status code of its response
     /// * `current_model` - The model being requested (for model mapping)
     ///
     /// # Returns
@@ -121,36 +133,18 @@ impl<'a> FallbackEvaluator<'a> {
         &self,
         upstream_id: &str,
         status_code: u16,
-        latency_ms: u64,
         current_model: Option<&str>,
     ) -> Option<FallbackDecision> {
         if !self.can_attempt_fallback() {
             return None;
         }
 
-        // Check error code trigger
-        if !self.config.triggers.on_error_codes.is_empty()
-            && self.config.triggers.on_error_codes.contains(&status_code)
-        {
+        if self.config.triggers.on_error_codes.contains(&status_code) {
             return self.create_fallback_decision(
                 FallbackReason::ErrorCode(status_code),
                 upstream_id,
                 current_model,
             );
-        }
-
-        // Check latency threshold trigger
-        if let Some(threshold_ms) = self.config.triggers.on_latency_threshold_ms {
-            if latency_ms > threshold_ms {
-                return self.create_fallback_decision(
-                    FallbackReason::LatencyThreshold {
-                        observed_ms: latency_ms,
-                        threshold_ms,
-                    },
-                    upstream_id,
-                    current_model,
-                );
-            }
         }
 
         None
@@ -557,49 +551,17 @@ mod tests {
 
         // 503 should trigger fallback
         let decision =
-            evaluator.should_fallback_after_response("openai-primary", 503, 1000, Some("gpt-4"));
+            evaluator.should_fallback_after_response("openai-primary", 503, Some("gpt-4"));
         assert!(decision.is_some());
 
         // 200 should not trigger fallback
         let decision =
-            evaluator.should_fallback_after_response("openai-primary", 200, 1000, Some("gpt-4"));
+            evaluator.should_fallback_after_response("openai-primary", 200, Some("gpt-4"));
         assert!(decision.is_none());
 
         // 404 should not trigger fallback (not in the list)
         let decision =
-            evaluator.should_fallback_after_response("openai-primary", 404, 1000, Some("gpt-4"));
-        assert!(decision.is_none());
-    }
-
-    #[test]
-    fn test_fallback_on_latency_threshold() {
-        let config = create_test_config();
-        let evaluator = FallbackEvaluator::new(&config, &[], 0);
-
-        // Above threshold should trigger
-        let decision = evaluator.should_fallback_after_response(
-            "openai-primary",
-            200,
-            6000, // 6 seconds, above 5 second threshold
-            Some("gpt-4"),
-        );
-        assert!(decision.is_some());
-        let decision = decision.unwrap();
-        assert!(matches!(
-            decision.reason,
-            FallbackReason::LatencyThreshold {
-                observed_ms: 6000,
-                threshold_ms: 5000
-            }
-        ));
-
-        // Below threshold should not trigger
-        let decision = evaluator.should_fallback_after_response(
-            "openai-primary",
-            200,
-            4000, // 4 seconds, below threshold
-            Some("gpt-4"),
-        );
+            evaluator.should_fallback_after_response("openai-primary", 404, Some("gpt-4"));
         assert!(decision.is_none());
     }
 

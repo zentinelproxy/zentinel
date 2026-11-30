@@ -134,8 +134,32 @@ for details.
   the chunks allowed before it may have reached the client. A route that
   mixes a `buffer` agent with `stream` ones keeps buffering for all of them.
   The setting is no longer reported as ignored.
+- **A route's `fallback` now takes failed attempts (#890).** `on-connection-error`
+  and `on-error-codes` were parsed and never applied: only a primary failing
+  its health check (or an exhausted budget) sent requests to a fallback. Now a
+  connection to the upstream that cannot be made, or fails before the upstream
+  answers, and an answer with a status listed in `on-error-codes`, send the
+  request to the next `fallback-upstream`, before any of the response reaches
+  the client. `on-connection-error` is on by default, so **every route with a
+  `fallback` block now fails over when its upstream refuses or drops the
+  connection or times out**; set `on-connection-error #false` to keep the old
+  behaviour. A request is sent again only when its body fits the retry buffer,
+  within the route's `retry-policy` `max-attempts` (each hop is an attempt) and
+  the fallback's own `max-attempts`; after a connection that may have carried
+  the request, a non-idempotent method only with `retry-non-idempotent`. See
+  `FallbackTriggers` in `schema.md`. `on-latency-threshold-ms` is not applied
+  and is now reported as such at load (`zentinel lint`, `zentinel test
+  --strict` fails on it): remove the line. The `latency_threshold` reason of
+  `zentinel_fallback_attempts_total` is gone; `connection_error` and
+  `error_code` now occur.
 
 ### Fixed
+- Fallback triggers on a failed attempt (#890): `on-connection-error` and
+  `on-error-codes` send the request to the route's next fallback upstream (see
+  the upgrade notes). The upstream the attempt failed on has the failure
+  counted once against its circuit breaker, and a fallback's `model-mapping`
+  applies to these hops too. A retry after a request fell back stays on the
+  fallback instead of returning to the upstream it fell back from.
 - MCP routes that front several servers (#877, #878, #879): the gateway sends
   each server the `MCP-Protocol-Version` it agreed to in `initialize`, on its
   own calls and on proxied tool calls (it sent `2026-07-28` to every server,
