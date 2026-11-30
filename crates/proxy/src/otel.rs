@@ -25,7 +25,6 @@
 //! ```
 
 use std::sync::OnceLock;
-use tracing::warn;
 
 use zentinel_config::TracingConfig;
 
@@ -125,7 +124,7 @@ pub fn create_traceparent(trace_id: &str, span_id: &str, sampled: bool) -> Strin
 #[cfg(feature = "opentelemetry")]
 mod otel_impl {
     use super::*;
-    use opentelemetry::trace::{Span, SpanKind, Status, Tracer, TracerProvider as _};
+    use opentelemetry::trace::{Span, SpanKind, Status, Tracer};
     use opentelemetry::{global, KeyValue};
     use opentelemetry_otlp::WithExportConfig;
     use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
@@ -135,7 +134,6 @@ mod otel_impl {
     /// OpenTelemetry tracer wrapper
     pub struct OtelTracer {
         provider: SdkTracerProvider,
-        sampling_rate: f64,
         service_name: String,
     }
 
@@ -190,7 +188,6 @@ mod otel_impl {
 
             Ok(Self {
                 provider,
-                sampling_rate: config.sampling_rate,
                 service_name: config.service_name.clone(),
             })
         }
@@ -277,6 +274,7 @@ mod otel_impl {
 #[cfg(not(feature = "opentelemetry"))]
 mod otel_impl {
     use super::*;
+    use tracing::warn;
 
     pub struct OtelTracer;
 

@@ -134,6 +134,7 @@ impl ListenerMatchers {
         self.exact.is_empty() && self.wildcard.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.exact.len() + self.wildcard.len()
     }

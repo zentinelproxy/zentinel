@@ -22,11 +22,16 @@
 //! ```
 
 use once_cell::sync::Lazy;
+#[cfg(feature = "tiktoken")]
 use parking_lot::RwLock;
 use serde_json::Value;
+#[cfg(feature = "tiktoken")]
 use std::collections::HashMap;
+#[cfg(feature = "tiktoken")]
 use std::sync::Arc;
-use tracing::{debug, trace, warn};
+use tracing::trace;
+#[cfg(feature = "tiktoken")]
+use tracing::{debug, warn};
 
 #[cfg(feature = "tiktoken")]
 use tiktoken_rs::{cl100k_base, o200k_base, p50k_base, CoreBPE};

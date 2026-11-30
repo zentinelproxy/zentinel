@@ -15,7 +15,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use zentinel_common::{
     errors::{ZentinelError, ZentinelResult},
-    types::{CircuitBreakerConfig, LoadBalancingAlgorithm},
+    types::LoadBalancingAlgorithm,
     Admission, CircuitBreaker, TrialSlot, UpstreamId,
 };
 use zentinel_config::{UpstreamConfig, UpstreamDiscovery};
@@ -575,8 +575,6 @@ impl RandomBalancer {
 #[async_trait]
 impl LoadBalancer for RandomBalancer {
     async fn select(&self, _context: Option<&RequestContext>) -> ZentinelResult<TargetSelection> {
-        use rand::seq::SliceRandom;
-
         trace!(
             total_targets = self.targets.len(),
             algorithm = "random",
@@ -2504,7 +2502,9 @@ mod target_resolution_tests {
 #[cfg(test)]
 mod breaker_trial_tests {
     use super::*;
-    use zentinel_common::types::{CircuitBreakerState, LoadBalancingAlgorithm};
+    use zentinel_common::types::{
+        CircuitBreakerConfig, CircuitBreakerState, LoadBalancingAlgorithm,
+    };
     use zentinel_config::{ConnectionPoolConfig, HttpVersionConfig, UpstreamTimeouts};
 
     const TARGET: &str = "127.0.0.1:19540";
@@ -2604,7 +2604,9 @@ mod reported_target_tests {
     use super::*;
     use pingora_core::upstreams::peer::Peer;
     use std::net::SocketAddr;
-    use zentinel_common::types::{CircuitBreakerState, LoadBalancingAlgorithm};
+    use zentinel_common::types::{
+        CircuitBreakerConfig, CircuitBreakerState, LoadBalancingAlgorithm,
+    };
     use zentinel_config::{ConnectionPoolConfig, HttpVersionConfig, UpstreamTimeouts};
 
     /// Hostname targets whose breakers open on `failure_threshold` failures

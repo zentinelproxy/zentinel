@@ -17,8 +17,8 @@ use zentinel_config::server::AcmeChallengeType;
 
 use super::ari::{
     calculate_retry_delay, clamp_refresh_interval, next_wakeup, select_renewal_time, AriCapability,
-    AriError, AriErrorClassification, AriSchedulerState, RenewalWindow,
-    ARI_LONG_TERM_RETRY_INTERVAL, ARI_MIN_CERTIFICATE_AGE,
+    AriErrorClassification, AriSchedulerState, RenewalWindow, ARI_LONG_TERM_RETRY_INTERVAL,
+    ARI_MIN_CERTIFICATE_AGE,
 };
 use super::challenge::ChallengeManager;
 use super::client::AcmeClient;

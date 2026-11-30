@@ -70,8 +70,6 @@ struct PerformanceMetrics {
     ewma_error_rate: Arc<RwLock<f64>>,
     /// EWMA latency in microseconds
     ewma_latency: Arc<RwLock<f64>>,
-    /// Last adjustment time
-    last_adjustment: Arc<RwLock<Instant>>,
     /// Consecutive successes
     consecutive_successes: Arc<AtomicU64>,
     /// Consecutive failures
@@ -93,7 +91,6 @@ impl PerformanceMetrics {
             effective_weight: Arc::new(RwLock::new(initial_weight)),
             ewma_error_rate: Arc::new(RwLock::new(0.0)),
             ewma_latency: Arc::new(RwLock::new(0.0)),
-            last_adjustment: Arc::new(RwLock::new(Instant::now())),
             consecutive_successes: Arc::new(AtomicU64::new(0)),
             consecutive_failures: Arc::new(AtomicU64::new(0)),
             circuit_open: Arc::new(RwLock::new(false)),
@@ -194,7 +191,6 @@ impl PerformanceMetrics {
 struct TargetScore {
     index: usize,
     score: f64,
-    weight: f64,
 }
 
 /// Adaptive load balancer that adjusts weights based on performance
@@ -406,11 +402,7 @@ impl AdaptiveBalancer {
                 "Calculated target score"
             );
 
-            scores.push(TargetScore {
-                index: i,
-                score,
-                weight,
-            });
+            scores.push(TargetScore { index: i, score });
         }
 
         // Sort by score (highest first)

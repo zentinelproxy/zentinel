@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, trace, warn};
 
 use zentinel_common::budget::{
-    BudgetAlert, BudgetCheckResult, BudgetPeriod, TenantBudgetStatus, TokenBudgetConfig,
+    BudgetAlert, BudgetCheckResult, TenantBudgetStatus, TokenBudgetConfig,
 };
 
 /// Prometheus metrics for tenant budget maps.
@@ -279,6 +279,10 @@ impl TokenBudgetTracker {
     pub fn status(&self, tenant: &str) -> TenantBudgetStatus {
         let state = self.get_or_create_tenant(tenant);
         let period_secs = self.config.period.as_secs();
+        // TODO(#883): `elapsed` is never used. Unlike `check()`, `status()` does not
+        // roll the period over, so a tenant whose period has expired still reports
+        // the old usage (and `exhausted`) until the next `check()`.
+        #[allow(unused_variables)]
         let elapsed = state.elapsed();
 
         let tokens_used = state.tokens_used();
@@ -437,6 +441,7 @@ impl TokenBudgetTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zentinel_common::budget::BudgetPeriod;
 
     fn test_config() -> TokenBudgetConfig {
         TokenBudgetConfig {

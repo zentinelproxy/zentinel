@@ -53,8 +53,6 @@ pub(crate) enum CacheStatus {
     HitMemory,
     /// Cache hit from disk tier, promoted to memory (hybrid cache)
     HitDisk,
-    /// Cache hit (non-hybrid / tier unknown)
-    Hit,
     /// Cache hit but response was stale (revalidation needed)
     HitStale,
     /// Cache miss (response fetched from upstream)
@@ -686,6 +684,11 @@ pub struct RequestContext {
     /// any case when the context is dropped.
     pub(crate) token_queue: Option<crate::upstream::TokenQueueGuard>,
     /// Whether fallback should be retried after response
+    // TODO(#883): never set or read. The response-time fallback triggers
+    // (`on-error-codes`, `on-latency-threshold-ms`, `on-connection-error`) are
+    // parsed, but `FallbackEvaluator::should_fallback_after_response` and
+    // `should_fallback_on_connection_error` are never called.
+    #[allow(dead_code)]
     pub(crate) should_retry_with_fallback: bool,
 
     // === Semantic Guardrails ===

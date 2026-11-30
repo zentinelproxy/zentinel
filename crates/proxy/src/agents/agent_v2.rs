@@ -307,7 +307,7 @@ impl AgentV2 {
                 // For UDS, format as unix:path
                 Ok(format!("unix:{}", path.display()))
             }
-            AgentTransport::Http { url, .. } => {
+            AgentTransport::Http { .. } => {
                 // V2 doesn't support HTTP transport
                 Err(ZentinelError::Agent {
                     agent: self.config.id.clone(),

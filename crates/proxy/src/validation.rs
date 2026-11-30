@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,8 +32,10 @@ pub struct SchemaValidator {
 /// OpenAPI specification
 #[derive(Debug, Clone, Deserialize)]
 struct OpenApiSpec {
+    #[allow(dead_code)] // Required by deserialization; never read.
     openapi: String,
     paths: HashMap<String, PathItem>,
+    #[allow(dead_code)] // Part of the document; not read yet.
     components: Option<Components>,
 }
 
@@ -56,6 +58,7 @@ struct PathItem {
 #[derive(Debug, Clone, Deserialize)]
 struct Operation {
     #[serde(rename = "operationId")]
+    #[allow(dead_code)] // Part of the OpenAPI document; not used.
     operation_id: Option<String>,
     #[serde(rename = "requestBody")]
     request_body: Option<RequestBody>,
@@ -65,6 +68,7 @@ struct Operation {
 /// OpenAPI request body
 #[derive(Debug, Clone, Deserialize)]
 struct RequestBody {
+    #[allow(dead_code)] // Part of the document; not read yet.
     required: Option<bool>,
     content: HashMap<String, MediaType>,
 }
@@ -72,6 +76,7 @@ struct RequestBody {
 /// OpenAPI response
 #[derive(Debug, Clone, Deserialize)]
 struct ApiResponse {
+    #[allow(dead_code)] // Required by deserialization; never read.
     description: String,
     content: Option<HashMap<String, MediaType>>,
 }
@@ -85,6 +90,7 @@ struct MediaType {
 /// OpenAPI components
 #[derive(Debug, Clone, Deserialize)]
 struct Components {
+    #[allow(dead_code)] // See `OpenApiSpec::components`.
     schemas: Option<HashMap<String, Value>>,
 }
 

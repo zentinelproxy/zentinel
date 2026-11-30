@@ -89,12 +89,8 @@ impl std::fmt::Debug for HashKeyExtractor {
 /// Virtual node in the consistent hash ring
 #[derive(Debug, Clone)]
 struct VirtualNode {
-    /// Hash value of this virtual node
-    hash: u64,
     /// Index of the real target this virtual node represents
     target_index: usize,
-    /// Virtual node number for this target
-    virtual_index: usize,
 }
 
 /// Consistent hash load balancer with virtual nodes and bounded loads
@@ -217,9 +213,7 @@ impl ConsistentHashBalancer {
                 new_ring.insert(
                     hash,
                     VirtualNode {
-                        hash,
                         target_index: index,
-                        virtual_index: vnode,
                     },
                 );
             }

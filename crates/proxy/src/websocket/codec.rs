@@ -588,10 +588,10 @@ impl Encoder<WebSocketFrame> for WebSocketCodec {
         }
 
         // Calculate header size
-        let (header_len, extended_len_bytes): (usize, usize) = match payload_len {
-            0..=125 => (2, 0),
-            126..=65535 => (4, 2),
-            _ => (10, 8),
+        let header_len: usize = match payload_len {
+            0..=125 => 2,
+            126..=65535 => 4,
+            _ => 10,
         };
 
         let should_mask = self.mask_outgoing;

@@ -738,10 +738,14 @@ use crate::kubeconfig::{KubeAuth, Kubeconfig, ResolvedKubeConfig};
 /// ```
 pub struct KubernetesDiscovery {
     /// Kubernetes namespace
+    #[cfg_attr(not(feature = "kubernetes"), allow(dead_code))]
+    // Read by the `kubernetes` feature.
     namespace: String,
     /// Service name
     service: String,
     /// Port name to use
+    #[cfg_attr(not(feature = "kubernetes"), allow(dead_code))]
+    // Read by the `kubernetes` feature.
     port_name: Option<String>,
     /// Refresh interval
     refresh_interval: Duration,
@@ -864,6 +868,7 @@ mod k8s_types {
     #[derive(Debug, Deserialize)]
     pub struct EndpointAddress {
         pub ip: String,
+        #[allow(dead_code)] // Part of the Kubernetes Endpoints API; not used yet.
         pub hostname: Option<String>,
     }
 
@@ -871,6 +876,7 @@ mod k8s_types {
     pub struct EndpointPort {
         pub name: Option<String>,
         pub port: u16,
+        #[allow(dead_code)] // Part of the Kubernetes Endpoints API; not used yet.
         pub protocol: Option<String>,
     }
 }

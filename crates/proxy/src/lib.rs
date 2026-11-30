@@ -1,7 +1,4 @@
 // Allow lints for work-in-progress features and code patterns
-#![allow(dead_code)]
-#![allow(unused_variables)]
-#![allow(unused_imports)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::match_like_matches_macro)]
 #![allow(clippy::manual_strip)]

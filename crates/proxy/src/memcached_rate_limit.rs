@@ -26,7 +26,10 @@
 //! The previous implementation counted requests per one-second window
 //! (`INCR` on `key:<unix second>`) and ignored `burst`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "distributed-rate-limit-memcached")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "distributed-rate-limit-memcached")]
 use std::sync::Arc;
 #[cfg(feature = "distributed-rate-limit-memcached")]
 use std::time::Duration;
@@ -49,6 +52,7 @@ use crate::rate_limit::{BucketState, RateLimitConfig, RateLimitOutcome, TokenBuc
 /// hostname -- `127.0.0.1:11211` is not a valid URL, so it failed to connect,
 /// and `url "memcache://127.0.0.1:11211"` (the documented form) never reached
 /// memcached: every check fell back. Always hand it an explicit scheme.
+#[cfg(any(test, feature = "distributed-rate-limit-memcached"))]
 pub(crate) fn memcached_dsn(url: &str) -> String {
     if url.starts_with("tcp://") || url.starts_with("unix://") {
         return url.to_string();

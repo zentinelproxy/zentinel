@@ -14,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, trace, warn};
 
 use crate::acme::dns::provider::{
-    challenge_record_fqdn, normalize_domain, DnsProvider, DnsProviderError, DnsResult,
-    CHALLENGE_TTL,
+    normalize_domain, DnsProvider, DnsProviderError, DnsResult, CHALLENGE_TTL,
 };
 
 /// Cloudflare API base URL

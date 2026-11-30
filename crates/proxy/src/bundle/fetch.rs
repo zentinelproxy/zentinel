@@ -5,7 +5,7 @@
 use crate::bundle::lock::AgentInfo;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 use thiserror::Error;
@@ -408,7 +408,6 @@ mod tests {
     use super::*;
     use crate::bundle::lock::Transport;
     use std::collections::HashMap;
-    use std::io::Write;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

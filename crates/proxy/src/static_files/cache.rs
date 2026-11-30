@@ -19,6 +19,10 @@ const DEFAULT_MAX_AGE_SECS: u64 = 3600;
 pub struct FileCache {
     entries: DashMap<PathBuf, CachedFile>,
     max_size: usize,
+    // TODO(#883): never read. Eviction uses `CachedFile::is_fresh`, which checks
+    // the hard-coded `DEFAULT_MAX_AGE_SECS`, so `new(_, max_age_secs)` ignores
+    // its argument (only `with_defaults()` is used today).
+    #[allow(dead_code)]
     max_age: Duration,
 }
 

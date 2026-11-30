@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
-use pingora_cache::key::{CacheHashKey, CacheKey, CompactCacheKey};
+use pingora_cache::key::CacheKey;
 use pingora_cache::meta::CacheMeta;
 use pingora_cache::storage::{
     HandleHit, HandleMiss, HitHandler, MissFinishType, MissHandler, PurgeOutcome, PurgeTarget,
@@ -349,7 +349,6 @@ mod tests {
     use once_cell::sync::Lazy;
     use pingora_cache::trace::Span;
     use pingora_http::ResponseHeader;
-    use std::path::Path;
     use std::time::SystemTime;
 
     fn create_test_meta() -> CacheMeta {

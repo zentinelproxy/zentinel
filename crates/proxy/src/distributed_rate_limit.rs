@@ -19,7 +19,10 @@
 //! counted the last second: `burst` was ignored, and the same config admitted
 //! a different sequence than the local limiter.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "distributed-rate-limit-redis")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "distributed-rate-limit-redis")]
 use std::sync::Arc;
 #[cfg(feature = "distributed-rate-limit-redis")]
 use std::time::Duration;
