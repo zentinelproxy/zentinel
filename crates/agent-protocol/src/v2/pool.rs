@@ -536,6 +536,9 @@ impl PooledConnection {
     }
 
     /// Get the last used time.
+    // TODO: meant for the idle-connection cleanup `run_maintenance` documents,
+    // which is not implemented.
+    #[allow(dead_code)]
     fn last_used(&self) -> Instant {
         let offset_ms = self.last_used_offset_ms.load(Ordering::Relaxed);
         self.created_at + Duration::from_millis(offset_ms)
@@ -565,7 +568,6 @@ pub struct AgentPoolStats {
 
 /// An agent entry in the pool.
 struct AgentEntry {
-    agent_id: String,
     endpoint: String,
     /// TLS settings applied to every (re)connection of this agent.
     tls: Option<AgentTlsOptions>,
@@ -592,13 +594,11 @@ const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(120);
 
 impl AgentEntry {
     fn new(
-        agent_id: String,
         endpoint: String,
         config: Option<serde_json::Value>,
         tls: Option<AgentTlsOptions>,
     ) -> Self {
         Self {
-            agent_id,
             endpoint,
             config,
             tls,
@@ -1211,12 +1211,7 @@ impl AgentPool {
             "Adding agent to pool"
         );
 
-        let entry = Arc::new(AgentEntry::new(
-            agent_id.clone(),
-            endpoint.clone(),
-            config,
-            tls.clone(),
-        ));
+        let entry = Arc::new(AgentEntry::new(endpoint.clone(), config, tls.clone()));
 
         // Create initial connections, all at once. One after another, an
         // agent that does not answer cost every connection its full connect
@@ -1403,7 +1398,6 @@ impl AgentPool {
             // configuration to deliver: the pool only holds one for agents
             // added with `add_agent_with_config`.
             let entry = Arc::new(AgentEntry::new(
-                agent_id.to_string(),
                 format!("reverse://{}", agent_id),
                 None,
                 None,
@@ -2756,7 +2750,7 @@ mod tests {
     /// three by default, about fifteen seconds -- which covers most restarts.
     #[test]
     fn reconnect_backoff_grows_and_is_capped() {
-        let entry = AgentEntry::new("a".to_string(), "unix:/tmp/x.sock".to_string(), None, None);
+        let entry = AgentEntry::new("unix:/tmp/x.sock".to_string(), None, None);
         entry.mark_reconnect_attempt();
 
         // Fresh failure: the base interval has not elapsed, so not yet.
@@ -2771,7 +2765,7 @@ mod tests {
 
         // A zero-length base interval means any elapsed time qualifies, which
         // shows the cap arithmetic does not overflow into never.
-        let fresh = AgentEntry::new("b".to_string(), "unix:/tmp/y.sock".to_string(), None, None);
+        let fresh = AgentEntry::new("unix:/tmp/y.sock".to_string(), None, None);
         assert!(
             fresh.should_reconnect(Duration::from_secs(1)),
             "an agent that has never been tried is tried"
