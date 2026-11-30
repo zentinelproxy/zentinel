@@ -516,8 +516,21 @@ chunk's length: one of another length cannot be framed, and is refused like a
 replacement that is not valid base64, by the agent filter's `failure-mode`
 (`closed`: the request gets 503; `open`: the original chunk is forwarded, with
 a warning). A body sent chunked declares no length, so its chunks can be
-replaced with data of any length. Response bodies are always sent to agents
-buffered; see `response-body-mode` in the schema.
+replaced with data of any length.
+
+`response-body-mode "stream"` (and `"hybrid"`) does the same for response
+bodies: each chunk read from the upstream is sent as a `ResponseBodyChunk`
+event (`chunk_index` counting from 0, `is_last` on the final one, which may be
+empty) and reaches the client once the agents have answered it. Pass through,
+drop and replace work as above; the client's response is always sent without
+a `Content-Length` when agents see its body, so a replacement may have any
+length. The response header usually goes out with the first chunk, so a block
+(or redirect, or challenge) on a chunk cannot always be answered with a block
+response: if the header has not been written yet it is, and otherwise the
+response is aborted, the connection closed and the chunked body left without
+its final chunk, so the client can tell it is incomplete. Chunks allowed
+before the blocked one may have reached the client. See `response-body-mode`
+in the schema.
 
 ## Connection Pooling
 

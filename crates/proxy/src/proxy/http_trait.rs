@@ -2749,6 +2749,8 @@ impl ProxyHttp for ZentinelProxy {
                         ctx.response_agent_processing_enabled = true;
                         ctx.response_agent_body_limit =
                             self.agent_manager.response_body_limit(&agent_ids).await;
+                        ctx.response_body_streaming_mode =
+                            self.agent_manager.response_body_mode(&agent_ids).await;
                         // The agent may replace the body, so the upstream's
                         // Content-Length may not hold. The body is chunked
                         // instead (HTTP/2 frames it itself), which also lets
@@ -3186,8 +3188,10 @@ impl ProxyHttp for ZentinelProxy {
     /// Process response body chunks from upstream.
     /// Used for response size tracking and WAF inspection.
     ///
-    /// Note: Response body inspection is currently buffered only (streaming mode not supported
-    /// for responses due to Pingora's synchronous filter design).
+    /// The route's agents get the body in their `response-body-mode`:
+    /// buffered (the default), or chunk by chunk in `stream` and `hybrid`
+    /// mode (#835). Either way the filter is synchronous; see `sync_filter`
+    /// for how it waits for the agent calls.
     fn response_body_filter(
         &self,
         _session: &mut Session,
@@ -3286,7 +3290,40 @@ impl ProxyHttp for ZentinelProxy {
         }
 
         // Process response body through agents (for agents that subscribe to ResponseBody events)
-        if ctx.response_agent_processing_enabled && !ctx.route_agents.is_empty() {
+        let agents_see_body = ctx.response_agent_processing_enabled && !ctx.route_agents.is_empty();
+        let streamed = agents_see_body
+            && matches!(
+                ctx.response_body_streaming_mode,
+                zentinel_config::BodyStreamingMode::Stream
+                    | zentinel_config::BodyStreamingMode::Hybrid { .. }
+            );
+        if streamed {
+            // `stream` and `hybrid` (#835): each chunk goes to the agents
+            // and on to the client once they have decided on it. In
+            // `hybrid`, the body is first held back up to the threshold (or
+            // the agents' largest limit, if smaller) and sent to them as the
+            // first chunk.
+            if let zentinel_config::BodyStreamingMode::Hybrid { buffer_threshold } =
+                ctx.response_body_streaming_mode
+            {
+                if ctx.response_agent_chunk_index == 0 {
+                    if let Some(chunk) = body.take() {
+                        ctx.response_agent_body_buffer.extend_from_slice(&chunk);
+                    }
+                    let held = ctx.response_agent_body_buffer.len();
+                    if !end_of_stream
+                        && held < buffer_threshold
+                        && held <= ctx.response_agent_body_limit
+                    {
+                        return Ok(None);
+                    }
+                    *body = Some(Bytes::from(std::mem::take(
+                        &mut ctx.response_agent_body_buffer,
+                    )));
+                }
+            }
+            self.stream_response_body_chunk(body, end_of_stream, ctx)?;
+        } else if agents_see_body {
             if let Some(ref chunk) = body {
                 ctx.response_agent_body_buffer.extend_from_slice(chunk);
             }
@@ -7067,6 +7104,195 @@ impl ZentinelProxy {
             entry = entry.with_user_id(subject);
         }
         self.log_manager.log_audit(&entry.with_mcp(record));
+    }
+
+    /// Send one response body chunk to the route's agents and apply their
+    /// decision to it, in `response-body-mode "stream"` or `"hybrid"`
+    /// (#835). Called from the synchronous `response_body_filter`; see
+    /// `sync_filter` for how it waits for the call.
+    ///
+    /// The chunk reaches the client only after the agents have decided on
+    /// it, so nothing of the body is held beyond the chunk at hand:
+    ///
+    /// - allow: the chunk goes on unchanged;
+    /// - a `BodyMutation`: none of the chunk goes on (drop, empty data), or
+    ///   the agent's decoded bytes (replace). The client's response is
+    ///   framed without a `Content-Length` whenever agents see the body
+    ///   (see `response_filter`), so a replacement may have any length. One
+    ///   that is not valid base64 follows the failure mode, as a failed
+    ///   call does: the agent may be redacting the chunk;
+    /// - block, redirect or challenge: as on a buffered body, the response is
+    ///   aborted -- this chunk and everything after it are not sent and the
+    ///   connection is closed, so the client sees an incomplete chunked
+    ///   body. If the response header has not been written yet (the header
+    ///   and the first body bytes are often handled together), the block
+    ///   response replaces the whole response (`fail_to_proxy`);
+    /// - a failed call or a timeout is a block decision from the dispatch
+    ///   when the filter fails `closed` (503 / 504), and is skipped when it
+    ///   fails `open`; a call that could not be made at all follows the
+    ///   route agents' failure mode the same way.
+    ///
+    /// Once the body is longer than every agent's `max-response-body-bytes`,
+    /// the body-limit rule has answered (closed: 413 or abort; open: skipped,
+    /// logged once) and the rest of the body goes on without the agents.
+    fn stream_response_body_chunk(
+        &self,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut RequestContext,
+    ) -> Result<(), Box<Error>> {
+        let chunk = body.take().unwrap_or_default();
+        if chunk.is_empty() && !end_of_stream {
+            // Nothing to decide on; the end, even an empty one, always is.
+            *body = Some(chunk);
+            return Ok(());
+        }
+        let chunk_index = ctx.response_agent_chunk_index;
+        ctx.response_agent_chunk_index += 1;
+        ctx.response_agent_bytes_sent += chunk.len();
+        let bytes_sent = ctx.response_agent_bytes_sent;
+        let over_limit = bytes_sent > ctx.response_agent_body_limit;
+
+        let agent_ids = ctx.route_agents.clone();
+        let agent_correlation_id = ctx.agent_correlation_id().to_string();
+        let agent_ctx = crate::agents::AgentCallContext {
+            correlation_id: zentinel_common::CorrelationId::from_string(&agent_correlation_id),
+            metadata: zentinel_agent_protocol::RequestMetadata {
+                correlation_id: agent_correlation_id.clone(),
+                request_id: ctx.trace_id.clone(),
+                client_ip: ctx.client_ip.clone(),
+                client_port: 0,
+                server_name: ctx.host.clone(),
+                protocol: "HTTP/1.1".to_string(),
+                tls_version: None,
+                tls_cipher: None,
+                route_id: ctx.route_id.clone(),
+                upstream_id: ctx.upstream.clone(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                traceparent: ctx.traceparent(),
+            },
+            route_id: ctx.route_id.clone(),
+            upstream_id: ctx.upstream.clone(),
+            request_body: None,
+            response_body: None,
+        };
+
+        trace!(
+            correlation_id = %ctx.trace_id,
+            agent_correlation_id = %agent_correlation_id,
+            chunk_index = chunk_index,
+            chunk_size = chunk.len(),
+            bytes_sent = bytes_sent,
+            is_last = end_of_stream,
+            "Streaming response body chunk to agents"
+        );
+
+        let agent_mgr = self.agent_manager.clone();
+        let result = super::sync_filter::wait_for(agent_mgr.process_response_body_streaming(
+            &agent_ctx,
+            &chunk,
+            end_of_stream,
+            chunk_index,
+            bytes_sent,
+            end_of_stream.then_some(bytes_sent),
+            &agent_ids,
+        ));
+        let fail_closed = ctx
+            .route_agents
+            .iter()
+            .any(|agent| agent.failure_mode == zentinel_config::FailureMode::Closed);
+
+        let mut forward = Some(chunk.clone());
+        let failed = match result {
+            Ok(Ok(decision)) => {
+                if let Some(block) = AgentBlock::for_response(&decision.action) {
+                    ctx.response_blocked = true;
+                    self.record_response_block(
+                        ctx,
+                        &decision,
+                        block.status,
+                        Some((ctx.response_bytes, chunk.len())),
+                    );
+                    // For `fail_to_proxy`, should the header not have gone
+                    // out yet.
+                    ctx.agent_block = Some(block.clone());
+                    return Err(Error::explain(
+                        ErrorType::HTTPStatus(block.status),
+                        "Response body chunk blocked by agent; response aborted",
+                    ));
+                }
+                match decision.response_body_mutation {
+                    Some(mutation) if mutation.is_drop() => {
+                        trace!(
+                            correlation_id = %ctx.trace_id,
+                            chunk_index = chunk_index,
+                            "Agent dropped response body chunk"
+                        );
+                        forward = None;
+                        None
+                    }
+                    Some(zentinel_agent_protocol::BodyMutation {
+                        data: Some(data), ..
+                    }) => match base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &data,
+                    ) {
+                        Ok(decoded) => {
+                            trace!(
+                                correlation_id = %ctx.trace_id,
+                                chunk_index = chunk_index,
+                                original_size = chunk.len(),
+                                new_size = decoded.len(),
+                                "Agent replaced response body chunk"
+                            );
+                            forward = Some(Bytes::from(decoded));
+                            None
+                        }
+                        Err(e) => Some(format!("replacement is not valid base64: {e}")),
+                    },
+                    // No mutation, or pass through.
+                    _ => None,
+                }
+            }
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(skipped) => Some(skipped.to_string()),
+        };
+
+        if let Some(error) = failed {
+            if fail_closed {
+                ctx.response_blocked = true;
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %agent_correlation_id,
+                    chunk_index = chunk_index,
+                    error = %error,
+                    body_bytes_sent = ctx.response_bytes,
+                    "Agent response body chunk processing failed, aborting the response (fail-closed)"
+                );
+                self.metrics
+                    .record_blocked_request("agent_response_body_failed");
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(503),
+                    "Agent response body processing failed",
+                ));
+            }
+            warn!(
+                correlation_id = %ctx.trace_id,
+                agent_correlation_id = %agent_correlation_id,
+                chunk_index = chunk_index,
+                error = %error,
+                "Agent response body chunk processing failed, forwarding the original chunk (fail-open)"
+            );
+            forward = Some(chunk);
+        }
+
+        if over_limit && !end_of_stream {
+            // Over every agent's limit and let through (fail-open, logged by
+            // the limit check): the rest is not inspected.
+            ctx.response_agent_processing_enabled = false;
+        }
+        *body = forward;
+        Ok(())
     }
 
     /// Process a single body chunk in streaming mode.

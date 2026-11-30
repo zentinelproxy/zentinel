@@ -443,20 +443,12 @@ fn agent_doc(line: &str) -> Doc {
     ))
 }
 
+/// Applied since #835: no value is reported.
 #[test]
-fn a_response_body_mode_other_than_buffer_is_reported() {
-    for mode in ["stream", "hybrid", "hybrid:8192"] {
-        assert_reported(
-            &agent_doc(&format!("response-body-mode \"{mode}\"")),
-            "response-body-mode",
-            "agent 'a'",
-        );
+fn a_response_body_mode_is_applied_and_not_reported() {
+    for mode in ["buffer", "stream", "hybrid", "hybrid:8192"] {
+        assert_quiet(&agent_doc(&format!("response-body-mode \"{mode}\"")));
     }
-}
-
-#[test]
-fn a_response_body_mode_of_buffer_is_what_happens_and_not_reported() {
-    assert_quiet(&agent_doc("response-body-mode \"buffer\""));
     assert_quiet(&agent_doc(""));
 }
 

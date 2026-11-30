@@ -157,8 +157,13 @@ impl AgentV2 {
         self.config.request_body_mode
     }
 
-    /// `chunk-timeout-ms`: the longest one request body chunk call may take
-    /// in `stream` and `hybrid` mode (it can only shorten `timeout-ms`).
+    /// How this agent wants the response body: its `response-body-mode`.
+    pub fn response_body_mode(&self) -> zentinel_config::BodyStreamingMode {
+        self.config.response_body_mode
+    }
+
+    /// `chunk-timeout-ms`: the longest one body chunk call may take in
+    /// `stream` and `hybrid` mode (it can only shorten `timeout-ms`).
     pub fn chunk_timeout_ms(&self) -> u64 {
         self.config.chunk_timeout_ms
     }
