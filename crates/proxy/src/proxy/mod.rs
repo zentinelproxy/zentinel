@@ -51,8 +51,8 @@ use crate::inference::InferenceRateLimitManager;
 use crate::logging::{LogManager, SharedLogManager};
 use crate::rate_limit::{RateLimitConfig, RateLimitManager};
 use crate::reload::{
-    ConfigManager, GeoDatabaseValidator, GracefulReloadCoordinator, ReloadEvent,
-    RouteMatcherValidator, RouteValidator, UpstreamValidator,
+    ConfigManager, GeoDatabaseValidator, GracefulReloadCoordinator, McpCredentialsValidator,
+    ReloadEvent, RouteMatcherValidator, RouteValidator, UpstreamValidator,
 };
 use crate::routing::RouteMatcher;
 
@@ -143,6 +143,9 @@ pub struct ZentinelProxy {
     /// documents, token validation and signing key caches. Rebuilt by the
     /// reload handler; unchanged routes keep their keys.
     pub(super) mcp_auth: Arc<crate::agentic::oauth::McpAuth>,
+    /// The static credentials MCP routes send their upstreams, read from
+    /// the environment and files. Read again by every reload.
+    pub(super) mcp_credentials: Arc<crate::agentic::credentials::UpstreamCredentials>,
 }
 
 impl ZentinelProxy {
@@ -287,6 +290,13 @@ impl ZentinelProxy {
         ))));
         mcp_auth.reconcile(&config);
 
+        // The static credentials of MCP upstreams. One that cannot be read
+        // stops startup, as a geo database that does not open does.
+        let mcp_credentials = Arc::new(
+            crate::agentic::credentials::UpstreamCredentials::from_config(&config)
+                .context("MCP upstream credentials")?,
+        );
+
         // Setup configuration reload subscription
         Self::setup_reload_handler(
             config_manager.clone(),
@@ -300,6 +310,7 @@ impl ZentinelProxy {
             geo_filter_manager.clone(),
             geo_database_watcher,
             mcp_auth.clone(),
+            mcp_credentials.clone(),
         )
         .await;
 
@@ -427,6 +438,7 @@ impl ZentinelProxy {
             acme_challenges: None,
             acme_clients: Vec::new(),
             mcp_auth,
+            mcp_credentials,
         })
     }
 
@@ -459,6 +471,11 @@ impl ZentinelProxy {
         // a configuration with one is rejected, not stored and half applied.
         config_manager
             .add_validator(Box::new(GeoDatabaseValidator))
+            .await;
+        // An MCP upstream credential that cannot be read could not be sent,
+        // so a configuration with one is rejected and the current one kept.
+        config_manager
+            .add_validator(Box::new(McpCredentialsValidator))
             .await;
     }
 
@@ -529,6 +546,7 @@ impl ZentinelProxy {
         geo_filter_manager: Arc<GeoFilterManager>,
         geo_database_watcher: Arc<GeoDatabaseWatcher>,
         mcp_auth: Arc<crate::agentic::oauth::McpAuth>,
+        mcp_credentials: Arc<crate::agentic::credentials::UpstreamCredentials>,
     ) {
         let mut reload_rx = config_manager.subscribe();
         let config_manager_clone = config_manager.clone();
@@ -654,6 +672,58 @@ impl ZentinelProxy {
                         }
                     };
 
+                    // Read the static credentials of the new configuration's MCP
+                    // upstreams, and change nothing unless all of them can be
+                    // read, as for the geo databases. One that could not be read
+                    // when the configuration was validated is rejected there
+                    // (`McpCredentialsValidator`); this covers one that has gone
+                    // since.
+                    let credentials_plan = {
+                        let config = Arc::clone(&new_config);
+                        match tokio::task::spawn_blocking(move || {
+                            crate::agentic::credentials::UpstreamCredentials::prepare(&config)
+                        })
+                        .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(e) => Err(anyhow::anyhow!(
+                                "the MCP upstream credentials were not read: {e}"
+                            )),
+                        }
+                    };
+                    let credentials_plan = match credentials_plan {
+                        Ok(plan) => plan,
+                        // Already the previous configuration: rolling back
+                        // again would loop.
+                        Err(e) if rolled_back => {
+                            error!(
+                                error = %e,
+                                "MCP upstream credentials of the rolled-back configuration \
+                                 cannot be read; the ones in use, routes, rate limiters, health \
+                                 checks and upstream pools left unchanged"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            error!(
+                                error = %e,
+                                "MCP upstream credentials of the reloaded configuration cannot \
+                                 be read; rolling back"
+                            );
+                            if let Err(e) = config_manager_clone
+                                .rollback(format!("MCP upstream credentials: {e}"))
+                                .await
+                            {
+                                error!(
+                                    error = %e,
+                                    "Rollback failed; routes, rate limiters, health checks \
+                                     and upstream pools left unchanged"
+                                );
+                            }
+                            continue;
+                        }
+                    };
+
                     // Build the upstream pools the new routes will use. They go in
                     // before the routes do, and a service-discovery lookup can take
                     // a while, so this happens before the reload lock is taken.
@@ -762,6 +832,10 @@ impl ZentinelProxy {
                     // use it go live. Starts fetching keys for new or changed
                     // routes; waits for none of them.
                     mcp_auth.reconcile(&new_config);
+
+                    // The static credentials of MCP upstreams, read above, before
+                    // the routes that send them go live.
+                    mcp_credentials.apply(credentials_plan);
 
                     *route_matcher.write() = new_matcher;
                     info!(
@@ -2544,6 +2618,10 @@ mod reload_rollback_tests {
                 Arc::clone(&geo),
                 Arc::clone(&geo_watcher),
                 Arc::new(crate::agentic::oauth::McpAuth::new(None)),
+                Arc::new(
+                    crate::agentic::credentials::UpstreamCredentials::from_config(&config)
+                        .expect("config A has readable credentials"),
+                ),
             )
             .await;
             Self {

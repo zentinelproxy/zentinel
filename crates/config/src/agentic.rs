@@ -131,6 +131,76 @@ pub struct McpConfig {
     /// [`ALWAYS_GRANTED_METHODS`]. Needs `authorization`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<McpGrant>,
+    /// The credential the proxy sends to the route's upstream, on a route
+    /// without `upstreams`. See [`McpCredentials`].
+    ///
+    /// On a route with `upstreams` each entry carries its own
+    /// ([`McpUpstream::credentials`]), and this is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<McpCredentials>,
+}
+
+/// Where the proxy reads a static credential for an upstream MCP server.
+///
+/// Exactly one of `bearer_env` and `bearer_file` is set. The value is read
+/// when the configuration is loaded, and again on every reload; it is sent
+/// as `Authorization: Bearer <value>` on every request to that upstream,
+/// proxied or originated by the gateway, in place of any `Authorization`
+/// the client sent.
+///
+/// This holds only where the secret is, never the secret itself, so it can
+/// be logged, compared and serialized like the rest of the configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCredentials {
+    /// The environment variable holding the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// The file holding the token. Surrounding whitespace (a trailing
+    /// newline) is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_file: Option<std::path::PathBuf>,
+}
+
+impl McpCredentials {
+    /// Where the secret is read from, for messages: `bearer-env "X"` or
+    /// `bearer-file "/p"`. Never the secret.
+    pub fn source(&self) -> String {
+        match (&self.bearer_env, &self.bearer_file) {
+            (Some(var), _) => format!("bearer-env \"{var}\""),
+            (_, Some(path)) => format!("bearer-file \"{}\"", path.display()),
+            _ => "no source".to_string(),
+        }
+    }
+
+    /// Check the block, whatever format the configuration was read from:
+    /// exactly one source, and a usable variable name or path.
+    pub fn validate(&self) -> Result<(), String> {
+        match (&self.bearer_env, &self.bearer_file) {
+            (Some(_), Some(_)) | (None, None) => {
+                Err("mcp credentials take exactly one of bearer-env and bearer-file".to_string())
+            }
+            (Some(var), None) => {
+                if var.is_empty() {
+                    Err("mcp credentials bearer-env names no variable".to_string())
+                } else if var.contains('=') || var.contains('\0') {
+                    Err(format!(
+                        "mcp credentials bearer-env \"{var}\" is not a variable name: it \
+                         contains '=' or a NUL character"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            (None, Some(path)) => {
+                if path.as_os_str().is_empty() {
+                    Err("mcp credentials bearer-file names no file".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 /// Methods every authenticated caller of a route with `grants` may use,
@@ -270,6 +340,50 @@ impl McpConfig {
             }
         }
         Ok(())
+    }
+
+    /// Check the `credentials` blocks of the route and of its `upstreams`
+    /// entries, whatever format the configuration was read from.
+    ///
+    /// Each block must be valid on its own ([`McpCredentials::validate`]).
+    /// A route that multiplexes (two or more `upstreams` entries) sends each
+    /// upstream its own credential, so a route-level block is refused there;
+    /// a single entry does not multiplex (the route forwards to its own
+    /// `upstream`), so a credential on it would never be sent and is refused
+    /// too.
+    pub fn validate_credentials(&self) -> Result<(), String> {
+        if let Some(creds) = &self.credentials {
+            creds.validate()?;
+            if !self.upstreams.is_empty() {
+                return Err(
+                    "mcp credentials on a route with upstreams belong on each upstream entry: \
+                     upstream \"<id>\" prefix=\"<p>\" { credentials { ... } }"
+                        .to_string(),
+                );
+            }
+        }
+        for entry in &self.upstreams {
+            let Some(creds) = &entry.credentials else {
+                continue;
+            };
+            creds
+                .validate()
+                .map_err(|e| format!("mcp upstream '{}': {e}", entry.upstream))?;
+            if self.upstreams.len() < 2 {
+                return Err(format!(
+                    "mcp upstream '{}' has credentials, but a single upstreams entry does not \
+                     multiplex: the route forwards to its own upstream. Put the credentials on \
+                     the mcp block instead",
+                    entry.upstream
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the route or any of its `upstreams` entries has credentials.
+    pub fn has_credentials(&self) -> bool {
+        self.credentials.is_some() || self.upstreams.iter().any(|u| u.credentials.is_some())
     }
 }
 
@@ -638,6 +752,10 @@ pub struct McpUpstream {
     /// Path to send MCP requests to on this upstream.
     #[serde(default = "default_mcp_path")]
     pub path: String,
+    /// The credential the proxy sends to this upstream. See
+    /// [`McpCredentials`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<McpCredentials>,
 }
 
 fn default_mcp_path() -> String {
@@ -660,6 +778,7 @@ impl Default for McpConfig {
             authorization: None,
             audit: McpAudit::default(),
             grants: Vec::new(),
+            credentials: None,
         }
     }
 }

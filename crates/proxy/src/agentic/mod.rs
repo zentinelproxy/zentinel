@@ -26,6 +26,7 @@
 
 pub mod a2a;
 pub mod audit;
+pub mod credentials;
 pub mod gateway;
 pub mod grants;
 pub mod jsonrpc;
@@ -203,6 +204,8 @@ mod conversion_tests {
             audit: Default::default(),
             // Applied after `Policy`, by `grants`, from the route's config.
             grants: Vec::new(),
+            // Sent to the upstream by `credentials`, not part of `Policy`.
+            credentials: None,
         };
         let p = mcp::Policy::from(&cfg);
 

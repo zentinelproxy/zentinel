@@ -11,8 +11,8 @@ use zentinel_common::budget::{
 };
 
 use crate::agentic::{
-    A2aConfig, McpAudit, McpAuthorization, McpConfig, McpUpstream, UninspectableBody,
-    UnknownMethods,
+    A2aConfig, McpAudit, McpAuthorization, McpConfig, McpCredentials, McpUpstream,
+    UninspectableBody, UnknownMethods,
 };
 use crate::filters::RateLimitKey;
 use crate::{kdl::retrypolicy_helper::parse_retry_policy, routes::*};
@@ -655,7 +655,9 @@ fn parse_optional_block<T>(
 /// ```kdl
 /// upstreams {
 ///     upstream "docs" prefix="docs"
-///     upstream "warehouse" prefix="warehouse" path="/mcp"
+///     upstream "warehouse" prefix="warehouse" path="/mcp" {
+///         credentials { bearer-env "WAREHOUSE_MCP_TOKEN" }
+///     }
 /// }
 /// ```
 fn parse_mcp_upstreams(node: &kdl::KdlNode) -> Result<Vec<McpUpstream>> {
@@ -705,10 +707,27 @@ fn parse_mcp_upstreams(node: &kdl::KdlNode) -> Result<Vec<McpUpstream>> {
             ));
         }
 
+        let mut credentials = None;
+        if let Some(settings) = child.children() {
+            reject_repeated(settings, |name| name == "credentials")?;
+            for setting in settings.nodes() {
+                match setting.name().value() {
+                    "credentials" => credentials = Some(parse_mcp_credentials(setting)?),
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "Unknown setting '{other}' in mcp upstream '{upstream}'. Valid \
+                             settings: credentials"
+                        ))
+                    }
+                }
+            }
+        }
+
         out.push(McpUpstream {
             path: property_string(child, "path")?.unwrap_or_else(|| "/".to_string()),
             upstream,
             prefix,
+            credentials,
         });
     }
 
@@ -732,6 +751,9 @@ fn parse_mcp_upstreams(node: &kdl::KdlNode) -> Result<Vec<McpUpstream>> {
 ///     }
 ///     audit {
 ///         arguments "hash"   // "none" (default), "size" or "hash"
+///     }
+///     credentials {
+///         bearer-file "/run/secrets/mcp-token"   // or bearer-env "VAR"
 ///     }
 /// }
 /// ```
@@ -769,7 +791,7 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
         reject_repeated(children, |name| {
             matches!(
                 name,
-                "methods" | "tools" | "upstreams" | "authorization" | "audit"
+                "methods" | "tools" | "upstreams" | "authorization" | "audit" | "credentials"
             )
         })?;
         for child in children.nodes() {
@@ -796,6 +818,9 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                 "grant" => {
                     config.grants.push(parse_mcp_grant(child)?);
                 }
+                "credentials" => {
+                    config.credentials = Some(parse_mcp_credentials(child)?);
+                }
                 // Scalars already read above; anything else is a mistake worth
                 // naming, since a silently ignored key in a security policy is
                 // how a policy stops applying without anyone noticing.
@@ -809,7 +834,7 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                         "Unknown setting '{other}' in mcp block. Valid settings: \
                          require-validated-version, validate-param-headers, filter-tool-list, \
                          session-key, on-uninspectable-body, methods, tools, upstreams, \
-                         authorization, audit, grant"
+                         authorization, audit, grant, credentials"
                     ))
                 }
             }
@@ -819,8 +844,51 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
     // After the loop: a grant may be written before the `authorization` it
     // depends on.
     config.validate_grants().map_err(|e| anyhow::anyhow!(e))?;
+    config
+        .validate_credentials()
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     Ok(config)
+}
+
+/// Settings an `mcp { credentials { } }` block takes.
+const MCP_CREDENTIALS_KEYS: &[&str] = &["bearer-env", "bearer-file"];
+
+/// Parse a `credentials` block, of a route's `mcp` block or of one of its
+/// `upstreams` entries.
+///
+/// ```kdl
+/// credentials { bearer-env "GITHUB_MCP_TOKEN" }
+/// credentials { bearer-file "/run/secrets/mcp-token" }
+/// ```
+///
+/// Only where the secret is read from is parsed here; the proxy reads it.
+/// The checks on the values are [`McpCredentials::validate`], shared with
+/// JSON and TOML configurations.
+fn parse_mcp_credentials(node: &kdl::KdlNode) -> Result<McpCredentials> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "mcp credentials take a block of settings, not values on the same line: \
+             credentials {{ bearer-env \"VAR\" }}"
+        ));
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let name = child.name().value();
+            if !MCP_CREDENTIALS_KEYS.contains(&name) {
+                return Err(anyhow::anyhow!(
+                    "Unknown setting '{name}' in mcp credentials block. Valid settings: {}",
+                    MCP_CREDENTIALS_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+    let credentials = McpCredentials {
+        bearer_env: get_string_entry(node, "bearer-env")?,
+        bearer_file: get_string_entry(node, "bearer-file")?.map(PathBuf::from),
+    };
+    credentials.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(credentials)
 }
 
 /// Settings an `mcp { audit { } }` block takes.
@@ -3007,6 +3075,91 @@ mod tests {
             );
             let doc: kdl::KdlDocument = kdl.parse().expect("kdl should parse");
             parse_routes(doc.nodes().first().expect("routes node"))
+        }
+
+        /// `credentials` on the route and on `upstreams` entries are read
+        /// into the struct, holding where the secret is and nothing else.
+        #[test]
+        fn mcp_credentials_are_read() {
+            let route = route_with(
+                "    mcp {\n      credentials { bearer-file \"/run/secrets/t\"; }\n    }",
+            );
+            let creds = route.mcp.unwrap().credentials.expect("credentials parsed");
+            assert_eq!(
+                creds.bearer_file.as_deref(),
+                Some(std::path::Path::new("/run/secrets/t"))
+            );
+            assert_eq!(creds.bearer_env, None);
+
+            let route = route_with(
+                "    mcp {\n      session-key \"00\"\n      upstreams {\n\
+                 \x20       upstream \"a\" prefix=\"a\" { credentials { bearer-env \"A_TOKEN\"; } }\n\
+                 \x20       upstream \"b\" prefix=\"b\"\n      }\n    }",
+            );
+            let mcp = route.mcp.unwrap();
+            assert_eq!(mcp.credentials, None);
+            assert_eq!(
+                mcp.upstreams[0]
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.bearer_env.as_deref()),
+                Some("A_TOKEN")
+            );
+            assert_eq!(mcp.upstreams[1].credentials, None);
+        }
+
+        #[test]
+        fn mcp_credentials_that_cannot_be_used_are_refused() {
+            let cases = [
+                ("credentials { }", "exactly one of"),
+                (
+                    "credentials { bearer-env \"A\"; bearer-file \"/f\"; }",
+                    "exactly one of",
+                ),
+                ("credentials { bearer-env \"\"; }", "names no variable"),
+                ("credentials { bearer-env \"A=B\"; }", "not a variable name"),
+                ("credentials { bearer-file \"\"; }", "names no file"),
+                (
+                    "credentials { bearer-env \"A\"; bearer-env \"B\"; }",
+                    "bearer-env",
+                ),
+                ("credentials { token \"x\"; }", "Unknown setting 'token'"),
+                ("credentials \"A\"", "block of settings"),
+                (
+                    "credentials { bearer-env \"A\"; }\n      credentials { bearer-env \"B\"; }",
+                    "credentials",
+                ),
+            ];
+            for (block, expected) in cases {
+                let err = route_result(&format!("    mcp {{\n      {block}\n    }}"))
+                    .expect_err(block)
+                    .to_string();
+                assert!(err.contains(expected), "{block}: {err}");
+            }
+
+            // On a multiplexing route the route-level block is refused, and
+            // on a lone entry, which does not multiplex, the entry's.
+            let err = route_result(
+                "    mcp {\n      credentials { bearer-env \"A\"; }\n      upstreams {\n\
+                 \x20       upstream \"a\" prefix=\"a\"\n        upstream \"b\" prefix=\"b\"\n      }\n    }",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("belong on each upstream entry"), "{err}");
+            let err = route_result(
+                "    mcp {\n      upstreams {\n\
+                 \x20       upstream \"a\" prefix=\"a\" { credentials { bearer-env \"A\"; } }\n      }\n    }",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("does not multiplex"), "{err}");
+            let err = route_result(
+                "    mcp {\n      upstreams {\n\
+                 \x20       upstream \"a\" prefix=\"a\" { token \"x\"; }\n      }\n    }",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Unknown setting 'token'"), "{err}");
         }
 
         #[test]

@@ -2945,7 +2945,9 @@ impl ProxyHttp for ZentinelProxy {
         // The client's access token was issued for this proxy, not for the
         // upstream (MCP "Access Token Privilege Restriction"), so it is never
         // passed on. Removed before the route's header policy runs, so an
-        // operator's own `set "Authorization"` still applies.
+        // operator's own `set "Authorization"` still applies -- unless the
+        // route has upstream `credentials`, which are applied last and win
+        // (`apply_mcp_upstream_credential`).
         if ctx
             .route_config
             .as_deref()
@@ -3085,6 +3087,11 @@ impl ProxyHttp for ZentinelProxy {
         upstream_request.remove_header("X-Internal-Token");
         upstream_request.remove_header("Authorization-Internal");
 
+        // The credential configured for this MCP upstream, last, so that it
+        // replaces whatever `Authorization` the client sent or the route's
+        // header policy and filters set.
+        let credential_sent = self.apply_mcp_upstream_credential(upstream_request, ctx)?;
+
         // === Traffic Mirroring / Shadowing ===
         // Check if this route has shadow configuration
         if let Some(ref route_config) = ctx.route_config {
@@ -3116,8 +3123,13 @@ impl ProxyHttp for ZentinelProxy {
                         "Shadowing request"
                     );
 
-                    // Clone headers for shadow request
-                    let shadow_headers = upstream_request.clone();
+                    // Clone headers for shadow request. The MCP upstream
+                    // credential is for the upstream it was configured for,
+                    // not for the shadow target.
+                    let mut shadow_headers = upstream_request.clone();
+                    if credential_sent {
+                        shadow_headers.remove_header(crate::agentic::credentials::HEADER);
+                    }
 
                     // Create request context for shadow (simplified from proxy context)
                     let shadow_ctx = crate::upstream::RequestContext {
@@ -5513,6 +5525,56 @@ impl ZentinelProxy {
         }
     }
 
+    /// Put the credential configured for this request's MCP upstream on the
+    /// upstream request: the route's own, or on a multiplexing route the one
+    /// of the upstream a proxied tool call goes to. Returns whether one was
+    /// set.
+    ///
+    /// A route configured with a credential that is not loaded (only between
+    /// a reload storing a route and its credentials being loaded) is refused
+    /// with `503` rather than sent without it.
+    fn apply_mcp_upstream_credential(
+        &self,
+        upstream_request: &mut pingora::http::RequestHeader,
+        ctx: &RequestContext,
+    ) -> Result<bool> {
+        let Some(mcp) = ctx.route_config.as_deref().and_then(|r| r.mcp.as_ref()) else {
+            return Ok(false);
+        };
+        let route_id = ctx.route_id.as_deref().unwrap_or_default();
+        let (configured, loaded) = match ctx.mcp_proxied_call.as_ref() {
+            Some(call) => (
+                mcp.upstreams
+                    .iter()
+                    .any(|u| u.prefix == call.prefix && u.credentials.is_some()),
+                self.mcp_credentials.for_upstream(route_id, &call.prefix),
+            ),
+            None => (
+                mcp.credentials.is_some(),
+                self.mcp_credentials.for_route(route_id),
+            ),
+        };
+        if !configured {
+            return Ok(false);
+        }
+        let Some(credential) = loaded else {
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                "MCP route has upstream credentials configured but none loaded; refusing"
+            );
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(503),
+                "MCP upstream credentials are not loaded",
+            ));
+        };
+        upstream_request.insert_header(
+            crate::agentic::credentials::HEADER,
+            credential.header_value().clone(),
+        )?;
+        Ok(true)
+    }
+
     /// Serve a route that fronts several MCP upstreams as one endpoint.
     ///
     /// Returns `Ok(true)` when the response has been written and the request
@@ -6025,14 +6087,14 @@ impl ZentinelProxy {
             else {
                 continue;
             };
-            let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+            let Some(endpoint) = self.mcp_upstream_endpoint(up, ctx).await else {
                 continue;
             };
             let doc = doc.clone();
             let correlation_id = ctx.trace_id.clone();
             let upstream = up.upstream.clone();
             tokio::spawn(async move {
-                if let Err(e) = crate::agentic::gateway::notify(&url, &doc, &state).await {
+                if let Err(e) = crate::agentic::gateway::notify(&endpoint, &doc, &state).await {
                     warn!(
                         correlation_id = %correlation_id,
                         upstream = %upstream,
@@ -6080,7 +6142,7 @@ impl ZentinelProxy {
             let known = sessions.get(&up.prefix).cloned();
             let request = &request;
             async move {
-                let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+                let Some(endpoint) = self.mcp_upstream_endpoint(up, ctx).await else {
                     warn!(
                         correlation_id = %ctx.trace_id,
                         upstream = %up.upstream,
@@ -6088,7 +6150,7 @@ impl ZentinelProxy {
                     );
                     return (up, known, None);
                 };
-                let (state, reply) = gateway::list(&url, request, known).await;
+                let (state, reply) = gateway::list(&endpoint, request, known).await;
                 (up, state, Some(reply))
             }
         });
@@ -6202,10 +6264,10 @@ impl ZentinelProxy {
         let state = match sessions.get(&up.prefix) {
             Some(s) => s.clone(),
             None => {
-                let Some(url) = self.mcp_upstream_url(&up.upstream, &up.path, ctx).await else {
+                let Some(endpoint) = self.mcp_upstream_endpoint(up, ctx).await else {
                     return Err("upstream is not reachable".to_string());
                 };
-                match gateway::connect(&url).await {
+                match gateway::connect(&endpoint).await {
                     Ok(s) => s,
                     Err(e) => {
                         warn!(
@@ -6239,18 +6301,19 @@ impl ZentinelProxy {
         }))
     }
 
-    /// Resolve a named upstream to a URL for a gateway-originated call.
+    /// Resolve an `upstreams` entry to the endpoint of a gateway-originated
+    /// call: a URL, and the credential configured for the entry.
     ///
     /// Goes through the route's `UpstreamPool`, so load balancing, discovery
     /// and health checking all still apply — a fan-out reaches the same targets
     /// a proxied request would.
-    async fn mcp_upstream_url(
+    async fn mcp_upstream_endpoint(
         &self,
-        upstream: &str,
-        path: &str,
+        up: &zentinel_config::agentic::McpUpstream,
         ctx: &RequestContext,
-    ) -> Option<String> {
-        let pool = self.upstream_pools.get(upstream).await?;
+    ) -> Option<crate::agentic::gateway::Endpoint> {
+        let path = up.path.as_str();
+        let pool = self.upstream_pools.get(&up.upstream).await?;
 
         // Selection sees the client, so algorithms that key on it — ip_hash,
         // sticky sessions — pick the same target a proxied request would rather
@@ -6263,7 +6326,30 @@ impl ZentinelProxy {
         };
         let peer = pool.select_peer(Some(&selection_ctx)).await.ok()?;
         let scheme = if peer.is_tls() { "https" } else { "http" };
-        Some(format!("{scheme}://{}{path}", peer._address))
+        let credential = match &up.credentials {
+            None => None,
+            Some(_) => {
+                let loaded = ctx
+                    .route_id
+                    .as_deref()
+                    .and_then(|route_id| self.mcp_credentials.for_upstream(route_id, &up.prefix));
+                if loaded.is_none() {
+                    // Only between a reload storing a route and its
+                    // credentials being loaded. Not sent without them.
+                    warn!(
+                        correlation_id = %ctx.trace_id,
+                        upstream = %up.upstream,
+                        "MCP upstream has credentials configured but none loaded; not contacted"
+                    );
+                    return None;
+                }
+                loaded
+            }
+        };
+        Some(crate::agentic::gateway::Endpoint::new(
+            format!("{scheme}://{}{path}", peer._address),
+            credential,
+        ))
     }
 
     /// Write a JSON-RPC document as the response to this request.
