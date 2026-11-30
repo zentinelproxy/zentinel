@@ -26,8 +26,8 @@
 
 use anyhow::{Context, Result};
 use prometheus::{
-    register_histogram_vec, register_int_counter_vec, register_int_gauge_vec, HistogramVec,
-    IntCounterVec, IntGaugeVec,
+    register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
+    register_int_gauge_vec_with_registry, HistogramVec, IntCounterVec, IntGaugeVec, Registry,
 };
 use std::time::Duration;
 
@@ -64,58 +64,74 @@ pub struct ScopedMetrics {
 impl ScopedMetrics {
     /// Create new scoped metrics collector and register with Prometheus.
     pub fn new() -> Result<Self> {
+        Self::new_with_registry(prometheus::default_registry())
+    }
+
+    /// Create a scoped metrics collector registered with `registry` instead of
+    /// the process-global default registry.
+    ///
+    /// The default registry accepts each metric name once per process, so a
+    /// test that needs its own collector uses a registry of its own.
+    pub fn new_with_registry(registry: &Registry) -> Result<Self> {
         // Define buckets for latency histograms (in seconds)
         let latency_buckets = vec![
             0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
         ];
 
-        let request_duration = register_histogram_vec!(
+        let request_duration = register_histogram_vec_with_registry!(
             "zentinel_scoped_request_duration_seconds",
             "Request duration in seconds with scope labels",
             &["namespace", "service", "route", "method"],
-            latency_buckets
+            latency_buckets,
+            registry
         )
         .context("Failed to register scoped_request_duration metric")?;
 
-        let request_count = register_int_counter_vec!(
+        let request_count = register_int_counter_vec_with_registry!(
             "zentinel_scoped_requests_total",
             "Total number of requests with scope labels",
-            &["namespace", "service", "route", "method", "status"]
+            &["namespace", "service", "route", "method", "status"],
+            registry
         )
         .context("Failed to register scoped_requests_total metric")?;
 
-        let active_requests = register_int_gauge_vec!(
+        let active_requests = register_int_gauge_vec_with_registry!(
             "zentinel_scoped_active_requests",
             "Number of currently active requests by scope",
-            &["namespace", "service"]
+            &["namespace", "service"],
+            registry
         )
         .context("Failed to register scoped_active_requests metric")?;
 
-        let upstream_attempts = register_int_counter_vec!(
+        let upstream_attempts = register_int_counter_vec_with_registry!(
             "zentinel_scoped_upstream_attempts_total",
             "Total upstream connection attempts with scope labels",
-            &["namespace", "service", "upstream", "route"]
+            &["namespace", "service", "upstream", "route"],
+            registry
         )
         .context("Failed to register scoped_upstream_attempts metric")?;
 
-        let upstream_failures = register_int_counter_vec!(
+        let upstream_failures = register_int_counter_vec_with_registry!(
             "zentinel_scoped_upstream_failures_total",
             "Total upstream connection failures with scope labels",
-            &["namespace", "service", "upstream", "route", "reason"]
+            &["namespace", "service", "upstream", "route", "reason"],
+            registry
         )
         .context("Failed to register scoped_upstream_failures metric")?;
 
-        let rate_limit_hits = register_int_counter_vec!(
+        let rate_limit_hits = register_int_counter_vec_with_registry!(
             "zentinel_scoped_rate_limit_hits_total",
             "Total rate limit hits with scope labels",
-            &["namespace", "service", "route", "policy"]
+            &["namespace", "service", "route", "policy"],
+            registry
         )
         .context("Failed to register scoped_rate_limit_hits metric")?;
 
-        let circuit_breaker_state = register_int_gauge_vec!(
+        let circuit_breaker_state = register_int_gauge_vec_with_registry!(
             "zentinel_scoped_circuit_breaker_state",
             "Circuit breaker state (0=closed, 1=open) with scope labels",
-            &["namespace", "service", "upstream"]
+            &["namespace", "service", "upstream"],
+            registry
         )
         .context("Failed to register scoped_circuit_breaker_state metric")?;
 

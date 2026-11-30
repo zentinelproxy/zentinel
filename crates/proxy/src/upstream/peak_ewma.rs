@@ -399,10 +399,17 @@ mod tests {
 
         // Update with high latency
         stats.update(Duration::from_millis(100), Duration::from_millis(100));
-        // TODO(#883): `after_high` is never asserted on; the test probably meant to
-        // check `after_low < after_high` (the EWMA moved down after the decay).
-        #[allow(unused_variables)]
         let after_high = stats.ewma_ns.load(Ordering::Relaxed);
+
+        // decay = e^(-50/100) ≈ 0.61, so the EWMA moves from the 50ms initial
+        // value part of the way toward 100ms (≈ 70ms)
+        let initial_ns = Duration::from_millis(50).as_nanos() as u64;
+        assert!(
+            after_high > initial_ns,
+            "EWMA after high update ({}) should rise above the initial latency ({})",
+            after_high,
+            initial_ns
+        );
 
         // Wait for decay and update with low latency
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -428,6 +435,12 @@ mod tests {
             "EWMA after low update ({}) should be greater than low latency ({}) due to some carry-over",
             after_low,
             low_latency_ns
+        );
+        assert!(
+            after_low < after_high,
+            "EWMA should decay after the low update ({}) below its value after the high update ({})",
+            after_low,
+            after_high
         );
     }
 

@@ -329,7 +329,7 @@ impl StaticFileServer {
         // Check cache for small files
         if file_size < MAX_CACHE_FILE_SIZE {
             if let Some(cached) = self.cache.get(file_path) {
-                if cached.is_fresh() && cached.size == file_size {
+                if self.cache.is_fresh(&cached) && cached.size == file_size {
                     trace!(
                         path = %file_path.display(),
                         "Serving from cache"
