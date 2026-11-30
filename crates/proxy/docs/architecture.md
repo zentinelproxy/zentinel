@@ -235,16 +235,23 @@ of the route matchers:
    swapped and the reload is rolled back, as it is when the routes do not
    compile.
 2. The route matchers are swapped.
-3. What the new configuration no longer lists comes out last: agents, geo
-   filters, rate limiters, health checks and upstream pools.
+3. What the new configuration no longer lists comes out last: agents, route
+   components, geo filters, rate limiters, health checks and upstream pools.
 
-A route added by a reload, or whose rate limit or upstream it changed, is
-therefore never served without its new limiter or pool, and the routes of the
-previous configuration keep theirs until the swap. The upstream pools are built
-before the swap, bounded by 10 seconds (the time service discovery lookups may
-take). If that runs out, no new pool is installed: the new routes still go
-live, the previous pools stay, and a route that names a new upstream fails with
-"Upstream pool not found" until the next reload.
+A route added by a reload, or whose rate limit, upstream, error pages, API
+schema or static files it changed, is therefore never served without its new
+limiter, pool or components, and the routes of the previous configuration keep
+theirs until the swap. The upstream pools are built before the swap, bounded by
+10 seconds (the time service discovery lookups may take). If that runs out, no
+new pool is installed: the new routes still go live, the previous pools stay,
+and a route that names a new upstream fails with "Upstream pool not found" until
+the next reload.
+
+The components of a route that the new configuration still lists are replaced in
+the first step, so a route that no longer has a component of a kind (its
+`api-schema` was taken out, or it is now served by a handler instead of static
+files) loses that component there. Only the components of a route the new
+configuration drops stay until the swap.
 
 #### Requests that arrive during a reload
 

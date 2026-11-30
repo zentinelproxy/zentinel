@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -690,27 +690,28 @@ impl ZentinelProxy {
                         );
                     }
 
+                    // Everything the new routes refer to goes in before them, and
+                    // what the new configuration no longer lists comes out after
+                    // them: a route the reload added, or whose error pages,
+                    // schema, static files, limit, health check or upstream it
+                    // changed, is never served without them, and a route of the
+                    // previous configuration keeps what it uses until the swap.
+                    // That holds for the route components, the rate limiters,
+                    // the health checks, the upstream pools, the geo filters and
+                    // the agents. The one exception is a route the new
+                    // configuration still lists that no longer has a component
+                    // of a kind (its `api-schema` was taken out, or a handler
+                    // now serves it instead of static files): it loses that
+                    // component before the swap (`RouteComponents::reconcile`).
+                    //
                     // Each route's error pages, API schema validator and
                     // static file server, rebuilt before its routes go live.
                     // They were built once at startup, so a route added by a
                     // reload had none and a changed one kept its old ones
-                    // (#572).
-                    let changes = route_components.reconcile(&new_config).await;
-                    info!(
-                        added = changes.added,
-                        replaced = changes.replaced,
-                        removed = changes.removed,
-                        unchanged = changes.unchanged,
-                        "Route components reloaded"
-                    );
+                    // (#572). The ones of a route the new configuration drops
+                    // stay until those routes are gone.
+                    let mut component_changes = route_components.reconcile(&new_config).await;
 
-                    // Everything the new routes refer to goes in before them, and
-                    // what the new configuration no longer lists comes out after
-                    // them: a route the reload added, or whose limit, health
-                    // check or upstream it changed, is never served without them,
-                    // and a route of the previous configuration keeps what it
-                    // uses until the swap.
-                    //
                     // Rate limiters were built once at startup, so a changed,
                     // added or removed limit (route filter or policy, `global`,
                     // `default-rps`) only took effect after a restart. Unchanged
@@ -776,6 +777,18 @@ impl ZentinelProxy {
                     if removed > 0 {
                         info!(removed, "Agents removed");
                     }
+
+                    // Only now, with the routes that used them gone, drop the
+                    // error pages, API schema validators and static file
+                    // servers of the routes the new configuration dropped.
+                    component_changes.removed = route_components.remove_unlisted(&new_config).await;
+                    info!(
+                        added = component_changes.added,
+                        replaced = component_changes.replaced,
+                        removed = component_changes.removed,
+                        unchanged = component_changes.unchanged,
+                        "Route components reloaded"
+                    );
 
                     // Only now, with the routes that named them gone, drop the geo
                     // filters the new configuration dropped.
@@ -1278,7 +1291,9 @@ pub(crate) struct RouteComponents {
     settings: Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>>,
 }
 
-/// What [`RouteComponents::reconcile`] did, counted per route.
+/// What [`RouteComponents::reconcile`] did, counted per route. `reconcile`
+/// returns this with `removed` at zero; the reload handler fills in `removed`
+/// from [`RouteComponents::remove_unlisted`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RouteComponentChanges {
     pub(crate) added: usize,
@@ -1305,10 +1320,20 @@ impl RouteComponents {
         }
     }
 
-    /// Rebuild every route's components from `config`, replacing the old
-    /// ones. Counted by the settings that build them (`service-type`,
-    /// `error-pages`, `api-schema`, `static-files`); components hold no
-    /// state, so unchanged routes are rebuilt all the same.
+    /// Build the components of every route in `config` and put them in place of
+    /// those the routes had: a route whose new settings give it no component
+    /// of a kind (an `api-schema` taken out, a static route now served by a
+    /// handler) loses its old one. The components of routes `config` does not
+    /// list stay, because the routes of the previous configuration may still
+    /// be serving. Take them out with [`Self::remove_unlisted`] once the new
+    /// routes are live.
+    ///
+    /// Run this before the new routes go live, so a route the reload added, or
+    /// whose settings it changed, is never served without its new components.
+    /// Counted by the settings that build them (`service-type`, `error-pages`,
+    /// `api-schema`, `static-files`); components hold no state, so unchanged
+    /// routes are rebuilt all the same. The returned counts have `removed` at
+    /// zero.
     pub(crate) async fn reconcile(&self, config: &Config) -> RouteComponentChanges {
         let current = Self::settings(config);
         let mut changes = RouteComponentChanges::default();
@@ -1324,21 +1349,85 @@ impl RouteComponents {
                     Some(_) => changes.replaced += 1,
                 }
             }
-            changes.removed = previous
-                .keys()
-                .filter(|id| !current.contains_key(*id))
-                .count();
         }
 
+        let listed = Self::listed(config);
         let (error_handlers, validators, static_servers) = Self::build(config);
-        self.error_handlers.replace(error_handlers).await;
-        self.validators.replace(validators).await;
-        self.static_servers.replace(static_servers).await;
-        *self
+        Self::install(&self.error_handlers, &listed, error_handlers).await;
+        Self::install(&self.validators, &listed, validators).await;
+        Self::install(&self.static_servers, &listed, static_servers).await;
+        // Routes `config` does not list keep their record until
+        // `remove_unlisted`, as they keep their components.
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(current);
+        changes
+    }
+
+    /// Remove the components of the routes `config` no longer lists. Returns
+    /// how many routes that was.
+    ///
+    /// Run this once the new routes are live, with the routes that used the
+    /// components gone.
+    pub(crate) async fn remove_unlisted(&self, config: &Config) -> usize {
+        let listed = Self::listed(config);
+        Self::retain_listed(&self.error_handlers, &listed).await;
+        Self::retain_listed(&self.validators, &listed).await;
+        Self::retain_listed(&self.static_servers, &listed).await;
+        let mut recorded = self
             .settings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = current;
-        changes
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = recorded.len();
+        recorded.retain(|id, _| listed.contains(id.as_str()));
+        before - recorded.len()
+    }
+
+    /// The ids of the routes in `config`.
+    fn listed(config: &Config) -> HashSet<&str> {
+        config
+            .routes
+            .iter()
+            .map(|route| route.id.as_str())
+            .collect()
+    }
+
+    /// Give each listed route exactly the component built for it in `built`,
+    /// in one step, so a request never finds a listed route's component
+    /// missing while it is replaced. Components of routes that are not listed
+    /// are left alone. The old components are dropped after the lock is
+    /// released: a static file server can hold a large cache.
+    async fn install<T>(
+        registry: &Registry<T>,
+        listed: &HashSet<&str>,
+        built: HashMap<String, Arc<T>>,
+    ) {
+        let replaced: Vec<Arc<T>> = registry
+            .with_write(|items| {
+                let replaced = items
+                    .extract_if(|id, _| listed.contains(id.as_str()))
+                    .map(|(_, item)| item)
+                    .collect();
+                items.extend(built);
+                replaced
+            })
+            .await;
+        drop(replaced);
+    }
+
+    /// Drop the components of the routes that are not listed, after the lock
+    /// is released.
+    async fn retain_listed<T>(registry: &Registry<T>, listed: &HashSet<&str>) {
+        let removed: Vec<Arc<T>> = registry
+            .with_write(|items| {
+                items
+                    .extract_if(|id, _| !listed.contains(id.as_str()))
+                    .map(|(_, item)| item)
+                    .collect()
+            })
+            .await;
+        drop(removed);
     }
 
     /// Per route, the settings its components are built from.
@@ -2573,8 +2662,9 @@ mod reload_rollback_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(h.components.error_handlers.contains("s").await);
+        // The removed route's components go once the routes are swapped.
         assert!(
-            !h.components.error_handlers.contains("a").await,
+            within_5s(async || !h.components.error_handlers.contains("a").await).await,
             "the removed route kept its error handler"
         );
     }
@@ -3157,6 +3247,262 @@ mod reload_rollback_tests {
             "the removed upstream up-a kept its pool or health check after the swap"
         );
         assert_eq!(h.routed("/b").as_deref(), Some("b"));
+    }
+
+    /// How a route is served in [`kdl_components`].
+    enum Served<'a> {
+        /// The built-in status handler: an error handler, nothing else.
+        Status,
+        /// Static files from this directory.
+        Static(&'a std::path::Path),
+        /// An upstream, with a request schema to check requests against.
+        Api,
+    }
+
+    /// Routes `(id, how served)` on the path prefix `/<id>`, and the
+    /// upstream the API routes use.
+    fn kdl_components(routes: &[(&str, Served)]) -> String {
+        let routes: String = routes
+            .iter()
+            .map(|(id, served)| {
+                let target = match served {
+                    Served::Status => r#"builtin-handler "status""#.to_string(),
+                    Served::Static(root) => {
+                        format!(r#"static-files {{ root "{}" }}"#, root.display())
+                    }
+                    Served::Api => r#"upstream "backend"
+                        api-schema {
+                            validate-requests #true
+                            request-schema {
+                                type "object"
+                                required "name"
+                            }
+                        }"#
+                    .to_string(),
+                };
+                format!(
+                    r#"route "{id}" {{
+                        matches {{ path-prefix "/{id}" }}
+                        {target}
+                    }}
+                    "#
+                )
+            })
+            .collect();
+        format!(
+            r#"
+            schema-version "1.0"
+            system {{ worker-threads 0 }}
+            listeners {{
+                listener "http" {{ address "127.0.0.1:19291" protocol "http" }}
+            }}
+            routes {{ {routes} }}
+            upstreams {{
+                upstream "backend" {{ target "127.0.0.1:9" }}
+            }}
+            "#
+        )
+    }
+
+    /// The reload handler rebuilt each route's error handler, schema
+    /// validator and static file server before the swap, and dropped those of
+    /// the routes the new configuration no longer lists with them. From then
+    /// until the swap, a request the previous matcher sent to such a route
+    /// found none of its components: no error pages, no schema validator, no
+    /// static file server. The previous routes keep theirs until the swap, as
+    /// they keep their limiters and pools.
+    ///
+    /// A route the new configuration still lists, but without a component it
+    /// had (a static route that is now served by a handler), loses that
+    /// component before the swap, as it always did: its new settings apply
+    /// from the moment they are ready.
+    ///
+    /// The handler cannot swap while this test holds a read lock on the
+    /// route matcher, so whatever the test sees under that lock was done
+    /// before the swap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // `multi_thread`: the parked handler blocks its worker thread in
+    // `RwLock::write`, and the test needs another one to go on.
+    // The lock is held across awaits on purpose: it is what parks the
+    // handler at the swap. Nothing else locks the matcher meanwhile.
+    #[allow(clippy::await_holding_lock)]
+    async fn route_components_of_a_removed_route_stay_until_the_routes_swap() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let files = tempfile::tempdir().expect("tempdir");
+        let other_files = tempfile::tempdir().expect("tempdir");
+        let h = Harness::start_with(
+            true,
+            &kdl_components(&[
+                ("kept", Served::Status),
+                ("removed-static", Served::Static(files.path())),
+                ("removed-api", Served::Api),
+                ("now-a-handler", Served::Static(files.path())),
+                ("moved", Served::Static(files.path())),
+            ]),
+        )
+        .await;
+        let components = &h.components;
+        assert!(components.static_servers.contains("removed-static").await);
+        assert!(components.validators.contains("removed-api").await);
+        assert!(components.static_servers.contains("now-a-handler").await);
+        let moved_before = components
+            .static_servers
+            .get("moved")
+            .await
+            .expect("the route has a static file server");
+
+        let at_the_swap = h.hold_the_swap();
+        h.write(&kdl_components(&[
+            ("kept", Served::Status),
+            ("now-a-handler", Served::Status),
+            ("moved", Served::Static(other_files.path())),
+            ("added", Served::Static(files.path())),
+        ]));
+        h.manager
+            .reload(ReloadTrigger::Manual)
+            .await
+            .expect("the reload applies");
+        assert!(
+            h.parked_at_the_swap().await,
+            "the reload handler never reached the route swap"
+        );
+
+        // What the new routes use is in place.
+        assert!(
+            components.static_servers.contains("added").await
+                && components.error_handlers.contains("added").await,
+            "route `added` had no components when the route matcher was swapped"
+        );
+        let moved_now = components
+            .static_servers
+            .get("moved")
+            .await
+            .expect("the route has a static file server");
+        assert!(
+            !Arc::ptr_eq(&moved_before, &moved_now),
+            "route `moved` kept its old static file server when the route matcher \
+             was swapped"
+        );
+        assert!(
+            !components.static_servers.contains("now-a-handler").await
+                && components.error_handlers.contains("now-a-handler").await,
+            "the static file server of route `now-a-handler`, which the new \
+             configuration serves by a handler, was still in place"
+        );
+
+        // What only the previous routes use is not removed yet.
+        assert!(
+            components.static_servers.contains("removed-static").await
+                && components.error_handlers.contains("removed-static").await,
+            "the components of route `removed-static` were removed before the route \
+             matcher was swapped, while the previous routes still serve it"
+        );
+        assert!(
+            components.validators.contains("removed-api").await
+                && components.error_handlers.contains("removed-api").await,
+            "the components of route `removed-api` were removed before the route \
+             matcher was swapped, while the previous routes still serve it"
+        );
+
+        drop(at_the_swap);
+        assert!(
+            within_5s(async || {
+                for id in ["removed-static", "removed-api"] {
+                    if components.error_handlers.contains(id).await
+                        || components.static_servers.contains(id).await
+                        || components.validators.contains(id).await
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await,
+            "the components of the removed routes were not removed after the swap"
+        );
+        assert_eq!(h.routed("/added").as_deref(), Some("added"));
+        assert!(components.error_handlers.contains("kept").await);
+        assert!(components.static_servers.contains("added").await);
+    }
+
+    /// The counts of a reload of route components are the same as when it was
+    /// one step: what the new configuration adds, replaces and leaves as it
+    /// is comes from `reconcile`, what it drops from `remove_unlisted`, and
+    /// the record of each route's settings follows both. A route dropped and
+    /// listed again later is added again.
+    #[tokio::test]
+    async fn route_component_counts_follow_a_reload_made_in_two_steps() {
+        let files = tempfile::tempdir().expect("tempdir");
+        let other_files = tempfile::tempdir().expect("tempdir");
+        let before = Config::from_kdl(&kdl_components(&[
+            ("kept", Served::Status),
+            ("same", Served::Static(files.path())),
+            ("changed", Served::Static(files.path())),
+            ("dropped", Served::Api),
+        ]))
+        .expect("the first config parses");
+        let after = Config::from_kdl(&kdl_components(&[
+            ("kept", Served::Status),
+            ("same", Served::Static(files.path())),
+            ("changed", Served::Static(other_files.path())),
+            ("new", Served::Api),
+        ]))
+        .expect("the second config parses");
+        let components = RouteComponents::from_config(&before);
+
+        let changes = components.reconcile(&after).await;
+        assert_eq!(
+            changes,
+            RouteComponentChanges {
+                added: 1,
+                replaced: 1,
+                removed: 0,
+                unchanged: 2,
+            }
+        );
+        assert!(
+            components.validators.contains("dropped").await
+                && components.error_handlers.contains("dropped").await,
+            "`reconcile` removed the components of a route the new configuration drops"
+        );
+        assert!(components.validators.contains("new").await);
+
+        assert_eq!(components.remove_unlisted(&after).await, 1);
+        assert!(!components.validators.contains("dropped").await);
+        assert!(!components.error_handlers.contains("dropped").await);
+        let mut routes = components.error_handlers.keys().await;
+        routes.sort();
+        assert_eq!(routes, ["changed", "kept", "new", "same"]);
+        assert_eq!(components.static_servers.len().await, 2);
+        assert_eq!(components.validators.len().await, 1);
+
+        // Nothing is left of the record of the dropped route, and nothing is
+        // counted twice.
+        assert_eq!(
+            components.reconcile(&after).await,
+            RouteComponentChanges {
+                added: 0,
+                replaced: 0,
+                removed: 0,
+                unchanged: 4,
+            }
+        );
+        assert_eq!(components.remove_unlisted(&after).await, 0);
+
+        // Back to the first configuration: `dropped` is added again, and `new`
+        // is dropped.
+        assert_eq!(
+            components.reconcile(&before).await,
+            RouteComponentChanges {
+                added: 1,
+                replaced: 1,
+                removed: 0,
+                unchanged: 2,
+            }
+        );
+        assert_eq!(components.remove_unlisted(&before).await, 1);
+        assert!(components.validators.contains("dropped").await);
+        assert!(!components.validators.contains("new").await);
     }
 
     /// A rollback puts the previous configuration's upstream pool and health
