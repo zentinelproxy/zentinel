@@ -601,6 +601,24 @@ impl AgentManager {
         most_conservative_body_mode(&modes)
     }
 
+    /// How the response body is sent to the route's agents: the
+    /// `response-body-mode`s of those that subscribe to it, combined by
+    /// `most_conservative_body_mode` as on the request side. Agents that are
+    /// not loaded have no say (their call fails on dispatch, by their
+    /// filter's failure mode).
+    pub async fn response_body_mode(&self, route_agents: &[FilterAgent]) -> BodyStreamingMode {
+        let modes: Vec<BodyStreamingMode> = self
+            .resolve_agents(route_agents, Some(EventType::ResponseBodyChunk))
+            .await
+            .iter()
+            .filter_map(|resolved| match resolved {
+                Resolved::Loaded(_, agent) => Some(agent.response_body_mode()),
+                Resolved::NotLoaded(_) => None,
+            })
+            .collect();
+        most_conservative_body_mode(&modes)
+    }
+
     /// Process request headers through agents.
     ///
     /// # Arguments
@@ -1103,16 +1121,19 @@ impl AgentManager {
             // The call's `timeout-ms` covers the wait for a free call slot
             // as well as the call, so a busy agent cannot hold requests (and
             // what they buffered for it) for longer than that (#821). A
-            // request body chunk sent in `stream` or `hybrid` mode is also
-            // held to the agent's `chunk-timeout-ms`, which can only shorten
-            // it.
+            // request or response body chunk sent in `stream` or `hybrid`
+            // mode is also held to the agent's `chunk-timeout-ms`, which can
+            // only shorten it.
             let mut timeout_ms = filter.effective_timeout_ms(agent.timeout_ms());
-            if event_type == EventType::RequestBodyChunk
-                && matches!(
-                    agent.request_body_mode(),
-                    BodyStreamingMode::Stream | BodyStreamingMode::Hybrid { .. }
-                )
-            {
+            let body_mode = match event_type {
+                EventType::RequestBodyChunk => Some(agent.request_body_mode()),
+                EventType::ResponseBodyChunk => Some(agent.response_body_mode()),
+                _ => None,
+            };
+            if matches!(
+                body_mode,
+                Some(BodyStreamingMode::Stream | BodyStreamingMode::Hybrid { .. })
+            ) {
                 timeout_ms = timeout_ms.min(agent.chunk_timeout_ms());
             }
             let timeout_duration = Duration::from_millis(timeout_ms);
@@ -3133,6 +3154,60 @@ mod tests {
             None,
             "the agent answered within timeout-ms"
         );
+        assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
+    }
+
+    /// A response body chunk call in `response-body-mode "<mode>"` with
+    /// `chunk-timeout-ms 200`, to an agent answering after 1.5 s: the
+    /// route's resolved mode, the decision and how long it took (#835).
+    async fn response_chunk_call_in_mode(
+        mode: &str,
+    ) -> (BodyStreamingMode, AgentDecision, Duration) {
+        let (manager, _dir) = manager_with_slow_agent_settings(
+            Duration::from_millis(1500),
+            10_000,
+            r#""response_body""#,
+            &format!("response-body-mode \"{mode}\"\nchunk-timeout-ms 200"),
+        )
+        .await;
+        let filters = [FilterAgent {
+            id: "slow".to_string(),
+            failure_mode: FailureMode::Closed,
+            timeout_ms: None,
+        }];
+        let resolved = manager.response_body_mode(&filters).await;
+        let start = Instant::now();
+        let decision = manager
+            .process_response_body_streaming(
+                &call_context(),
+                b"body",
+                true,
+                0,
+                4,
+                Some(4),
+                &filters,
+            )
+            .await
+            .expect("decision");
+        (resolved, decision, start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn chunk_timeout_limits_a_streamed_response_body_chunk() {
+        let (mode, decision, elapsed) = response_chunk_call_in_mode("stream").await;
+        assert_eq!(mode, BodyStreamingMode::Stream);
+        assert_eq!(status_of(&decision), Some(504));
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "the chunk call took {elapsed:?}, longer than chunk-timeout-ms 200 allows"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_timeout_does_not_apply_to_a_buffered_response_body() {
+        let (mode, decision, elapsed) = response_chunk_call_in_mode("buffer").await;
+        assert_eq!(mode, BodyStreamingMode::Buffer);
+        assert_eq!(status_of(&decision), None);
         assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
     }
 

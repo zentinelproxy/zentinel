@@ -587,7 +587,8 @@ pub struct RequestContext {
     /// The body agents' `body-agent-time-ms` was spent and their filters
     /// fail open: the rest of the body goes on without them.
     pub(crate) request_body_agent_time_spent: bool,
-    /// Body streaming mode for response body inspection
+    /// How the response body goes to the route's agents: their
+    /// `response-body-mode`s, combined as on the request side (#835).
     pub(crate) response_body_streaming_mode: BodyStreamingMode,
     /// Current chunk index for response body streaming
     pub(crate) response_body_chunk_index: u32,
@@ -740,6 +741,11 @@ pub struct RequestContext {
     pub(crate) response_agent_body_limit: usize,
     /// Whether response body has been fully received by agent
     pub(crate) response_agent_body_complete: bool,
+    /// The next `chunk_index` of a response body streamed to the agents.
+    pub(crate) response_agent_chunk_index: u32,
+    /// How much of the response body has been sent to the agents so far,
+    /// in `stream` and `hybrid` mode.
+    pub(crate) response_agent_bytes_sent: usize,
 }
 
 /// Pending shadow request information stored in context for deferred execution
@@ -895,6 +901,8 @@ impl RequestContext {
             response_agent_body_buffer: Vec::new(),
             response_agent_body_limit: usize::MAX,
             response_agent_body_complete: false,
+            response_agent_chunk_index: 0,
+            response_agent_bytes_sent: 0,
             in_flight: Vec::new(),
         }
     }

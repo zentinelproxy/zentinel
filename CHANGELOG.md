@@ -121,6 +121,19 @@ for details.
   name are initialised again on the client's next request, and the client gets
   a new token. During a rolling upgrade, instances on the previous version
   likewise re-initialise for tokens the new version issued.
+- **`response-body-mode` applies (#835).** An agent's `response-body-mode
+  "stream"` or `"hybrid"` was read and ignored (since #844 it was reported as
+  such): response bodies always went to agents buffered. Now, on a route whose
+  response-body agents all ask for it, each chunk is sent as a
+  `ResponseBodyChunk` as it is read from the upstream and reaches the client
+  once the agents have answered it, instead of the whole body being withheld
+  until the end. Agents that kept such a line expecting one buffered chunk now
+  get many (`chunk_index` counting up, `is_last` on the final one), and
+  `chunk-timeout-ms` now limits each of their response chunk calls. A block on
+  a chunk after the response header went out aborts the response there, so
+  the chunks allowed before it may have reached the client. A route that
+  mixes a `buffer` agent with `stream` ones keeps buffering for all of them.
+  The setting is no longer reported as ignored.
 
 ### Fixed
 - MCP routes that front several servers (#877, #878, #879): the gateway sends
@@ -138,6 +151,18 @@ for details.
   requires.
 
 ### Added
+- Agent `response-body-mode "stream"` and `"hybrid"` / `"hybrid:<bytes>"`
+  (#835): response bodies sent to agents chunk by chunk, each chunk forwarded
+  to the client once the agents have decided on it, so the proxy holds no more
+  of the body than the chunk at hand. An agent can drop a chunk or replace it
+  with data of any length (the client's response carries no `Content-Length`
+  when agents see its body); a replacement that is not valid base64 follows
+  the filter's `failure-mode`. A block, redirect or challenge on a chunk
+  answers with the block response while the response header is unsent, and
+  otherwise aborts the response, leaving the chunked body without its last
+  chunk. A failed or timed-out chunk call follows the filter's `failure-mode`.
+  When a route's agents disagree, `buffer` wins over `hybrid` over `stream`,
+  as for request bodies.
 - MCP routes that front several servers (#795): the gateway answers
   `server/discover` and `ping`, and answers `initialize` with the client's own
   revision when it accepts it (it answered `2026-07-28` to every client) and
