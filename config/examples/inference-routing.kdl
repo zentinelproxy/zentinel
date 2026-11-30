@@ -239,7 +239,6 @@ routes {
             triggers {
                 on-health-failure #true
                 on-budget-exhausted #true
-                on-latency-threshold-ms 5000
                 on-error-codes 502 503 504 429
             }
 

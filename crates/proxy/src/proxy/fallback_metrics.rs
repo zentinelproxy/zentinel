@@ -137,7 +137,6 @@ impl FallbackMetrics {
         match reason {
             FallbackReason::HealthCheckFailed => "health_check_failed",
             FallbackReason::BudgetExhausted => "budget_exhausted",
-            FallbackReason::LatencyThreshold { .. } => "latency_threshold",
             FallbackReason::ErrorCode(_) => "error_code",
             FallbackReason::ConnectionError(_) => "connection_error",
         }
@@ -157,13 +156,6 @@ mod tests {
         assert_eq!(
             FallbackMetrics::reason_label(&FallbackReason::BudgetExhausted),
             "budget_exhausted"
-        );
-        assert_eq!(
-            FallbackMetrics::reason_label(&FallbackReason::LatencyThreshold {
-                observed_ms: 5000,
-                threshold_ms: 3000
-            }),
-            "latency_threshold"
         );
         assert_eq!(
             FallbackMetrics::reason_label(&FallbackReason::ErrorCode(503)),

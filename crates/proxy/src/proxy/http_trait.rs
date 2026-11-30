@@ -33,7 +33,7 @@ use crate::routing::RequestInfo;
 use zentinel_agent_protocol::RequestCompleteEvent;
 
 use super::context::{AgentBlock, RequestContext};
-use super::fallback::FallbackEvaluator;
+use super::fallback::{FallbackDecision, FallbackEvaluator, PendingFallback};
 use super::fallback_metrics::get_fallback_metrics;
 use super::handlers;
 use super::listener_addr::listener_for_addr;
@@ -475,12 +475,37 @@ impl ProxyHttp for ZentinelProxy {
     ///
     /// Deliberately returns `false` on the final attempt: three failed tries
     /// should end with the upstream's 503, not a generic gateway error.
+    ///
+    /// A status the route's `fallback` lists in `on-error-codes` sends the
+    /// request to the next fallback upstream instead, ahead of the
+    /// `retry-policy`.
     fn should_retry_response(
         &self,
         session: &Session,
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> bool {
+        // `on-error-codes`. The operator names the statuses that mean the
+        // upstream did not serve the request (a 503, a 429), so the method is
+        // not looked at; the body must be replayable and `max-attempts` not
+        // used up. Nothing of this response has reached the client.
+        let status = resp.status.as_u16();
+        if self.arm_fallback(session, ctx, |evaluator, upstream, model| {
+            evaluator.should_fallback_after_response(upstream, status, model)
+        }) {
+            // Counted once, as `logging` would have counted this answer had
+            // it been the last: the request ends on another upstream.
+            report_attempt_result(ctx, (1..500).contains(&status));
+            info!(
+                correlation_id = %ctx.trace_id,
+                upstream = ctx.upstream.as_deref().unwrap_or("unknown"),
+                status = status,
+                attempt = ctx.request_attempts,
+                "Upstream answered with a status the route's fallback catches; retrying on the fallback"
+            );
+            return true;
+        }
+
         let Some(route) = ctx.route_config() else {
             return false;
         };
@@ -529,7 +554,7 @@ impl ProxyHttp for ZentinelProxy {
 
     fn fail_to_connect(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         peer: &HttpPeer,
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
@@ -582,6 +607,29 @@ impl ProxyHttp for ZentinelProxy {
                 peer_address = %peer.address(),
                 error = %e,
                 "Failed to connect to upstream address; retrying on another address of the target"
+            );
+            return e;
+        }
+
+        // The route's fallback (`on-connection-error`, on by default): the
+        // request goes to its next fallback upstream. Nothing was sent on
+        // this attempt, so any method may be, as long as the body can be
+        // replayed.
+        let kind = e.etype().as_str();
+        if self.arm_fallback(session, ctx, |evaluator, upstream, model| {
+            evaluator.should_fallback_on_connection_error(upstream, kind, model)
+        }) {
+            // The target's failure is counted here, once: the request ends on
+            // another upstream, whose result `logging` reports.
+            report_attempt_result(ctx, false);
+            e.set_retry(true);
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                upstream = ctx.upstream.as_deref().unwrap_or("unknown"),
+                peer_address = %peer.address(),
+                error = %e,
+                "Failed to connect to upstream peer; retrying on the route's fallback"
             );
             return e;
         }
@@ -1011,6 +1059,14 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
+        // The fallback upstream a retry is on, if the request has fallen back:
+        // what follows sets the route's own upstream again.
+        let fallen_back_to = if ctx.used_fallback() {
+            ctx.upstream.clone()
+        } else {
+            None
+        };
+
         // === Model-based routing (for inference routes) ===
         // Check if model routing is configured and select upstream based on model
         let mut model_routing_applied = false;
@@ -1113,13 +1169,40 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
-        // === Fallback routing evaluation (pre-request) ===
-        // Check if fallback should be triggered due to health or budget conditions
-        if let Some(ref fallback_config) = route_match.config.fallback {
-            let upstream_name = ctx.upstream.as_ref().unwrap();
+        // === Fallback routing ===
+        if let Some(pending) = ctx.pending_fallback.take() {
+            // The attempt before this one failed in a way the route's
+            // fallback catches (`fail_to_connect`, `error_while_proxy`,
+            // `should_retry_response` decided it): this attempt goes to the
+            // next fallback upstream.
+            ctx.upstream = Some(pending.from_upstream.clone());
+            // A body rewritten for an earlier fallback is not this one's.
+            ctx.fallback_request_body = None;
+            // The body as the client sent it: still held when no attempt
+            // forwarded it, else in the retry buffer that replays it.
+            let body = ctx
+                .validated_request_body
+                .clone()
+                .or_else(|| session.as_ref().get_retry_buffer());
+            apply_fallback(
+                ctx,
+                route_match.route_id.as_str(),
+                &pending.from_upstream,
+                pending.decision,
+                &req_header.headers,
+                body,
+            );
+        } else if let Some(current) = fallen_back_to {
+            // A retry after the request fell back stays on that fallback
+            // (another address of its target, a `retry-policy` retry): the
+            // upstream it fell back from has already failed it.
+            ctx.upstream = Some(current);
+        } else if let Some(ref fallback_config) = route_match.config.fallback {
+            // Pre-request triggers: the primary's health, the token budget.
+            let upstream_name = ctx.upstream.clone().unwrap_or_default();
 
             // Check if primary upstream is healthy
-            let is_healthy = if let Some(pool) = self.upstream_pools.get(upstream_name).await {
+            let is_healthy = if let Some(pool) = self.upstream_pools.get(&upstream_name).await {
                 pool.has_healthy_targets().await
             } else {
                 false // Pool not found, treat as unhealthy
@@ -1128,97 +1211,33 @@ impl ProxyHttp for ZentinelProxy {
             // Check if budget is exhausted (for inference routes)
             let is_budget_exhausted = ctx.inference_budget_exhausted;
 
-            // The model the request names, for the model mapping: as the
-            // token limits read it, else the `x-model` / `x-model-id`
-            // header, else the body's `model` (read in `request_filter`
-            // wherever a fallback maps models).
-            let current_model = ctx
-                .inference_model
-                .clone()
-                .or_else(|| model_routing::extract_model_from_headers(&req_header.headers))
-                .or_else(|| ctx.inference_body_model.clone());
-            let current_model = current_model.as_deref();
+            let current_model = fallback_model(ctx, &req_header.headers);
             // A body rewritten for an earlier attempt's fallback is not this
             // attempt's.
             ctx.fallback_request_body = None;
 
-            // Create fallback evaluator
-            let evaluator = FallbackEvaluator::new(
+            // Evaluate pre-request fallback conditions
+            let decision = FallbackEvaluator::new(
                 fallback_config,
                 ctx.tried_upstreams(),
                 ctx.fallback_attempt,
-            );
-
-            // Evaluate pre-request fallback conditions
-            if let Some(decision) = evaluator.should_fallback_before_request(
-                upstream_name,
+            )
+            .should_fallback_before_request(
+                &upstream_name,
                 is_healthy,
                 is_budget_exhausted,
-                current_model,
-            ) {
-                info!(
-                    correlation_id = %ctx.trace_id,
-                    route_id = %route_match.route_id,
-                    from_upstream = %upstream_name,
-                    to_upstream = %decision.next_upstream,
-                    reason = %decision.reason,
-                    fallback_attempt = ctx.fallback_attempt + 1,
-                    "Triggering fallback routing"
+                current_model.as_deref(),
+            );
+            if let Some(decision) = decision {
+                let body = ctx.validated_request_body.clone();
+                apply_fallback(
+                    ctx,
+                    route_match.route_id.as_str(),
+                    &upstream_name,
+                    decision,
+                    &req_header.headers,
+                    body,
                 );
-
-                // Record fallback metrics
-                if let Some(metrics) = get_fallback_metrics() {
-                    metrics.record_fallback_attempt(
-                        route_match.route_id.as_str(),
-                        upstream_name,
-                        &decision.next_upstream,
-                        &decision.reason,
-                    );
-                }
-
-                // Record fallback in context
-                ctx.record_fallback(decision.reason, &decision.next_upstream);
-
-                // Apply model mapping if present
-                if let Some((original, mapped)) = decision.model_mapping {
-                    // Record model mapping metrics
-                    if let Some(metrics) = get_fallback_metrics() {
-                        metrics.record_model_mapping(
-                            route_match.route_id.as_str(),
-                            &original,
-                            &mapped,
-                        );
-                    }
-
-                    // Send the fallback the mapped model: rewrite the
-                    // `model` of the body read in `request_filter`. A body
-                    // with a Content-Encoding is not decoded, so not
-                    // rewritten.
-                    if !has_content_encoding(&req_header.headers) {
-                        if let Some(body) = ctx.validated_request_body.as_deref() {
-                            ctx.fallback_request_body =
-                                super::fallback::rewrite_body_model(body, &original, &mapped)
-                                    .map(Bytes::from);
-                        }
-                    }
-                    if ctx.fallback_request_body.is_none() {
-                        debug!(
-                            correlation_id = %ctx.trace_id,
-                            original_model = %original,
-                            mapped_model = %mapped,
-                            "Model mapping not applied to the request body \
-                             (not read, encoded, or no top-level model naming it)"
-                        );
-                    }
-
-                    ctx.record_model_mapping(original, mapped);
-                    trace!(
-                        correlation_id = %ctx.trace_id,
-                        original_model = ?ctx.model_mapping_applied().map(|m| &m.0),
-                        mapped_model = ?ctx.model_mapping_applied().map(|m| &m.1),
-                        "Applied model mapping for fallback"
-                    );
-                }
             }
         }
 
@@ -4383,7 +4402,11 @@ impl ProxyHttp for ZentinelProxy {
         client_reused: bool,
     ) -> Box<Error> {
         let error_type = e.etype().clone();
-        let upstream_id = ctx.upstream.as_deref().unwrap_or("unknown");
+        // Owned: a fallback decided below takes `ctx` mutably.
+        let upstream_id = ctx
+            .upstream
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
 
         // Classify error for retry decisions
         let is_retryable = matches!(
@@ -4470,6 +4493,7 @@ impl ProxyHttp for ZentinelProxy {
         //   included, and whatever the method. It counts the attempt that
         //   just failed, as it does for a retryable status code; a request
         //   that has made `max-attempts` attempts is not sent again.
+        let mut replay_refused = false;
         if enhanced_error.retry == RetryType::Decided(true) {
             let retry_policy = ctx
                 .route_config()
@@ -4485,6 +4509,7 @@ impl ProxyHttp for ZentinelProxy {
                 max_attempts: retry_policy.map(|policy| policy.max_attempts),
             }
             .refusal();
+            replay_refused = refusal.is_some();
             match refusal {
                 Some(refusal) => {
                     enhanced_error.set_retry(false);
@@ -4541,10 +4566,56 @@ impl ProxyHttp for ZentinelProxy {
         let replaced_unprocessed_first_attempt = ctx.request_attempts <= 1
             && enhanced_error.retry == RetryType::Decided(true)
             && upstream_did_not_process(origin, &error_type);
+
+        // The route's fallback (`on-connection-error`, on by default) takes
+        // the request when its connection to the upstream failed before any
+        // of the response reached the client. The upstream may have acted on
+        // the request, so it is sent again on the rules of a retry decided
+        // here: a method that is not idempotent only where the route's
+        // `retry-policy` sets `retry-non-idempotent`, a body only when it fit
+        // the retry buffer, and within `max-attempts`. The retry goes to the
+        // fallback instead of this upstream.
+        if is_upstream_error(&enhanced_error)
+            && is_connection_error(&error_type)
+            && !replay_refused
+            && !replaced_unprocessed_first_attempt
+            && !ctx.response_blocked
+            && !ctx.request_refused_by_agent
+            && session.response_written().is_none()
+        {
+            let method = session.req_header().method.as_str();
+            let method_replayable = is_idempotent_method(method)
+                || ctx
+                    .route_config()
+                    .and_then(|route| route.retry_policy.as_ref())
+                    .is_some_and(|policy| policy.retry_non_idempotent);
+            let kind = error_type.as_str();
+            if !method_replayable {
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    upstream = %upstream_id,
+                    method = method,
+                    "Not falling back: a non-idempotent request may have reached the upstream"
+                );
+            } else if self.arm_fallback(session, ctx, |evaluator, upstream, model| {
+                evaluator.should_fallback_on_connection_error(upstream, kind, model)
+            }) {
+                enhanced_error.set_retry(true);
+                info!(
+                    correlation_id = %ctx.trace_id,
+                    upstream = %upstream_id,
+                    peer_address = %peer.address(),
+                    error_type = ?error_type,
+                    "Upstream connection failed before it answered; retrying on the route's fallback"
+                );
+            }
+        }
+
         if is_upstream_error(&enhanced_error)
             && !ctx.response_blocked
             && !ctx.request_refused_by_agent
             && !replaced_unprocessed_first_attempt
+            && !ctx.attempt_failure_reported
         {
             // Counted here, once for this attempt; `logging` leaves it out.
             ctx.attempt_failure_reported = true;
@@ -5237,6 +5308,124 @@ fn set_jsonrpc_refusal(ctx: &mut RequestContext, status: u16, code: i64, message
 /// `retry-policy` has no such limit.
 fn attempts_used_up(attempts: u32, max_attempts: Option<u32>) -> bool {
     max_attempts.is_some_and(|max| attempts >= max)
+}
+
+/// The model a request names, for a fallback's model mapping: as the token
+/// limits read it, else the `x-model` / `x-model-id` header, else the body's
+/// `model` (read in `request_filter` wherever a fallback maps models).
+fn fallback_model(ctx: &RequestContext, headers: &http::HeaderMap) -> Option<String> {
+    ctx.inference_model
+        .clone()
+        .or_else(|| model_routing::extract_model_from_headers(headers))
+        .or_else(|| ctx.inference_body_model.clone())
+}
+
+/// Send this attempt to the fallback `decision` names, from `from_upstream`:
+/// count and log it, and rewrite the model in `body` (the request body as the
+/// client sent it, when it is held) where the fallback maps models.
+fn apply_fallback(
+    ctx: &mut RequestContext,
+    route_id: &str,
+    from_upstream: &str,
+    decision: FallbackDecision,
+    headers: &http::HeaderMap,
+    body: Option<Bytes>,
+) {
+    info!(
+        correlation_id = %ctx.trace_id,
+        route_id = %route_id,
+        from_upstream = %from_upstream,
+        to_upstream = %decision.next_upstream,
+        reason = %decision.reason,
+        fallback_attempt = ctx.fallback_attempt + 1,
+        "Triggering fallback routing"
+    );
+
+    if let Some(metrics) = get_fallback_metrics() {
+        metrics.record_fallback_attempt(
+            route_id,
+            from_upstream,
+            &decision.next_upstream,
+            &decision.reason,
+        );
+    }
+
+    ctx.record_fallback(decision.reason, &decision.next_upstream);
+
+    if let Some((original, mapped)) = decision.model_mapping {
+        if let Some(metrics) = get_fallback_metrics() {
+            metrics.record_model_mapping(route_id, &original, &mapped);
+        }
+
+        // Send the fallback the mapped model: rewrite the `model` of the
+        // body. A body with a Content-Encoding is not decoded, so not
+        // rewritten.
+        if !has_content_encoding(headers) {
+            if let Some(body) = body.as_deref() {
+                ctx.fallback_request_body =
+                    super::fallback::rewrite_body_model(body, &original, &mapped).map(Bytes::from);
+            }
+        }
+        if ctx.fallback_request_body.is_none() {
+            debug!(
+                correlation_id = %ctx.trace_id,
+                original_model = %original,
+                mapped_model = %mapped,
+                "Model mapping not applied to the request body \
+                 (not read, encoded, or no top-level model naming it)"
+            );
+        }
+
+        ctx.record_model_mapping(original, mapped);
+        trace!(
+            correlation_id = %ctx.trace_id,
+            original_model = ?ctx.model_mapping_applied().map(|m| &m.0),
+            mapped_model = ?ctx.model_mapping_applied().map(|m| &m.1),
+            "Applied model mapping for fallback"
+        );
+    }
+}
+
+/// Whether an error of an attempt's connection to the upstream is one a
+/// fallback's `on-connection-error` catches: the connection could not be
+/// made, or it failed (closed, a read or write error or timeout) before the
+/// upstream answered.
+fn is_connection_error(error_type: &ErrorType) -> bool {
+    matches!(
+        error_type,
+        ErrorType::ConnectTimedout
+            | ErrorType::ConnectRefused
+            | ErrorType::ConnectNoRoute
+            | ErrorType::ConnectError
+            | ErrorType::TLSHandshakeFailure
+            | ErrorType::TLSHandshakeTimedout
+            | ErrorType::ConnectionClosed
+            | ErrorType::ReadError
+            | ErrorType::WriteError
+            | ErrorType::ReadTimedout
+            | ErrorType::WriteTimedout
+    )
+}
+
+/// Report the result of the current attempt to the circuit breaker and
+/// balancer of the target it selected, now, for an attempt the request moves
+/// on from to a fallback: `logging` reports the attempt the request ends
+/// with, on the fallback's upstream. Marks the attempt reported so that
+/// nothing reports it again.
+fn report_attempt_result(ctx: &mut RequestContext, success: bool) {
+    if ctx.attempt_failure_reported {
+        return;
+    }
+    let (Some(pool), Some(target)) = (
+        ctx.selected_pool.clone(),
+        ctx.selected_upstream_target.clone(),
+    ) else {
+        return;
+    };
+    ctx.attempt_failure_reported = true;
+    tokio::spawn(async move {
+        pool.report_result(&target, success).await;
+    });
 }
 
 /// Whether an error is the upstream's own: its connection, a timeout, a read
@@ -7660,6 +7849,89 @@ impl ZentinelProxy {
         }
 
         Ok(())
+    }
+
+    /// Leave a fallback for the next attempt, when the route's `fallback`
+    /// catches what made this one fail and the request may be sent again.
+    ///
+    /// `decide` asks the evaluator about the failure (it names the trigger).
+    /// The request is sent again only when its body can be replayed (it was
+    /// not larger than the retry buffer) and the route's `retry-policy`
+    /// `max-attempts`, which counts the attempt that failed, is not used up.
+    /// The fallback's own `max-attempts` and its list of upstreams, each
+    /// tried once, bound the hops. Whether the method may be sent again is
+    /// the caller's to decide, as it depends on how the attempt failed.
+    ///
+    /// Returns whether a fallback was left: the caller then marks the error
+    /// for a retry, which `upstream_peer` sends to the fallback.
+    fn arm_fallback(
+        &self,
+        session: &Session,
+        ctx: &mut RequestContext,
+        decide: impl FnOnce(&FallbackEvaluator<'_>, &str, Option<&str>) -> Option<FallbackDecision>,
+    ) -> bool {
+        let Some(route) = ctx.route_config.clone() else {
+            return false;
+        };
+        let Some(config) = route.fallback.as_ref() else {
+            return false;
+        };
+        // A multiplexed MCP tool call names its own upstream, which
+        // `upstream_peer` does not replace.
+        if ctx.mcp_proxied_call.is_some() {
+            return false;
+        }
+        let Some(from_upstream) = ctx.upstream.clone() else {
+            return false;
+        };
+        let model = fallback_model(ctx, &session.req_header().headers);
+        // The upstream that just failed counts as tried: `record_fallback`
+        // adds it to the list only when the request moves on from it.
+        let mut tried = ctx.tried_upstreams().to_vec();
+        if !tried.contains(&from_upstream) {
+            tried.push(from_upstream.clone());
+        }
+        let Some(decision) = decide(
+            &FallbackEvaluator::new(config, &tried, ctx.fallback_attempt),
+            &from_upstream,
+            model.as_deref(),
+        ) else {
+            return false;
+        };
+
+        let refusal = if session.as_ref().retry_buffer_truncated() {
+            Some(ReplayRefusal::RetryBufferTruncated)
+        } else if attempts_used_up(
+            ctx.request_attempts,
+            route
+                .retry_policy
+                .as_ref()
+                .map(|policy| policy.max_attempts),
+        ) {
+            Some(ReplayRefusal::MaxAttempts)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.metrics.record_retry_refused(refusal.as_str());
+            info!(
+                correlation_id = %ctx.trace_id,
+                route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                from_upstream = %from_upstream,
+                to_upstream = %decision.next_upstream,
+                reason = %decision.reason,
+                attempts = ctx.request_attempts,
+                refusal = refusal.as_str(),
+                "Not falling back: the request cannot be sent again"
+            );
+            return false;
+        }
+
+        ctx.pending_fallback = Some(PendingFallback {
+            from_upstream,
+            decision,
+        });
+        true
     }
 
     /// Read the whole request body in `request_filter`, bounded by the

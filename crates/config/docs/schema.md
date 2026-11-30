@@ -433,13 +433,71 @@ and a detection is only logged and counted. See
 |----------|------|---------|-------------|
 | `fallback-upstream` | `[FallbackUpstream]` | `[]` | Ordered fallback upstreams, one `fallback-upstream "<id>" { provider ...; model-mapping { ... } }` node each. An `upstream` node, or `model-mapping` directly in `fallback`, is not read |
 | `triggers` | `FallbackTriggers` | `{}` | Conditions that trigger fallback |
-| `max-attempts` | `u32` | `3` | Max fallback attempts |
+| `max-attempts` | `u32` | `3` | Max fallback hops for one request (each upstream in the list is tried at most once) |
+
+#### FallbackTriggers
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `on-health-failure` | `bool` | `#true` | Before the request is sent: every target of the primary fails its health check |
+| `on-budget-exhausted` | `bool` | `#false` | Before the request is sent: the route's token budget is used up |
+| `on-connection-error` | `bool` | `#true` | The connection to the upstream cannot be made (refused, connect or TLS handshake timeout or failure), or it fails (closed, read or write error or timeout) before the upstream answers |
+| `on-error-codes` | `[u16]` | `[]` | The upstream answers with one of these statuses |
+| `on-latency-threshold-ms` | `u64` | - | Not applied; see below |
+
+The pre-request triggers pick the upstream before the request is sent. The
+other two decide after an attempt failed: the request is then sent again, to
+the next `fallback-upstream` it has not tried yet, in the order listed. The
+answer the client gets comes from that upstream. `X-Fallback-Used`,
+`X-Fallback-Upstream` and `X-Fallback-Reason` (`connection_error_<kind>`,
+`error_code_<status>`) say so, and `zentinel_fallback_attempts_total` counts
+the hop with `reason="connection_error"` or `"error_code"`.
+
+A failed attempt is sent to the fallback only when all of these hold:
+
+- None of the upstream's response has reached the client. A status listed in
+  `on-error-codes` is caught when the response header arrives, before it is
+  forwarded; a connection that fails after the response header went out ends
+  the response as before.
+- The request body can be sent again: it was no larger than the retry buffer
+  (64 KiB, or the route's body-size limit when the body is read before the
+  upstream, as on inference routes and for a `model-mapping`). A larger body
+  is not replayed, and the upstream's answer or error is the client's.
+- The method may be sent again. After a connection that could not be made,
+  nothing was sent, so any method is. After a connection that failed once the
+  request may have been sent, a method that is not idempotent (`POST`,
+  `PATCH`) is sent again only where the route's `retry-policy` sets
+  `retry-non-idempotent`, as for any retry. A status in `on-error-codes` is
+  the operator saying the upstream did not serve the request (a `503`, a
+  `429`), so the method is not looked at.
+- The request has attempts left. Each hop is an attempt that the route's
+  `retry-policy` `max-attempts` counts (the first try included), and its
+  `backoff` applies before it. The fallback's own `max-attempts` bounds the
+  hops, and an upstream already tried is never tried again, so the chain
+  ends with its last upstream.
+
+The upstream the attempt failed on has the failure counted once against its
+circuit breaker and balancer, as for a request that ended there (a listed
+status below 500 counts as an answer). A retry after the request fell back
+(a `retry-policy` retry, another address of a hostname target) stays on the
+fallback upstream. A tool call of an MCP route that fronts several servers
+names its own upstream and does not fall back.
+
+`on-latency-threshold-ms` is read and not applied, and is reported as such
+when the configuration is loaded (see [Accepted but not
+applied](#accepted-but-not-applied)). A slow upstream does not send the
+request to the fallback: the proxy has no timer for the response header
+alone, and an upstream's read timeout (`timeout-secs`) also bounds every
+read of the body, so it cannot stand in for one without cutting off streamed
+responses such as server-sent events.
 
 A `fallback-upstream`'s `model-mapping` maps the model the request names (the
 `x-model` / `x-model-id` header, else the body's `model`) to the model sent to
 that upstream: the top-level `model` of the JSON request body is rewritten,
 the rest of the body forwarded byte for byte. A body with a `Content-Encoding`
-is not rewritten. The mapping is reported in `X-Model-Mapping`.
+is not rewritten. The mapping is reported in `X-Model-Mapping`. It applies to
+every way of falling back, including after a connection error or an error
+status: the body the client sent is rewritten again for the fallback.
 
 ### McpConfig
 
@@ -1630,6 +1688,7 @@ whatever value is written, including the default.
 | `inspect-response-body` | `waf { body-inspection }` | A response body goes to the agents that subscribe to the `response-body` event |
 | `model-header` | `inference` | It names no header that is read. The model name is read from the `x-model` or `x-model-id` request header, else from the `model` field of the request body |
 | `routing { strategy, queue-depth-header }` | `inference` | No upstream is chosen by it. An upstream's strategy is its `load-balancing` setting |
+| `on-latency-threshold-ms` | route `fallback { triggers }` | A slow upstream does not send the request to the fallback. `on-connection-error` catches an upstream whose connection fails or times out (`timeout-secs`), and `on-error-codes` the statuses it lists |
 
 A setting leaves this list when the proxy starts to apply it.
 

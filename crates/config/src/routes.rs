@@ -934,15 +934,21 @@ pub struct FallbackTriggers {
     #[serde(default)]
     pub on_budget_exhausted: bool,
 
-    /// Trigger when latency exceeds threshold (milliseconds)
+    /// Trigger when latency exceeds threshold (milliseconds). Read and not
+    /// applied: nothing times the upstream's response header on its own, and
+    /// the setting is reported as such when the configuration is loaded.
     #[serde(default)]
     pub on_latency_threshold_ms: Option<u64>,
 
-    /// Trigger on specific HTTP error codes from upstream
+    /// Trigger on specific HTTP error codes from upstream: an answer with one
+    /// of them is discarded before any of it reaches the client, and the
+    /// request is sent to the next fallback upstream.
     #[serde(default)]
     pub on_error_codes: Vec<u16>,
 
-    /// Trigger on connection errors (refused, timeout, etc.)
+    /// Trigger on connection errors (refused, timeout, etc.): a connection
+    /// that cannot be made, or fails before the upstream answers, sends the
+    /// request to the next fallback upstream.
     #[serde(default = "default_true")]
     pub on_connection_error: bool,
 }
