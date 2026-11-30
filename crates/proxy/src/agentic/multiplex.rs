@@ -211,6 +211,9 @@ pub struct ProxiedCall {
     pub path: String,
     /// The upstream's own prefix, for putting its session back in the token.
     pub prefix: String,
+    /// The tool name as the upstream knows it: the client's, without the
+    /// prefix.
+    pub name: String,
     /// The body to send, with the prefix stripped from the tool name and,
     /// on 2026-07-28, the request metadata completed.
     pub body: Vec<u8>,

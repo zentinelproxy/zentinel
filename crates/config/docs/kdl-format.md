@@ -745,6 +745,7 @@ observability {
             file "/var/log/zentinel/audit.log"
             log-blocked #true
             log-waf-events #true
+            log-mcp-calls #true
         }
     }
 

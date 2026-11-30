@@ -460,6 +460,7 @@ the request claims; one that disagrees is refused.
 | `upstreams` | block | - | MCP servers presented as one endpoint, one `upstream "<id>" prefix="<p>"` each |
 | `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams` |
 | `authorization` | block | - | Make the route an OAuth protected resource; see [Authorization](#mcp-authorization) |
+| `audit` | block | - | `arguments "none"` (default), `"size"` or `"hash"`: what the audit record of a call says about its arguments; see [Audit trail](#mcp-audit) |
 
 <a id="mcp-protocol-versions"></a>
 #### Protocol versions
@@ -576,6 +577,75 @@ route "tools" {
             challenge-scope "mcp:read"
         }
         tools { allow "search" "fetch" }
+    }
+}
+```
+
+<a id="mcp-audit"></a>
+#### Audit trail
+
+Every `tools/call`, `resources/read` and `prompts/get` on a route with an `mcp`
+block, plain or with `upstreams`, is written to the audit log as one
+`mcp_call` event, whether it was forwarded or refused. Nothing is written
+without an audit log (`observability { logging { audit-log { } } }`), and
+`log-mcp-calls #false` there turns these events off. The event is written when
+the request ends, so it has the status the client got and the duration; a call
+that was retried is one request and one event.
+
+```json
+{"timestamp":"2026-11-29T08:16:57.105889+00:00","trace_id":"fTWzEZmv58m",
+ "event_type":"mcp_call","method":"POST","path":"/mux","client_ip":"10.0.0.7",
+ "route_id":"tools","action":"allowed","status_code":200,
+ "session_id":"adb6b657943bd00cebec859385f7c3b5","user_id":"alice",
+ "mcp":{"method":"tools/call","name":"a.lookup","upstream_name":"lookup",
+        "upstream":"mcp-a","target":"10.0.1.4:8080","decision":"allowed",
+        "upstream_status":200,"duration_ms":12,
+        "caller":{"subject":"alice","client_id":"app","issuer":"https://auth.example.com"},
+        "arguments":{"size":17,"sha256":"5e0b..."}}}
+```
+
+| Field | Description |
+|-------|-------------|
+| `trace_id` | The request's correlation id (`X-Correlation-Id`) |
+| `route_id`, `method`, `path`, `client_ip` | The HTTP request |
+| `status_code` | The status the client got |
+| `action` | The same as `mcp.decision` |
+| `session_id` | The `Mcp-Session-Id` the client sent, as a digest: the first 128 bits of SHA-256 over a fixed label and the id, in hex. The same session has the same digest on every instance; the id cannot be read back from it. On a route with `upstreams` the id is the gateway's session token, which is never written |
+| `user_id` | `mcp.caller.subject`, when there is one |
+| `mcp.method` | `tools/call`, `resources/read` or `prompts/get` |
+| `mcp.name` | The tool, resource URI or prompt as the client sent it |
+| `mcp.upstream_name` | The same as the upstream knows it: on a route with `upstreams`, without the prefix. Absent when the name has no upstream's prefix |
+| `mcp.upstream` | The upstream the call went to, or was meant for |
+| `mcp.target` | The upstream target the call was sent to, as configured. Only for an `allowed` call |
+| `mcp.decision` | `allowed`; `denied` by the route's `methods`, `tools` or protocol checks; `rate_limited` by a limit keyed on the tool; `agent_refused` by one of the route's agents after the call was read; on a route with `upstreams`, `unroutable` (a name without an upstream's prefix, a method that route does not serve) or `upstream_unavailable` (the upstream could not be reached to open its session) |
+| `mcp.reason` | Why, for a call that was not allowed |
+| `mcp.upstream_status` | The status of the upstream's response, when it answered |
+| `mcp.duration_ms` | From the request's arrival to its end |
+| `mcp.caller` | On a route with `authorization`: the access token's `sub` (`subject`), `client_id` or `azp` (`client_id`) and `iss` (`issuer`). Never the token |
+| `mcp.arguments` | Only with `audit { arguments "size" }` (`size`) or `"hash"` (`size` and `sha256`), see below |
+
+Strings that come from the client or a token (names, the reason, the caller)
+are cut to 256 bytes. Arguments and results are never written. With `arguments
+"size"` the event has the size in bytes of the call's `params.arguments` as
+canonical JSON (keys sorted, no whitespace; 0 for a call without arguments);
+with `arguments "hash"` also the SHA-256 of that JSON, in hex, so that two
+calls with the same arguments can be told apart from calls with different
+ones. A digest does not hide arguments that are easy to guess: anyone with the
+log can test a guess against it. A value other than `none`, `size` or `hash`,
+or another setting in the block, is a configuration error, in KDL as in JSON
+and TOML (`mcp.audit.arguments`); setting `size` or `hash` without an audit
+log that records MCP calls is reported as a warning.
+
+A request whose call is not known is not recorded as one, because nothing in
+it says which call it was: a request refused by the route's `authorization`
+(decided before the body is read), by an agent on the request headers, or by a
+rate limit keyed on something other than the tool. Those have their own log
+lines, metrics and audit events (`rate_limit_exceeded`, `agent_decision`).
+
+```kdl
+mcp {
+    audit {
+        arguments "hash"
     }
 }
 ```
@@ -1291,6 +1361,20 @@ itself) written twice. A key that is not in the table is reported by
 `zentinel test` as ignored. `include-trace-id` and `fields { trace-id }` set the
 same field, so when both are written they must agree; different values are a
 config error.
+
+### AuditLogConfig
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enabled` | `bool` | `true` | Enable audit logging |
+| `file` | `string` | `/var/log/zentinel/audit.log` | Log file path |
+| `buffer-size` | `usize` | `8192` | Bytes buffered before a write |
+| `log-blocked` | `bool` | `true` | Write `blocked` events |
+| `log-agent-decisions` | `bool` | `true` | Write `agent_decision` events |
+| `log-waf-events` | `bool` | `true` | Write `waf_match` and `waf_block` events |
+| `log-mcp-calls` | `bool` | `true` | Write an `mcp_call` event per MCP call (see [Audit trail](#mcp-audit)) |
+
+Each event is one line of JSON.
 
 ### TracingConfig
 

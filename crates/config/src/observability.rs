@@ -281,6 +281,11 @@ pub struct AuditLogConfig {
     /// Log WAF events
     #[serde(default = "default_true")]
     pub log_waf_events: bool,
+
+    /// Log one `mcp_call` event per MCP `tools/call`, `resources/read` and
+    /// `prompts/get`
+    #[serde(default = "default_true")]
+    pub log_mcp_calls: bool,
 }
 
 impl Default for AuditLogConfig {
@@ -292,6 +297,7 @@ impl Default for AuditLogConfig {
             log_blocked: true,
             log_agent_decisions: true,
             log_waf_events: true,
+            log_mcp_calls: true,
         }
     }
 }
