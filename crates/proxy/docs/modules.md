@@ -816,6 +816,16 @@ Each log file is opened independently: an access or error log that cannot be
 opened is reported and left off without affecting the others, while a
 configured audit log that cannot be opened fails startup.
 
+The audit log holds one JSON object per line, with an `event_type`:
+`blocked`, `agent_decision`, `waf_match`, `waf_block`, `rate_limit_exceeded`,
+`config_change`, `cert_reload`, `cache_purge`, `admin_action`, and `mcp_call`.
+An `mcp_call` event is written for every MCP `tools/call`, `resources/read`
+and `prompts/get` (see `agentic::audit`): the route's decision on the call is
+kept in the request context (`mcp_audit`) when it is made, in
+`evaluate_agentic_policy` or `serve_mcp_multiplex`, and the event is written
+once in the `logging` hook, with the final status and duration. Its fields are
+listed under "Audit trail" in `crates/config/docs/schema.md`.
+
 **Key Struct:** `LogManager`
 
 ```rust

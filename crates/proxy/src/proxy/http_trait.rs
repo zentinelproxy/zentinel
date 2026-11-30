@@ -793,7 +793,11 @@ impl ProxyHttp for ZentinelProxy {
                     Ok((peer, _metadata, trial, target)) => {
                         ctx.upstream = Some(call.upstream.clone());
                         // The result of the call is reported under the target,
-                        // as it is for any proxied request.
+                        // as it is for any proxied request, and the audit
+                        // record names the same target.
+                        if let Some(audit) = ctx.mcp_audit.as_mut() {
+                            audit.target = Some(target.clone());
+                        }
                         ctx.record_selection(&pool, peer.address().to_string(), target, trial);
                         debug!(
                             correlation_id = %ctx.trace_id,
@@ -3170,6 +3174,9 @@ impl ProxyHttp for ZentinelProxy {
     where
         Self::CTX: Send + Sync,
     {
+        if let Some(call) = ctx.mcp_audit.as_mut() {
+            call.upstream_status = Some(upstream_response.status.as_u16());
+        }
         if let Some(config) = ctx.config.as_ref().map(std::sync::Arc::clone) {
             super::filters::finalize_compression(session, upstream_response, ctx, &config);
         }
@@ -4517,6 +4524,10 @@ impl ProxyHttp for ZentinelProxy {
             .unwrap_or(0);
         let duration = ctx.elapsed();
 
+        // One record per MCP call, written here, once, so that it carries
+        // the status and the duration; retries happen within the request.
+        self.write_mcp_call_audit(ctx, status, duration);
+
         if !ctx.route_agents.is_empty()
             || !ctx.body_inspection_agents.is_empty()
             || !ctx.websocket_inspection_agents.is_empty()
@@ -5615,6 +5626,29 @@ impl ZentinelProxy {
             })
             .collect();
 
+        // The audit record of a call decided on here, attributed to the
+        // upstream its prefix names, when it names one.
+        let client_sid = client_session(session);
+        let audit_call = |this: &Self, ctx: &RequestContext, decision, reason: Option<&str>| {
+            let mut call = this.mcp_call_audit(
+                ctx,
+                client_sid.as_deref(),
+                envelope.method.as_deref(),
+                envelope.target.as_deref(),
+                Some(&body),
+                decision,
+                reason,
+            )?;
+            match envelope.target.as_deref().and_then(|t| mux.route(t)) {
+                Some((up, bare)) => {
+                    call.upstream_name = Some(crate::agentic::audit::bounded(&bare));
+                    call.upstream = Some(crate::agentic::audit::bounded(&up.upstream));
+                }
+                None => call.upstream_name = None,
+            }
+            Some(call)
+        };
+
         if let crate::agentic::mcp::Decision::Deny { reason } =
             crate::agentic::mcp::evaluate(&crate::agentic::mcp::Policy::from(mcp), &headers, &body)
         {
@@ -5625,15 +5659,22 @@ impl ZentinelProxy {
                 "MCP request denied on a multiplexing route"
             );
             self.metrics.record_blocked_request("mcp_policy");
+            let reason = reason.to_string();
+            ctx.mcp_audit = audit_call(
+                self,
+                ctx,
+                crate::agentic::audit::Decision::Denied,
+                Some(&reason),
+            );
             let id = serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("id").cloned())
                 .unwrap_or(serde_json::Value::Null);
-            let doc = crate::agentic::gateway::error_response(&id, -32600, &reason.to_string());
+            let doc = crate::agentic::gateway::error_response(&id, -32600, &reason);
             return self.write_mcp_reply(session, ctx, &doc, None).await;
         }
 
-        let mut sessions = mux.sessions(client_session(session).as_deref());
+        let mut sessions = mux.sessions(client_sid.as_deref());
 
         match crate::agentic::multiplex::ClientMessage::of(&envelope) {
             crate::agentic::multiplex::ClientMessage::Request => {}
@@ -5689,14 +5730,17 @@ impl ZentinelProxy {
         // duplicate indistinguishable URIs that no subsequent read could be
         // routed to -- worse than not offering them.
         let reply = if !crate::agentic::multiplex::can_merge(&method) {
-            crate::agentic::gateway::error_response(
-                &id,
-                -32601,
-                &format!(
-                    "{method} is not available on a route that fronts several MCP servers: \
-                     resources are identified by URI and cannot be attributed to an upstream"
-                ),
-            )
+            let reason = format!(
+                "{method} is not available on a route that fronts several MCP servers: \
+                 resources are identified by URI and cannot be attributed to an upstream"
+            );
+            ctx.mcp_audit = audit_call(
+                self,
+                ctx,
+                crate::agentic::audit::Decision::Unroutable,
+                Some(&reason),
+            );
+            crate::agentic::gateway::error_response(&id, -32601, &reason)
         } else if let Some(field) = listing::listed_field(&method) {
             let allowed: std::collections::HashSet<String> =
                 mcp.allowed_tools.iter().cloned().collect();
@@ -5750,6 +5794,8 @@ impl ZentinelProxy {
                     if let Some(route) = route.as_deref() {
                         self.record_mcp_call(route, ctx, &mcp_method, &mcp_target, "allowed");
                     }
+                    ctx.mcp_audit =
+                        audit_call(self, ctx, crate::agentic::audit::Decision::Allowed, None);
                     if let Some(route_id) = ctx.route_id.clone() {
                         if let Some(result) = self
                             .rate_limit_manager
@@ -5781,11 +5827,17 @@ impl ZentinelProxy {
                                         "rate_limited",
                                     );
                                 }
+                                let message = result
+                                    .message
+                                    .unwrap_or_else(|| "Rate limit exceeded".to_string());
+                                Self::mcp_call_audit_decide(
+                                    ctx,
+                                    crate::agentic::audit::Decision::RateLimited,
+                                    Some(&message),
+                                );
                                 return Err(Error::explain(
                                     ErrorType::HTTPStatus(result.status_code),
-                                    result
-                                        .message
-                                        .unwrap_or_else(|| "Rate limit exceeded".to_string()),
+                                    message,
                                 ));
                             }
                         }
@@ -5800,19 +5852,35 @@ impl ZentinelProxy {
                     // Not answered here: fall through to the proxy path.
                     return Ok(false);
                 }
-                Ok(None) => gateway::error_response(
-                    &id,
-                    -32602,
-                    &format!("\"{target}\" does not name a tool on this endpoint"),
-                ),
-                Err(reason) => gateway::error_response(&id, -32603, &reason),
+                Ok(None) => {
+                    let reason = format!("\"{target}\" does not name a tool on this endpoint");
+                    ctx.mcp_audit = audit_call(
+                        self,
+                        ctx,
+                        crate::agentic::audit::Decision::Unroutable,
+                        Some(&reason),
+                    );
+                    gateway::error_response(&id, -32602, &reason)
+                }
+                Err(reason) => {
+                    ctx.mcp_audit = audit_call(
+                        self,
+                        ctx,
+                        crate::agentic::audit::Decision::UpstreamUnavailable,
+                        Some(&reason),
+                    );
+                    gateway::error_response(&id, -32603, &reason)
+                }
             }
         } else {
-            gateway::error_response(
-                &id,
-                -32601,
-                &format!("{method} is not supported on a multiplexing route"),
-            )
+            let reason = format!("{method} is not supported on a multiplexing route");
+            ctx.mcp_audit = audit_call(
+                self,
+                ctx,
+                crate::agentic::audit::Decision::Unroutable,
+                Some(&reason),
+            );
+            gateway::error_response(&id, -32601, &reason)
         };
 
         // A method the gateway does not implement. On 2026-07-28 the
@@ -6067,6 +6135,7 @@ impl ZentinelProxy {
 
         Ok(Some(ProxiedCall {
             prefix: up.prefix.clone(),
+            name: bare.clone(),
             upstream: up.upstream.clone(),
             path: up.path.clone(),
             body: serde_json::to_vec(&outbound).map_err(|e| e.to_string())?,
@@ -6589,6 +6658,18 @@ impl ZentinelProxy {
                     "Agentic request permitted"
                 );
                 self.record_mcp_call(&route, ctx, &mcp_method, &mcp_target, "allowed");
+                if mcp_method.is_some() {
+                    let body = (!ctx.agentic_body_oversize).then_some(&ctx.agentic_body[..]);
+                    ctx.mcp_audit = self.mcp_call_audit(
+                        ctx,
+                        client_session(session).as_deref(),
+                        mcp_method.as_deref(),
+                        mcp_target.as_deref(),
+                        body,
+                        crate::agentic::audit::Decision::Allowed,
+                        None,
+                    );
+                }
 
                 // Rate limits keyed on the MCP tool or the A2A method are
                 // evaluated here rather than on headers, because only now is
@@ -6633,6 +6714,11 @@ impl ZentinelProxy {
                             let message = result
                                 .message
                                 .unwrap_or_else(|| "Rate limit exceeded".to_string());
+                            Self::mcp_call_audit_decide(
+                                ctx,
+                                crate::agentic::audit::Decision::RateLimited,
+                                Some(&message),
+                            );
                             if route.a2a.is_some() && route.mcp.is_none() {
                                 set_jsonrpc_refusal(ctx, result.status_code, -32000, &message);
                             }
@@ -6676,6 +6762,16 @@ impl ZentinelProxy {
                     self.record_a2a_call(&route, ctx, &method, "denied");
                 } else {
                     self.record_mcp_call(&route, ctx, &method, &target, "denied");
+                    let body = (!ctx.agentic_body_oversize).then_some(&ctx.agentic_body[..]);
+                    ctx.mcp_audit = self.mcp_call_audit(
+                        ctx,
+                        client_session(session).as_deref(),
+                        method.as_deref(),
+                        target.as_deref(),
+                        body,
+                        crate::agentic::audit::Decision::Denied,
+                        Some(&reason),
+                    );
                 }
                 self.metrics.record_blocked_request(kind);
                 if let Some(code) = jsonrpc_code {
@@ -6748,6 +6844,102 @@ impl ZentinelProxy {
             .unwrap_or(RequestMetrics::MCP_TARGET_OTHER);
         self.metrics
             .record_mcp_call(route_id, method_label, target_label, decision);
+    }
+
+    /// The audit record of an MCP call this request makes, as decided now.
+    ///
+    /// `None` unless `mcp_call` audit events are written, and for anything
+    /// but a call to an audited method (`tools/call`, `resources/read`,
+    /// `prompts/get`). `method` and `name` are what the decision resolved
+    /// from the body; when it resolved no method (a refusal about the
+    /// request's shape, such as a mirrored header disagreeing with the
+    /// body), they are read from `body` itself, which is what the upstream
+    /// would have executed. `body` is the JSON-RPC request as the client sent
+    /// it, for the route's `audit { arguments }`. `session_id` is the
+    /// `Mcp-Session-Id` the client presented, recorded only as a digest.
+    fn mcp_call_audit(
+        &self,
+        ctx: &RequestContext,
+        session_id: Option<&str>,
+        method: Option<&str>,
+        name: Option<&str>,
+        body: Option<&[u8]>,
+        decision: crate::agentic::audit::Decision,
+        reason: Option<&str>,
+    ) -> Option<crate::agentic::audit::PendingCall> {
+        use crate::agentic::{audit, jsonrpc};
+
+        if !self.log_manager.mcp_audit_enabled() {
+            return None;
+        }
+        let mcp = ctx.route_config.as_deref()?.mcp.as_ref()?;
+        let parsed;
+        let (method, name) = match method {
+            Some(method) => (method, name),
+            None => {
+                parsed = jsonrpc::parse(body?).ok()?;
+                (parsed.method.as_deref()?, parsed.target.as_deref())
+            }
+        };
+        if !audit::is_audited(method) {
+            return None;
+        }
+        let mut call = audit::PendingCall::new(method, name, decision);
+        call.reason = reason.map(audit::bounded);
+        call.session = session_id.map(audit::session_ref);
+        call.arguments = body.and_then(|b| audit::digest_arguments(b, mcp.audit.arguments));
+        Some(call)
+    }
+
+    /// Change the decision on the call recorded for this request, if one is.
+    fn mcp_call_audit_decide(
+        ctx: &mut RequestContext,
+        decision: crate::agentic::audit::Decision,
+        reason: Option<&str>,
+    ) {
+        if let Some(call) = ctx.mcp_audit.as_mut() {
+            call.decide(decision, reason);
+        }
+    }
+
+    /// Write the `mcp_call` audit event of a request that made an MCP call,
+    /// once, when the request has ended.
+    fn write_mcp_call_audit(&self, ctx: &mut RequestContext, status: u16, duration: Duration) {
+        use crate::agentic::audit;
+
+        let Some(mut call) = ctx.mcp_audit.take() else {
+            return;
+        };
+        let session = call.session.take();
+        let record = call.finish(&audit::End {
+            upstream: ctx.upstream.as_deref(),
+            target: ctx
+                .selected_upstream_target
+                .as_deref()
+                .or(ctx.selected_upstream_address.as_deref()),
+            duration,
+            identity: ctx.mcp_identity.as_deref(),
+            refused_by_agent: ctx.request_refused_by_agent,
+        });
+        let mut entry = AuditLogEntry::new(
+            &ctx.trace_id,
+            AuditEventType::McpCall,
+            &ctx.method,
+            &ctx.path,
+            &ctx.client_ip,
+        )
+        .with_route_id(ctx.route_id.as_deref().unwrap_or("unknown"))
+        .with_action(record.decision);
+        if status != 0 {
+            entry = entry.with_status_code(status);
+        }
+        if let Some(session) = session {
+            entry = entry.with_session_id(session);
+        }
+        if let Some(subject) = record.caller.as_ref().and_then(|c| c.subject.clone()) {
+            entry = entry.with_user_id(subject);
+        }
+        self.log_manager.log_audit(&entry.with_mcp(record));
     }
 
     /// Process a single body chunk in streaming mode.

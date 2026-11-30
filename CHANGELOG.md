@@ -165,6 +165,20 @@ for details.
   `zentinel_mcp_auth_decisions_total{route,outcome}`,
   `zentinel_mcp_auth_jwks_refresh_total{route,result}`,
   `zentinel_mcp_auth_jwks_age_seconds{route}`.
+- An audit trail of MCP calls (#794): with an audit log configured, every
+  `tools/call`, `resources/read` and `prompts/get` on an MCP route, plain or
+  multiplexing, is written as one `mcp_call` event when the request ends,
+  whether it was forwarded or refused. The event has the correlation id, the
+  route, the upstream and its target, the method, the name as the client sent
+  it and as the upstream knows it (without the prefix on a multiplexing
+  route), a digest of the MCP session id (never the id or the gateway's
+  session token), the caller of a route with `authorization` (`sub`,
+  `client_id`, `iss`; never the token), the decision (`allowed`, `denied`,
+  `rate_limited`, `agent_refused`, `unroutable`, `upstream_unavailable`), the
+  upstream's status, the status the client got, and the duration. Arguments
+  and results are never written; `mcp { audit { arguments "size" } }` adds
+  their size, `"hash"` their size and SHA-256. Names are cut to 256 bytes.
+  `log-mcp-calls #false` in `audit-log` turns the events off.
 
 ### Documentation
 - A2A streaming (#796): policy and method-keyed rate limits apply when a

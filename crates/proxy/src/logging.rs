@@ -329,6 +329,9 @@ pub enum AuditEventType {
     CachePurge,
     /// Admin action
     AdminAction,
+    /// One MCP `tools/call`, `resources/read` or `prompts/get`, whatever
+    /// became of it
+    McpCall,
     /// Custom event
     Custom,
 }
@@ -347,6 +350,7 @@ impl std::fmt::Display for AuditEventType {
             AuditEventType::CircuitBreakerChange => write!(f, "circuit_breaker_change"),
             AuditEventType::CachePurge => write!(f, "cache_purge"),
             AuditEventType::AdminAction => write!(f, "admin_action"),
+            AuditEventType::McpCall => write!(f, "mcp_call"),
             AuditEventType::Custom => write!(f, "custom"),
         }
     }
@@ -403,6 +407,9 @@ pub struct AuditLogEntry {
     /// Service (for scoped requests)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// The MCP call an `mcp_call` event records
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<crate::agentic::audit::McpCallRecord>,
 }
 
 impl AuditLogEntry {
@@ -433,7 +440,14 @@ impl AuditLogEntry {
             metadata: std::collections::HashMap::new(),
             namespace: None,
             service: None,
+            mcp: None,
         }
+    }
+
+    /// Builder: set the MCP call an `mcp_call` event records
+    pub fn with_mcp(mut self, record: crate::agentic::audit::McpCallRecord) -> Self {
+        self.mcp = Some(record);
+        self
     }
 
     /// Builder: set namespace
@@ -842,6 +856,7 @@ impl LogManager {
                     "blocked" => config.log_blocked,
                     "agent_decision" => config.log_agent_decisions,
                     "waf_match" | "waf_block" => config.log_waf_events,
+                    "mcp_call" => config.log_mcp_calls,
                     _ => true, // Log other event types by default
                 };
 
@@ -920,6 +935,17 @@ impl LogManager {
     /// Check if audit logging is enabled
     pub fn audit_log_enabled(&self) -> bool {
         self.audit_log.is_some()
+    }
+
+    /// Whether an `mcp_call` event would be written. Checked before a call's
+    /// record is put together, so a proxy without an audit log does none of
+    /// that work.
+    pub fn mcp_audit_enabled(&self) -> bool {
+        self.audit_log.is_some()
+            && self
+                .audit_config
+                .as_ref()
+                .is_none_or(|config| config.log_mcp_calls)
     }
 
     /// Check if the given level meets the configured minimum error log level.
@@ -1130,6 +1156,7 @@ mod tests {
                 log_blocked: true,
                 log_agent_decisions: true,
                 log_waf_events: true,
+                log_mcp_calls: true,
             }),
         };
 

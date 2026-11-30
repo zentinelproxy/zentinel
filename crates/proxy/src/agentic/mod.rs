@@ -25,6 +25,7 @@
 //! contents are safe.
 
 pub mod a2a;
+pub mod audit;
 pub mod gateway;
 pub mod jsonrpc;
 pub mod listing;
@@ -197,6 +198,8 @@ mod conversion_tests {
             session_key: None,
             // Read by `oauth::McpAuth`, from the route's config.
             authorization: None,
+            // Read when a call's audit record is made, from the route's config.
+            audit: Default::default(),
         };
         let p = mcp::Policy::from(&cfg);
 
