@@ -32,8 +32,6 @@
 //! - Native support for TLS/mTLS
 //! - Language-agnostic (agents can be written in any language with gRPC support)
 
-#![allow(dead_code)]
-
 pub mod binary;
 pub mod buffer_pool;
 mod errors;

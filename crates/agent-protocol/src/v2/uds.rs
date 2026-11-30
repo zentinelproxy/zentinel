@@ -369,6 +369,9 @@ pub struct AgentClientV2Uds {
     /// Flow control state
     flow_state: RwLock<FlowState>,
     /// Last known health state
+    // TODO: never read, and never updated either: the reader task writes the
+    // agent's HealthStatus into a local copy made in `connect`.
+    #[allow(dead_code)]
     health_state: RwLock<i32>,
     /// In-flight request count
     in_flight: AtomicU64,
