@@ -7,7 +7,7 @@
 //! It also handles cross-provider model mapping (e.g., `gpt-4` → `claude-3-opus`)
 //! with support for glob patterns in model names.
 
-use zentinel_config::{FallbackConfig, FallbackUpstream};
+use zentinel_config::{FallbackConfig, FallbackUpstream, InferenceProvider};
 
 use super::context::FallbackReason;
 
@@ -20,6 +20,32 @@ pub struct FallbackDecision {
     pub reason: FallbackReason,
     /// Model mapping to apply: (original_model, mapped_model)
     pub model_mapping: Option<(String, String)>,
+    /// The provider the fallback upstream speaks (its `provider`), which
+    /// reads the tokens of its responses; `None` keeps the route's.
+    pub provider: Option<InferenceProvider>,
+}
+
+/// What the route's fallback makes of a condition it was asked about.
+#[derive(Debug, Clone)]
+pub enum FallbackOutcome {
+    /// The fallback does not catch it: no trigger names it.
+    NotTriggered,
+    /// A trigger caught it, and no fallback is left: each upstream of the
+    /// list was tried (or is skipped as unhealthy), or the fallback's
+    /// `max-attempts` is used up.
+    Exhausted,
+    /// The request goes to the fallback the decision names.
+    Fallback(FallbackDecision),
+}
+
+impl FallbackOutcome {
+    /// The decision, when the request goes to a fallback.
+    pub fn into_decision(self) -> Option<FallbackDecision> {
+        match self {
+            FallbackOutcome::Fallback(decision) => Some(decision),
+            FallbackOutcome::NotTriggered | FallbackOutcome::Exhausted => None,
+        }
+    }
 }
 
 /// A fallback decided when an attempt failed (a connection error, an error
@@ -43,6 +69,9 @@ pub struct FallbackEvaluator<'a> {
     config: &'a FallbackConfig,
     tried_upstreams: &'a [String],
     current_attempt: u32,
+    /// Fallback upstreams with no healthy target: one marked
+    /// `skip-if-unhealthy` is passed over.
+    unhealthy: &'a [String],
 }
 
 impl<'a> FallbackEvaluator<'a> {
@@ -61,7 +90,15 @@ impl<'a> FallbackEvaluator<'a> {
             config,
             tried_upstreams,
             current_attempt,
+            unhealthy: &[],
         }
+    }
+
+    /// Pass over the fallback upstreams marked `skip-if-unhealthy` among
+    /// `unhealthy` (those with no healthy target).
+    pub fn skipping_unhealthy(mut self, unhealthy: &'a [String]) -> Self {
+        self.unhealthy = unhealthy;
+        self
     }
 
     /// Check if more fallback attempts are allowed.
@@ -80,39 +117,39 @@ impl<'a> FallbackEvaluator<'a> {
     /// * `is_healthy` - Whether the upstream is currently healthy
     /// * `is_budget_exhausted` - Whether the token budget is exhausted
     /// * `current_model` - The model being requested (for model mapping)
-    ///
-    /// # Returns
-    /// `Some(FallbackDecision)` if fallback should be used, `None` otherwise.
     pub fn should_fallback_before_request(
         &self,
-        upstream_id: &str,
+        _upstream_id: &str,
         is_healthy: bool,
         is_budget_exhausted: bool,
         current_model: Option<&str>,
-    ) -> Option<FallbackDecision> {
-        if !self.can_attempt_fallback() {
-            return None;
-        }
-
+    ) -> FallbackOutcome {
         // Check health failure trigger
         if self.config.triggers.on_health_failure && !is_healthy {
-            return self.create_fallback_decision(
-                FallbackReason::HealthCheckFailed,
-                upstream_id,
-                current_model,
-            );
+            return self.decide(FallbackReason::HealthCheckFailed, current_model);
         }
 
         // Check budget exhaustion trigger
         if self.config.triggers.on_budget_exhausted && is_budget_exhausted {
-            return self.create_fallback_decision(
-                FallbackReason::BudgetExhausted,
-                upstream_id,
-                current_model,
-            );
+            return self.decide(FallbackReason::BudgetExhausted, current_model);
         }
 
-        None
+        FallbackOutcome::NotTriggered
+    }
+
+    /// Check whether an upstream that has no target to select (each one
+    /// failing its health check, or held open by its circuit breaker) sends
+    /// the request to the next fallback: `on-health-failure`, as for a
+    /// primary that fails its health check before the request.
+    pub fn should_fallback_on_no_target(
+        &self,
+        _upstream_id: &str,
+        current_model: Option<&str>,
+    ) -> FallbackOutcome {
+        if self.config.triggers.on_health_failure {
+            return self.decide(FallbackReason::NoHealthyTarget, current_model);
+        }
+        FallbackOutcome::NotTriggered
     }
 
     /// Check whether the status the upstream answered with should send the
@@ -126,28 +163,17 @@ impl<'a> FallbackEvaluator<'a> {
     /// * `upstream_id` - The upstream that answered
     /// * `status_code` - HTTP status code of its response
     /// * `current_model` - The model being requested (for model mapping)
-    ///
-    /// # Returns
-    /// `Some(FallbackDecision)` if fallback should be used, `None` otherwise.
     pub fn should_fallback_after_response(
         &self,
-        upstream_id: &str,
+        _upstream_id: &str,
         status_code: u16,
         current_model: Option<&str>,
-    ) -> Option<FallbackDecision> {
-        if !self.can_attempt_fallback() {
-            return None;
-        }
-
+    ) -> FallbackOutcome {
         if self.config.triggers.on_error_codes.contains(&status_code) {
-            return self.create_fallback_decision(
-                FallbackReason::ErrorCode(status_code),
-                upstream_id,
-                current_model,
-            );
+            return self.decide(FallbackReason::ErrorCode(status_code), current_model);
         }
 
-        None
+        FallbackOutcome::NotTriggered
     }
 
     /// Check if fallback should be triggered due to a connection error.
@@ -156,42 +182,31 @@ impl<'a> FallbackEvaluator<'a> {
     /// * `upstream_id` - The upstream that failed to connect
     /// * `error_message` - Description of the connection error
     /// * `current_model` - The model being requested (for model mapping)
-    ///
-    /// # Returns
-    /// `Some(FallbackDecision)` if fallback should be used, `None` otherwise.
     pub fn should_fallback_on_connection_error(
         &self,
-        upstream_id: &str,
+        _upstream_id: &str,
         error_message: &str,
         current_model: Option<&str>,
-    ) -> Option<FallbackDecision> {
-        if !self.can_attempt_fallback() {
-            return None;
-        }
-
+    ) -> FallbackOutcome {
         if self.config.triggers.on_connection_error {
-            return self.create_fallback_decision(
+            return self.decide(
                 FallbackReason::ConnectionError(error_message.to_string()),
-                upstream_id,
                 current_model,
             );
         }
 
-        None
+        FallbackOutcome::NotTriggered
     }
 
     /// Get the next untried fallback upstream.
     ///
-    /// This returns the first fallback upstream that:
-    /// 1. Has not been tried yet
-    /// 2. Is not marked as `skip_if_unhealthy` with unhealthy status
-    ///
-    /// Note: Health status check is the caller's responsibility since we
-    /// don't have access to the health check state here.
+    /// This returns the first fallback upstream, in the order listed, that
+    /// has not been tried yet and is not marked `skip-if-unhealthy` while it
+    /// has no healthy target (see [`Self::skipping_unhealthy`]).
     pub fn next_fallback(&self) -> Option<&FallbackUpstream> {
         self.config.upstreams.iter().find(|fb| {
-            // Skip if we've already tried this upstream
             !self.tried_upstreams.contains(&fb.upstream)
+                && !(fb.skip_if_unhealthy && self.unhealthy.contains(&fb.upstream))
         })
     }
 
@@ -222,14 +237,16 @@ impl<'a> FallbackEvaluator<'a> {
         model.to_string()
     }
 
-    /// Create a fallback decision for the next available upstream.
-    fn create_fallback_decision(
-        &self,
-        reason: FallbackReason,
-        _current_upstream: &str,
-        current_model: Option<&str>,
-    ) -> Option<FallbackDecision> {
-        let next = self.next_fallback()?;
+    /// The fallback a trigger that caught `reason` sends the request to:
+    /// the next one available while the fallback's `max-attempts` allows
+    /// another hop, else [`FallbackOutcome::Exhausted`].
+    pub fn decide(&self, reason: FallbackReason, current_model: Option<&str>) -> FallbackOutcome {
+        if !self.can_attempt_fallback() {
+            return FallbackOutcome::Exhausted;
+        }
+        let Some(next) = self.next_fallback() else {
+            return FallbackOutcome::Exhausted;
+        };
 
         let model_mapping = current_model.and_then(|model| {
             let mapped = self.map_model(next, model);
@@ -240,10 +257,11 @@ impl<'a> FallbackEvaluator<'a> {
             }
         });
 
-        Some(FallbackDecision {
+        FallbackOutcome::Fallback(FallbackDecision {
             next_upstream: next.upstream.clone(),
             reason,
             model_mapping,
+            provider: next.provider,
         })
     }
 }
@@ -424,7 +442,7 @@ mod tests {
             upstreams: vec![
                 FallbackUpstream {
                     upstream: "anthropic-fallback".to_string(),
-                    provider: InferenceProvider::Anthropic,
+                    provider: Some(InferenceProvider::Anthropic),
                     model_mapping: {
                         let mut map = HashMap::new();
                         map.insert("gpt-4".to_string(), "claude-3-opus".to_string());
@@ -436,7 +454,7 @@ mod tests {
                 },
                 FallbackUpstream {
                     upstream: "local-gpu".to_string(),
-                    provider: InferenceProvider::Generic,
+                    provider: None,
                     model_mapping: {
                         let mut map = HashMap::new();
                         map.insert("gpt-4*".to_string(), "llama-3-70b".to_string());
@@ -505,12 +523,14 @@ mod tests {
         let evaluator = FallbackEvaluator::new(&config, &[], 0);
 
         // Should trigger fallback when unhealthy
-        let decision = evaluator.should_fallback_before_request(
-            "openai-primary",
-            false, // unhealthy
-            false,
-            Some("gpt-4"),
-        );
+        let decision = evaluator
+            .should_fallback_before_request(
+                "openai-primary",
+                false, // unhealthy
+                false,
+                Some("gpt-4"),
+            )
+            .into_decision();
 
         assert!(decision.is_some());
         let decision = decision.unwrap();
@@ -527,12 +547,14 @@ mod tests {
         let config = create_test_config();
         let evaluator = FallbackEvaluator::new(&config, &[], 0);
 
-        let decision = evaluator.should_fallback_before_request(
-            "openai-primary",
-            true, // healthy
-            true, // budget exhausted
-            Some("gpt-4o"),
-        );
+        let decision = evaluator
+            .should_fallback_before_request(
+                "openai-primary",
+                true, // healthy
+                true, // budget exhausted
+                Some("gpt-4o"),
+            )
+            .into_decision();
 
         assert!(decision.is_some());
         let decision = decision.unwrap();
@@ -550,18 +572,21 @@ mod tests {
         let evaluator = FallbackEvaluator::new(&config, &[], 0);
 
         // 503 should trigger fallback
-        let decision =
-            evaluator.should_fallback_after_response("openai-primary", 503, Some("gpt-4"));
+        let decision = evaluator
+            .should_fallback_after_response("openai-primary", 503, Some("gpt-4"))
+            .into_decision();
         assert!(decision.is_some());
 
         // 200 should not trigger fallback
-        let decision =
-            evaluator.should_fallback_after_response("openai-primary", 200, Some("gpt-4"));
+        let decision = evaluator
+            .should_fallback_after_response("openai-primary", 200, Some("gpt-4"))
+            .into_decision();
         assert!(decision.is_none());
 
         // 404 should not trigger fallback (not in the list)
-        let decision =
-            evaluator.should_fallback_after_response("openai-primary", 404, Some("gpt-4"));
+        let decision = evaluator
+            .should_fallback_after_response("openai-primary", 404, Some("gpt-4"))
+            .into_decision();
         assert!(decision.is_none());
     }
 
@@ -570,11 +595,13 @@ mod tests {
         let config = create_test_config();
         let evaluator = FallbackEvaluator::new(&config, &[], 0);
 
-        let decision = evaluator.should_fallback_on_connection_error(
-            "openai-primary",
-            "connection refused",
-            Some("gpt-4"),
-        );
+        let decision = evaluator
+            .should_fallback_on_connection_error(
+                "openai-primary",
+                "connection refused",
+                Some("gpt-4"),
+            )
+            .into_decision();
 
         assert!(decision.is_some());
         let decision = decision.unwrap();
@@ -603,6 +630,66 @@ mod tests {
         let tried = vec!["anthropic-fallback".to_string(), "local-gpu".to_string()];
         let evaluator = FallbackEvaluator::new(&config, &tried, 2);
         assert!(evaluator.next_fallback().is_none());
+    }
+
+    #[test]
+    fn test_next_fallback_skips_an_unhealthy_one_marked_skip_if_unhealthy() {
+        let mut config = create_test_config();
+        let unhealthy = vec!["anthropic-fallback".to_string()];
+
+        // Marked `skip-if-unhealthy`: passed over.
+        let evaluator = FallbackEvaluator::new(&config, &[], 0).skipping_unhealthy(&unhealthy);
+        assert_eq!(evaluator.next_fallback().unwrap().upstream, "local-gpu");
+
+        // Not marked: still the next one, unhealthy or not.
+        config.upstreams[0].skip_if_unhealthy = false;
+        let evaluator = FallbackEvaluator::new(&config, &[], 0).skipping_unhealthy(&unhealthy);
+        assert_eq!(
+            evaluator.next_fallback().unwrap().upstream,
+            "anthropic-fallback"
+        );
+    }
+
+    #[test]
+    fn test_a_trigger_with_no_fallback_left_is_exhausted() {
+        let config = create_test_config();
+        let tried = vec!["anthropic-fallback".to_string(), "local-gpu".to_string()];
+
+        // Each upstream tried.
+        let evaluator = FallbackEvaluator::new(&config, &tried, 1);
+        assert!(matches!(
+            evaluator.should_fallback_after_response("p", 503, None),
+            FallbackOutcome::Exhausted
+        ));
+        // The fallback's `max-attempts` used up.
+        let evaluator = FallbackEvaluator::new(&config, &[], 2);
+        assert!(matches!(
+            evaluator.should_fallback_on_connection_error("p", "ConnectRefused", None),
+            FallbackOutcome::Exhausted
+        ));
+        // A status no trigger lists is not a trigger, exhausted or not.
+        assert!(matches!(
+            evaluator.should_fallback_after_response("p", 404, None),
+            FallbackOutcome::NotTriggered
+        ));
+    }
+
+    #[test]
+    fn test_no_selectable_target_follows_on_health_failure() {
+        let mut config = create_test_config();
+        let decision = FallbackEvaluator::new(&config, &[], 0)
+            .should_fallback_on_no_target("p", Some("gpt-4"))
+            .into_decision()
+            .unwrap();
+        assert_eq!(decision.next_upstream, "anthropic-fallback");
+        assert!(matches!(decision.reason, FallbackReason::NoHealthyTarget));
+        assert_eq!(decision.provider, Some(InferenceProvider::Anthropic));
+
+        config.triggers.on_health_failure = false;
+        assert!(matches!(
+            FallbackEvaluator::new(&config, &[], 0).should_fallback_on_no_target("p", None),
+            FallbackOutcome::NotTriggered
+        ));
     }
 
     #[test]
@@ -641,12 +728,14 @@ mod tests {
         let config = create_test_config();
         let evaluator = FallbackEvaluator::new(&config, &[], 0);
 
-        let decision = evaluator.should_fallback_before_request(
-            "openai-primary",
-            true,  // healthy
-            false, // budget OK
-            Some("gpt-4"),
-        );
+        let decision = evaluator
+            .should_fallback_before_request(
+                "openai-primary",
+                true,  // healthy
+                false, // budget OK
+                Some("gpt-4"),
+            )
+            .into_decision();
 
         assert!(decision.is_none());
     }
@@ -657,12 +746,14 @@ mod tests {
         let evaluator = FallbackEvaluator::new(&config, &[], 2); // At max
 
         // Even with unhealthy upstream, should not fallback
-        let decision = evaluator.should_fallback_before_request(
-            "openai-primary",
-            false, // unhealthy
-            false,
-            Some("gpt-4"),
-        );
+        let decision = evaluator
+            .should_fallback_before_request(
+                "openai-primary",
+                false, // unhealthy
+                false,
+                Some("gpt-4"),
+            )
+            .into_decision();
 
         assert!(decision.is_none());
     }

@@ -17,6 +17,9 @@ use crate::websocket::WebSocketHandler;
 pub enum FallbackReason {
     /// Primary upstream health check failed
     HealthCheckFailed,
+    /// The upstream had no target to select (each one failing its health
+    /// check or held open by its circuit breaker), so nothing was sent to it
+    NoHealthyTarget,
     /// Token budget exhausted for the request
     BudgetExhausted,
     /// Upstream returned an error code that triggers fallback
@@ -31,6 +34,7 @@ impl std::fmt::Display for FallbackReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FallbackReason::HealthCheckFailed => write!(f, "health_check_failed"),
+            FallbackReason::NoHealthyTarget => write!(f, "no_healthy_target"),
             FallbackReason::BudgetExhausted => write!(f, "budget_exhausted"),
             FallbackReason::ErrorCode(code) => write!(f, "error_code_{}", code),
             FallbackReason::ConnectionError(msg) => write!(f, "connection_error_{}", msg),
@@ -681,6 +685,13 @@ pub struct RequestContext {
     /// A fallback the failed attempt decided on (`on-connection-error`,
     /// `on-error-codes`), for the retry to apply in `upstream_peer`.
     pub(crate) pending_fallback: Option<super::fallback::PendingFallback>,
+    /// The fallback upstreams marked `skip-if-unhealthy` that had no healthy
+    /// target when `upstream_peer` last looked: a fallback decided until the
+    /// next look passes over them.
+    pub(crate) unhealthy_fallbacks: Vec<String>,
+    /// Whether `zentinel_fallback_exhausted_total` was counted for this
+    /// request, so that it is counted once.
+    pub(crate) fallback_exhausted_recorded: bool,
 
     // === Semantic Guardrails ===
     /// Whether guardrails are enabled for this route
@@ -875,6 +886,8 @@ impl RequestContext {
             inference_queue_estimate: 0,
             token_queue: None,
             pending_fallback: None,
+            unhealthy_fallbacks: Vec::new(),
+            fallback_exhausted_recorded: false,
             guardrails_enabled: false,
             guardrail_warning: false,
             guardrail_detection_categories: Vec::new(),
@@ -1845,6 +1858,10 @@ mod tests {
             "budget_exhausted"
         );
         assert_eq!(FallbackReason::ErrorCode(502).to_string(), "error_code_502");
+        assert_eq!(
+            FallbackReason::NoHealthyTarget.to_string(),
+            "no_healthy_target"
+        );
         assert_eq!(
             FallbackReason::ConnectionError("timeout".to_string()).to_string(),
             "connection_error_timeout"

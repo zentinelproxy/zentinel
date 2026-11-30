@@ -11,7 +11,7 @@ use tracing::{debug, info, trace};
 use zentinel_common::budget::{
     BudgetAlert, BudgetCheckResult, CostResult, InferenceLimitKey, MissingKeyAction,
 };
-use zentinel_config::{InferenceConfig, TokenEstimation};
+use zentinel_config::{InferenceConfig, InferenceProvider, TokenEstimation};
 
 use super::budget::TokenBudgetTracker;
 use super::cost::CostCalculator;
@@ -354,6 +354,9 @@ impl InferenceRateLimitManager {
     /// Record actual token usage from response.
     ///
     /// This adjusts the rate limiter based on actual vs estimated usage.
+    /// `provider` is the provider of the upstream that answered when it is
+    /// not the route's (model routing or a fallback chose it): the response
+    /// is read as that provider writes it.
     pub fn record_actual(
         &self,
         route_id: &str,
@@ -361,11 +364,17 @@ impl InferenceRateLimitManager {
         headers: &HeaderMap,
         body: &[u8],
         estimated_tokens: u64,
+        provider: Option<InferenceProvider>,
     ) -> Option<TokenEstimate> {
         let state = self.routes.get(route_id)?;
 
         // Get actual token count from response
-        let actual = state.token_counter.tokens_from_response(headers, body);
+        let actual = match provider {
+            // Reading a response does not estimate, so the method is moot.
+            Some(provider) => TokenCounter::new(create_provider(&provider), TokenEstimation::Chars)
+                .tokens_from_response(headers, body),
+            None => state.token_counter.tokens_from_response(headers, body),
+        };
 
         // Only record if we got actual tokens
         if actual.tokens > 0 && actual.source != TokenSource::Estimated {
@@ -485,7 +494,7 @@ pub struct InferenceRouteStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zentinel_config::{InferenceProvider, TokenRateLimit};
+    use zentinel_config::TokenRateLimit;
 
     fn test_inference_config() -> InferenceConfig {
         InferenceConfig {
@@ -530,6 +539,34 @@ mod tests {
         let check = result.unwrap();
         assert!(check.is_allowed());
         assert!(check.estimated_tokens > 0);
+    }
+
+    /// A response from an upstream of another provider than the route's
+    /// (a fallback's `provider`) is read as that provider writes it.
+    #[test]
+    fn test_record_actual_reads_the_provider_that_answered() {
+        let manager = InferenceRateLimitManager::new();
+        manager.register_route("test-route", &test_inference_config());
+        let headers = HeaderMap::new();
+        let body = br#"{"usage":{"input_tokens":12,"output_tokens":30}}"#;
+
+        // The route's provider (OpenAI) finds no `total_tokens`.
+        let actual = manager
+            .record_actual("test-route", "k", &headers, body, 100, None)
+            .unwrap();
+        assert_eq!(actual.source, TokenSource::Estimated);
+
+        let actual = manager
+            .record_actual(
+                "test-route",
+                "k",
+                &headers,
+                body,
+                100,
+                Some(InferenceProvider::Anthropic),
+            )
+            .unwrap();
+        assert_eq!((actual.tokens, actual.source), (42, TokenSource::Body));
     }
 
     #[test]
