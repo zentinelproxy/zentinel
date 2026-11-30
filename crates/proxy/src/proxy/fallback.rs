@@ -239,7 +239,7 @@ impl<'a> FallbackEvaluator<'a> {
 
     /// The fallback a trigger that caught `reason` sends the request to:
     /// the next one available while the fallback's `max-attempts` allows
-    /// another hop, else [`FallbackOutcome::Exhausted`].
+    /// another hop, else `FallbackOutcome::Exhausted`.
     pub fn decide(&self, reason: FallbackReason, current_model: Option<&str>) -> FallbackOutcome {
         if !self.can_attempt_fallback() {
             return FallbackOutcome::Exhausted;
