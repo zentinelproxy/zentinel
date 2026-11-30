@@ -33,8 +33,6 @@
 //! let response = agent.on_request_headers(metadata, method, uri, headers).await?;
 //! ```
 
-#![allow(dead_code)]
-
 pub mod component;
 mod config;
 mod error;

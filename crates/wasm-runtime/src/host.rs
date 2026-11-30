@@ -349,6 +349,9 @@ impl WasmAgentInstance {
 
 /// Builder for creating WASM agent instances.
 pub struct WasmAgentBuilder {
+    // TODO: the id the agent is loaded under is never passed to the instance,
+    // whose `agent_id()` reports what the guest's `get_info` returns instead.
+    #[allow(dead_code)]
     agent_id: String,
     config_json: String,
     limits: WasmResourceLimits,
