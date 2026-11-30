@@ -407,6 +407,8 @@ pub struct MetricsSnapshot {
     counters: Vec<AggregatedCounter>,
     gauges: Vec<AggregatedGauge>,
     histograms: Vec<AggregatedHistogram>,
+    // Only shown in the `Debug` output; there is no accessor for it yet.
+    #[allow(dead_code)]
     timestamp: Instant,
 }
 
@@ -784,6 +786,9 @@ pub struct ConfigUpdateHandler {
 }
 
 struct PendingUpdate {
+    // TODO: stored for the asynchronous reload `handle` promises, but nothing
+    // ever takes pending updates out to act on them.
+    #[allow(dead_code)]
     request: ConfigUpdateRequest,
     received_at: Instant,
 }
