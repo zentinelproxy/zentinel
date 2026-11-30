@@ -198,10 +198,22 @@ route "/v1/chat/completions" {
 
             // Alert when reaching these fractions of the limit
             alert-thresholds 0.8 0.9
+
+            // Carry unused tokens into the next period
+            rollover #false
         }
     }
 }
 ```
+
+With `rollover #true`, the tokens a key leaves unused in a period raise its
+allowance for the next period: that period allows `limit` plus the unused
+tokens. At most one period's `limit` carries over, so a period never allows
+more than twice the limit. A period in which the key sent no request carries
+the whole `limit`. The alert thresholds, the burst allowance and the
+remaining-budget figures count against the raised allowance. A key whose
+state was evicted (see Tenant Bounds) starts its next period without a
+carry-over.
 
 ### Keys: Per Client or Per API Key
 

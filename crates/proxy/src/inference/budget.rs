@@ -46,6 +46,10 @@ struct TenantBudgetState {
     period_start_unix: u64,
     /// Tokens used in current period
     tokens_used: AtomicU64,
+    /// Unused tokens of the previous period carried into this one (with
+    /// `rollover`), on top of the configured limit. Set when the period
+    /// starts and fixed for its length.
+    carried_over: u64,
     /// Bitmask of alert thresholds that have been triggered
     /// Bit 0 = first threshold, Bit 1 = second, etc.
     alerts_fired: AtomicU8,
@@ -62,8 +66,15 @@ impl TenantBudgetState {
             period_start: Instant::now(),
             period_start_unix: now_unix,
             tokens_used: AtomicU64::new(0),
+            carried_over: 0,
             alerts_fired: AtomicU8::new(0),
         }
+    }
+
+    /// The tokens this period allows: the configured `limit` plus what was
+    /// carried over into it.
+    fn allowance(&self, limit: u64) -> u64 {
+        limit.saturating_add(self.carried_over)
     }
 
     fn tokens_used(&self) -> u64 {
@@ -78,7 +89,9 @@ impl TenantBudgetState {
         self.period_start.elapsed()
     }
 
-    fn reset(&mut self) {
+    /// Start a new period, with `carried_over` unused tokens of the last one
+    /// added to its allowance.
+    fn reset(&mut self, carried_over: u64) {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -87,6 +100,7 @@ impl TenantBudgetState {
         self.period_start = Instant::now();
         self.period_start_unix = now_unix;
         self.tokens_used.store(0, Ordering::Release);
+        self.carried_over = carried_over;
         self.alerts_fired.store(0, Ordering::Release);
     }
 
@@ -109,6 +123,17 @@ impl TenantBudgetState {
 /// - Hard or soft enforcement
 /// - Optional burst allowance
 /// - Period rollover
+///
+/// # Rollover
+///
+/// With `rollover`, the tokens a tenant left unused in a period raise its
+/// allowance for the next one: the next period allows `limit` plus the
+/// carry-over. The carry-over is capped at one period's `limit`, so a period
+/// never allows more than twice the limit and unused tokens do not pile up
+/// across periods. A period that went by without any request carried the
+/// whole cap. The carry-over counts like the limit everywhere: in the check,
+/// the alert thresholds, the burst allowance (which stays a fraction of the
+/// configured limit, on top of the allowance) and [`status`](Self::status).
 pub struct TokenBudgetTracker {
     /// Budget configuration
     config: TokenBudgetConfig,
@@ -149,10 +174,11 @@ impl TokenBudgetTracker {
 
         let current_used = state.tokens_used();
         let would_use = current_used + estimated_tokens;
+        let allowance = state.allowance(self.config.limit);
 
-        // Check against limit
-        if would_use <= self.config.limit {
-            let remaining = self.config.limit.saturating_sub(would_use);
+        // Check against the period's allowance
+        if would_use <= allowance {
+            let remaining = allowance.saturating_sub(would_use);
             trace!(
                 route_id = %self.route_id,
                 tenant = tenant,
@@ -166,10 +192,10 @@ impl TokenBudgetTracker {
 
         // Check burst allowance
         if let Some(burst) = self.config.burst_allowance {
-            let burst_limit = self.config.limit + (self.config.limit as f64 * burst) as u64;
+            let burst_limit = allowance + (self.config.limit as f64 * burst) as u64;
             if would_use <= burst_limit {
-                let over_by = would_use - self.config.limit;
-                let remaining = (self.config.limit as i64) - (would_use as i64);
+                let over_by = would_use - allowance;
+                let remaining = (allowance as i64) - (would_use as i64);
                 trace!(
                     route_id = %self.route_id,
                     tenant = tenant,
@@ -187,7 +213,7 @@ impl TokenBudgetTracker {
                 route_id = %self.route_id,
                 tenant = tenant,
                 current_used = current_used,
-                limit = self.config.limit,
+                limit = allowance,
                 retry_after_secs = retry_after,
                 "Budget exhausted"
             );
@@ -196,8 +222,8 @@ impl TokenBudgetTracker {
             }
         } else {
             // Not enforcing, just log and allow
-            let over_by = would_use - self.config.limit;
-            let remaining = (self.config.limit as i64) - (would_use as i64);
+            let over_by = would_use - allowance;
+            let remaining = (allowance as i64) - (would_use as i64);
             debug!(
                 route_id = %self.route_id,
                 tenant = tenant,
@@ -217,19 +243,20 @@ impl TokenBudgetTracker {
         // Add tokens
         state.add_tokens(actual_tokens);
         let new_total = state.tokens_used();
+        let allowance = state.allowance(self.config.limit);
 
         trace!(
             route_id = %self.route_id,
             tenant = tenant,
             tokens = actual_tokens,
             total = new_total,
-            limit = self.config.limit,
+            limit = allowance,
             "Recorded token usage"
         );
 
-        // Check for alert thresholds
+        // Check for alert thresholds, as fractions of the period's allowance
         let mut alerts = Vec::new();
-        let usage_pct = new_total as f64 / self.config.limit as f64;
+        let usage_pct = new_total as f64 / allowance as f64;
 
         for (idx, &threshold) in self.config.alert_thresholds.iter().enumerate() {
             if usage_pct >= threshold && !state.has_fired_alert(idx as u8) {
@@ -239,7 +266,7 @@ impl TokenBudgetTracker {
                     tenant: tenant.to_string(),
                     threshold,
                     tokens_used: new_total,
-                    tokens_limit: self.config.limit,
+                    tokens_limit: allowance,
                     period_start: state.period_start_unix,
                 };
 
@@ -248,7 +275,7 @@ impl TokenBudgetTracker {
                     tenant = tenant,
                     threshold_pct = threshold * 100.0,
                     tokens_used = new_total,
-                    tokens_limit = self.config.limit,
+                    tokens_limit = allowance,
                     "Budget alert threshold crossed"
                 );
 
@@ -260,46 +287,53 @@ impl TokenBudgetTracker {
     }
 
     /// Get the current budget status for a tenant.
+    ///
+    /// `tokens_limit` is the period's allowance: the configured limit plus
+    /// any tokens carried over into it (`tokens_carried_over`), and
+    /// `tokens_remaining`, `usage_percent` and `exhausted` are against it.
     pub fn status(&self, tenant: &str) -> TenantBudgetStatus {
         let state = self.current_period_state(tenant);
         let period_secs = self.config.period.as_secs();
 
         let tokens_used = state.tokens_used();
-        let tokens_remaining = self.config.limit.saturating_sub(tokens_used);
-        let usage_percent = (tokens_used as f64 / self.config.limit as f64) * 100.0;
+        let allowance = state.allowance(self.config.limit);
+        let tokens_remaining = allowance.saturating_sub(tokens_used);
+        let usage_percent = (tokens_used as f64 / allowance as f64) * 100.0;
         let period_end = state.period_start_unix + period_secs;
 
         TenantBudgetStatus {
             tokens_used,
-            tokens_limit: self.config.limit,
+            tokens_limit: allowance,
+            tokens_carried_over: state.carried_over,
             tokens_remaining,
             usage_percent,
             period_start: state.period_start_unix,
             period_end,
-            exhausted: tokens_used >= self.config.limit && self.config.enforce,
+            exhausted: tokens_used >= allowance && self.config.enforce,
         }
     }
 
     /// Reset the budget period for a tenant.
+    ///
+    /// With `rollover`, the tokens the tenant left unused in the period that
+    /// ends raise the allowance of the one that starts, up to one period's
+    /// limit (see [`TokenBudgetTracker`]).
     pub fn reset_period(&self, tenant: &str) {
         if let Some(mut state) = self.tenants.get_mut(tenant) {
             let old_tokens = state.tokens_used();
 
-            // Handle rollover
-            if self.config.rollover && old_tokens < self.config.limit {
-                let unused = self.config.limit - old_tokens;
-                state.reset();
-                // Add back unused tokens (capped at limit)
-                let rollover = unused.min(self.config.limit);
-                state.add_tokens(rollover);
+            if self.config.rollover {
+                let carried_over = self.carry_over(&state);
+                state.reset(carried_over);
                 info!(
                     route_id = %self.route_id,
                     tenant = tenant,
-                    rollover_tokens = rollover,
+                    previous_tokens = old_tokens,
+                    rollover_tokens = carried_over,
                     "Period reset with rollover"
                 );
             } else {
-                state.reset();
+                state.reset(0);
                 debug!(
                     route_id = %self.route_id,
                     tenant = tenant,
@@ -308,6 +342,24 @@ impl TokenBudgetTracker {
                 );
             }
         }
+    }
+
+    /// The unused tokens of `state`'s period that the next one gets, capped
+    /// at one period's limit.
+    ///
+    /// A period starts when the tenant is next seen after the last one
+    /// ended. When a whole period or more went by in between, that period
+    /// was not used at all, and the cap is carried.
+    fn carry_over(&self, state: &TenantBudgetState) -> u64 {
+        let limit = self.config.limit;
+        let period_secs = self.config.period.as_secs();
+        if period_secs > 0 && state.elapsed().as_secs() >= period_secs.saturating_mul(2) {
+            return limit;
+        }
+        state
+            .allowance(limit)
+            .saturating_sub(state.tokens_used())
+            .min(limit)
     }
 
     /// Get the number of tracked tenants.
@@ -603,12 +655,17 @@ mod tests {
         assert_eq!(tracker.status("tenant-1").tokens_used, 0);
     }
 
-    #[test]
-    fn test_rollover() {
+    fn rollover_tracker() -> TokenBudgetTracker {
         let mut config = test_config();
         config.rollover = true;
+        TokenBudgetTracker::new(config, "test-route")
+    }
 
-        let tracker = TokenBudgetTracker::new(config, "test-route");
+    /// #897: the unused tokens used to be added to the new period's usage,
+    /// which shrank its budget to 300 instead of growing it to 1700.
+    #[test]
+    fn test_rollover() {
+        let tracker = rollover_tracker();
 
         // Use 300 tokens (700 unused)
         tracker.record("tenant-1", 300);
@@ -616,9 +673,83 @@ mod tests {
         // Reset with rollover
         tracker.reset_period("tenant-1");
 
-        // Should have 700 tokens carried over
+        // The new period starts unused, and allows its limit plus the 700
         let status = tracker.status("tenant-1");
-        assert_eq!(status.tokens_used, 700);
+        assert_eq!(status.tokens_used, 0);
+        assert_eq!(status.tokens_carried_over, 700);
+        assert_eq!(status.tokens_limit, 1700);
+        assert_eq!(status.tokens_remaining, 1700);
+        assert!(!status.exhausted);
+
+        // The check and the alerts count against the same allowance
+        assert_eq!(
+            tracker.check("tenant-1", 1700),
+            BudgetCheckResult::Allowed { remaining: 0 }
+        );
+        assert!(!tracker.check("tenant-1", 1701).is_allowed());
+        let alerts = tracker.record("tenant-1", 850);
+        assert_eq!(alerts.len(), 1, "850 of 1700 is the 50% threshold only");
+        assert_eq!(alerts[0].tokens_limit, 1700);
+
+        let status = tracker.status("tenant-1");
+        assert_eq!(status.tokens_remaining, 850);
+        assert!((status.usage_percent - 50.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn rollover_is_capped_at_one_periods_limit() {
+        let tracker = rollover_tracker();
+
+        // Nothing used: the whole 1000 carries over.
+        tracker.record("tenant-1", 0);
+        tracker.reset_period("tenant-1");
+        assert_eq!(tracker.status("tenant-1").tokens_limit, 2000);
+
+        // 2000 unused in that period, but no more than 1000 carries over:
+        // the allowance does not keep growing.
+        tracker.reset_period("tenant-1");
+        let status = tracker.status("tenant-1");
+        assert_eq!(status.tokens_carried_over, 1000);
+        assert_eq!(status.tokens_limit, 2000);
+
+        // A period that used more than its limit leaves less to carry.
+        tracker.record("tenant-1", 1600);
+        tracker.reset_period("tenant-1");
+        assert_eq!(tracker.status("tenant-1").tokens_carried_over, 400);
+
+        // One that used all of its allowance carries nothing.
+        tracker.record("tenant-1", 1400);
+        tracker.reset_period("tenant-1");
+        let status = tracker.status("tenant-1");
+        assert_eq!(status.tokens_carried_over, 0);
+        assert_eq!(status.tokens_limit, 1000);
+    }
+
+    #[test]
+    fn rollover_applies_when_the_period_ends_on_its_own() {
+        let tracker = rollover_tracker();
+        tracker.record("tenant-1", 300);
+
+        // The 60s period ends; the next access starts the new one.
+        age_period(&tracker, "tenant-1", 61);
+        let status = tracker.status("tenant-1");
+        assert_eq!(status.tokens_used, 0);
+        assert_eq!(status.tokens_limit, 1700);
+
+        // A whole period went by without a request: it carried the cap.
+        tracker.record("tenant-1", 1700);
+        age_period(&tracker, "tenant-1", 121);
+        assert_eq!(tracker.status("tenant-1").tokens_limit, 2000);
+    }
+
+    #[test]
+    fn without_rollover_nothing_carries_over() {
+        let tracker = TokenBudgetTracker::new(test_config(), "test-route");
+        tracker.record("tenant-1", 300);
+        tracker.reset_period("tenant-1");
+        let status = tracker.status("tenant-1");
+        assert_eq!(status.tokens_carried_over, 0);
+        assert_eq!(status.tokens_limit, 1000);
     }
 
     #[test]

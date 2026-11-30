@@ -2566,7 +2566,7 @@ fn parse_inference_routing(node: &kdl::KdlNode) -> Result<InferenceRouting> {
 ///     limit 1000000
 ///     alert-thresholds 0.80 0.90 0.95
 ///     enforce true
-///     rollover false
+///     rollover false      // true: unused tokens (up to `limit`) carry over
 ///     burst-allowance 0.10
 /// }
 /// ```

@@ -183,6 +183,30 @@ for details.
   request. It now shows the new period (#892).
 - The static file cache's `max_age` argument was ignored: entries went stale
   after the default hour whatever it was set to (#893).
+- Five metric families were registered and exported but never recorded
+  (#896). Each is now recorded, unscoped and with the `namespace` and
+  `service` of the request's route:
+  `zentinel_active_requests` / `zentinel_scoped_active_requests` (every
+  request, from its first hook to its access-log hook),
+  `zentinel_upstream_attempts_total` and its scoped twin (one per selection of
+  a target, retries and multiplexed MCP calls included),
+  `zentinel_upstream_failures_total` and its scoped twin (once per attempt,
+  where the failure counts against the target's circuit breaker; `reason` is
+  one of a fixed set), `zentinel_scoped_rate_limit_hits_total` (requests a
+  global, route or inference token rate limit refused; `policy` is `global`,
+  `route` or `inference`) and `zentinel_circuit_breaker_state` /
+  `zentinel_scoped_circuit_breaker_state` (0 closed, 1 open, 2 half-open,
+  updated after a target is selected and after a result is reported). The
+  circuit-breaker gauges are now labelled `upstream` and `target` instead of
+  the unused `component` and `route`.
+- An inference `budget` with `rollover #true` took the tokens a tenant left
+  unused off the next period's budget instead of adding them: 300 of 1000
+  used left 300 for the next period, not 1700. The unused tokens now raise the
+  next period's allowance, capped at one period's `limit` (a period in which
+  the tenant sent nothing carries the whole `limit`), and the check, alerts,
+  burst allowance and budget status count against that allowance. Routes with
+  `rollover` now let tenants use more tokens after a light period, not fewer
+  (#897).
 
 ### Added
 - Agent `response-body-mode "stream"` and `"hybrid"` / `"hybrid:<bytes>"`

@@ -87,6 +87,11 @@ the access log keep the method as it was received; only the metric label is
 reduced. `zentinel_scoped_requests_total` and
 `zentinel_scoped_request_duration_seconds` use the same values.
 
+The proxy counts a request in `zentinel_active_requests` from its first hook
+(`early_request_filter`) until its access-log hook (`logging`), or until the
+request is dropped if it never gets there: every request, proxied, builtin,
+static or refused.
+
 ### Upstream Metrics
 
 ```rust
@@ -95,9 +100,9 @@ metrics.record_upstream_attempt("backend", "api-route");
 
 // Record upstream failure
 metrics.record_upstream_failure(
-    "backend",     // upstream
-    "api-route",   // route
-    "timeout",     // reason
+    "backend",        // upstream
+    "api-route",      // route
+    "read_timeout",   // reason
 );
 
 // Record a request that was not sent again after an error
@@ -108,9 +113,24 @@ metrics.record_retry_refused("non_idempotent_method");
 
 ```
 zentinel_upstream_attempts_total{upstream="backend", route="api"}
-zentinel_upstream_failures_total{upstream="backend", route="api", reason="timeout"}
+zentinel_upstream_failures_total{upstream="backend", route="api", reason="read_timeout"}
 zentinel_upstream_retries_refused_total{reason="non_idempotent_method"}
 ```
+
+`zentinel_upstream_attempts_total` counts one attempt per selection of a
+target: the first try at a request and each retry, which is what the route's
+`max-attempts` counts. A multiplexed MCP tool call is counted under the
+upstream its prefix names.
+
+`zentinel_upstream_failures_total` counts an attempt that failed at the
+upstream, once, where the failure is counted against the target's circuit
+breaker: an error of the upstream itself while proxying, or a request that
+ended with an upstream error or a 5xx status. An error the client caused, a
+request an agent refused, and the first attempt at a request the upstream did
+not process (and that is sent again) are not counted. `reason` is one of
+`connect_timeout`, `connect_refused`, `connect_error`, `tls_error`,
+`read_timeout`, `write_timeout`, `read_error`, `write_error`,
+`connection_closed`, `h2_error`, `status_5xx`, `no_response` or `other`.
 
 `zentinel_upstream_retries_refused_total` counts requests that failed and were
 not sent again, most of them after they may have reached the upstream. `reason` is
@@ -130,17 +150,23 @@ too, and nothing had been sent to the upstream in that case.
 ```rust
 // Update circuit breaker state
 metrics.set_circuit_breaker_state(
-    "backend",     // component
-    "api-route",   // route
-    true,          // is_open
+    "backend",                    // upstream
+    "10.0.0.1:8080",              // target, as configured
+    CircuitBreakerState::Open,
 );
 ```
 
 **Prometheus Metrics:**
 
 ```
-zentinel_circuit_breaker_state{component="backend", route="api"} 1
+zentinel_circuit_breaker_state{upstream="backend", target="10.0.0.1:8080"} 1
 ```
+
+The value is 0 when the breaker is closed, 1 when it is open and 2 when it is
+half-open. The proxy updates it whenever it uses the target's breaker: after
+selecting the target (where an open breaker whose timeout has passed turns
+half-open) and after reporting an attempt's result (where it opens or closes).
+A target has a series once a request has been sent to it.
 
 ### Agent Metrics
 
@@ -383,11 +409,16 @@ metrics.record_request(
 // Record upstream attempt
 metrics.record_upstream_attempt("payment-gateway", "checkout-route", &scope);
 
-// Record rate limit hit
-metrics.record_rate_limit_hit("checkout-route", "default", &scope);
+// Record a request a rate limit refused
+metrics.record_rate_limit_hit("checkout-route", "route", &scope);
 
 // Update circuit breaker
-metrics.set_circuit_breaker_state("payment-gateway", false, &scope);
+metrics.set_circuit_breaker_state(
+    "payment-gateway",
+    "10.0.0.1:8080",
+    CircuitBreakerState::Closed,
+    &scope,
+);
 ```
 
 **Prometheus Metrics:**
@@ -395,10 +426,27 @@ metrics.set_circuit_breaker_state("payment-gateway", false, &scope);
 ```
 zentinel_scoped_requests_total{namespace="production", service="payments", route="checkout", method="POST", status="200"}
 zentinel_scoped_request_duration_seconds{namespace="production", service="payments", route="checkout", method="POST"}
+zentinel_scoped_active_requests{namespace="production", service="payments"}
 zentinel_scoped_upstream_attempts_total{namespace="production", service="payments", upstream="payment-gateway", route="checkout"}
-zentinel_scoped_rate_limit_hits_total{namespace="production", service="payments", route="checkout", policy="default"}
-zentinel_scoped_circuit_breaker_state{namespace="production", service="payments", upstream="payment-gateway"}
+zentinel_scoped_upstream_failures_total{namespace="production", service="payments", upstream="payment-gateway", route="checkout", reason="read_timeout"}
+zentinel_scoped_rate_limit_hits_total{namespace="production", service="payments", route="checkout", policy="route"}
+zentinel_scoped_circuit_breaker_state{namespace="production", service="payments", upstream="payment-gateway", target="10.0.0.1:8080"}
 ```
+
+The proxy records each scoped family where it records the unscoped one, with
+the `namespace` and `service` of the route the request matched (both empty for
+a global route). A request is counted in `zentinel_scoped_active_requests`
+under the global scope until its route is matched, so the scoped series add up
+to `zentinel_active_requests`. `zentinel_scoped_circuit_breaker_state` is the
+state as last seen by a request in that scope.
+
+`zentinel_scoped_rate_limit_hits_total` counts requests a rate limit refused:
+`policy` is `global` (the global limit), `route` (a route's own limit,
+including one keyed on the MCP tool or the A2A method) or `inference` (a
+token rate limit). It has no unscoped counterpart of its own: the same
+refusals are `zentinel_blocked_requests_total{reason="rate_limited"}` and
+`{reason="inference_rate_limited"}`. A limit with `action "log-only"` or
+`"delay"` refuses nothing and is not counted.
 
 ## Complete Metrics List
 
@@ -407,10 +455,10 @@ zentinel_scoped_circuit_breaker_state{namespace="production", service="payments"
 | `zentinel_request_duration_seconds` | Histogram | route, method (standard methods, or `<other>`) | Request latency |
 | `zentinel_requests_total` | Counter | route, method (standard methods, or `<other>`), status | Request count |
 | `zentinel_active_requests` | Gauge | - | Current in-flight |
-| `zentinel_upstream_attempts_total` | Counter | upstream, route | Upstream attempts |
-| `zentinel_upstream_failures_total` | Counter | upstream, route, reason | Upstream failures |
+| `zentinel_upstream_attempts_total` | Counter | upstream, route | Attempts at sending a request to an upstream |
+| `zentinel_upstream_failures_total` | Counter | upstream, route, reason | Attempts counted as failures against the target's circuit breaker |
 | `zentinel_upstream_retries_refused_total` | Counter | reason | Requests not sent again after an error |
-| `zentinel_circuit_breaker_state` | Gauge | component, route | CB state (0/1) |
+| `zentinel_circuit_breaker_state` | Gauge | upstream, target | CB state (0 closed, 1 open, 2 half-open) |
 | `zentinel_agent_latency_seconds` | Histogram | agent, event | Agent call latency |
 | `zentinel_agent_timeouts_total` | Counter | agent, event | Agent timeouts |
 | `zentinel_blocked_requests_total` | Counter | reason | Blocked requests |

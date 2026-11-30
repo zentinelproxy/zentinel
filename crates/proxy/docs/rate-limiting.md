@@ -462,7 +462,7 @@ zentinel_rate_limit_backend_latency_ms{backend="redis", quantile="0.99"} 2.5
 
 ```
 # State (0=closed, 1=open, 2=half-open)
-zentinel_circuit_breaker_state{upstream="backend", scope="production"} 0
+zentinel_circuit_breaker_state{upstream="backend", target="10.0.0.1:8080"} 0
 
 # Transitions
 zentinel_circuit_breaker_opens_total{upstream="backend"} 3
