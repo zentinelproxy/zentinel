@@ -149,6 +149,16 @@ for details.
   its tools out of a new client's `tools/list`. Merged listings carry
   `resultType`, `ttlMs: 0` and `cacheScope: "private"`, which `2026-07-28`
   requires.
+- `zentinel_scoped_requests_total` and
+  `zentinel_scoped_request_duration_seconds` were exported but always empty.
+  Each proxied request is now recorded in them where it is counted in
+  `zentinel_requests_total`, labelled with the namespace and service of its
+  route (both empty for a global route) (#891).
+- The token budget status of a tenant whose period had ended kept reporting
+  the old period's usage, and `exhausted` if it was spent, until its next
+  request. It now shows the new period (#892).
+- The static file cache's `max_age` argument was ignored: entries went stale
+  after the default hour whatever it was set to (#893).
 
 ### Added
 - Agent `response-body-mode "stream"` and `"hybrid"` / `"hybrid:<bytes>"`
