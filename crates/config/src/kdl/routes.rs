@@ -793,6 +793,9 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                 "audit" => {
                     config.audit = parse_mcp_audit(child)?;
                 }
+                "grant" => {
+                    config.grants.push(parse_mcp_grant(child)?);
+                }
                 // Scalars already read above; anything else is a mistake worth
                 // naming, since a silently ignored key in a security policy is
                 // how a policy stops applying without anyone noticing.
@@ -806,12 +809,16 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
                         "Unknown setting '{other}' in mcp block. Valid settings: \
                          require-validated-version, validate-param-headers, filter-tool-list, \
                          session-key, on-uninspectable-body, methods, tools, upstreams, \
-                         authorization, audit"
+                         authorization, audit, grant"
                     ))
                 }
             }
         }
     }
+
+    // After the loop: a grant may be written before the `authorization` it
+    // depends on.
+    config.validate_grants().map_err(|e| anyhow::anyhow!(e))?;
 
     Ok(config)
 }
@@ -851,6 +858,79 @@ fn parse_mcp_audit(node: &kdl::KdlNode) -> Result<McpAudit> {
         audit.arguments = value.parse().map_err(|e: String| anyhow::anyhow!(e))?;
     }
     Ok(audit)
+}
+
+/// Parse one `grant` of a route's `mcp` block.
+///
+/// ```kdl
+/// grant scope="mcp:call" {
+///     methods { allow "tools/call" "tools/list" }
+///     tools { allow "search" "fetch"; deny "deploy" }
+/// }
+/// grant client="https://app.example.com/client.json" { tools { deny "deploy" } }
+/// grant subject="ops-bot" { tools { allow "deploy" } }
+/// ```
+///
+/// The checks on the values are [`McpConfig::validate_grants`], shared with
+/// JSON and TOML configurations.
+fn parse_mcp_grant(node: &kdl::KdlNode) -> Result<crate::agentic::McpGrant> {
+    let mut grant = crate::agentic::McpGrant::default();
+    for entry in node.entries() {
+        let value = || {
+            entry
+                .value()
+                .as_string()
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mcp grant {}= takes a string",
+                        entry.name().map_or("", |n| n.value())
+                    )
+                })
+        };
+        let slot = match entry.name().map(|n| n.value()) {
+            Some("scope") => &mut grant.scope,
+            Some("client") => &mut grant.client,
+            Some("subject") => &mut grant.subject,
+            Some(other) => {
+                return Err(anyhow::anyhow!(
+                    "Unknown mcp grant property '{other}'. A grant matches by one of scope=, \
+                     client= or subject="
+                ))
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "mcp grant takes its match as a property: grant scope=\"mcp:call\" {{ ... }}"
+                ))
+            }
+        };
+        if slot.is_some() {
+            return Err(anyhow::anyhow!(
+                "each mcp grant matches by exactly one of scope=, client= or subject="
+            ));
+        }
+        *slot = Some(value()?);
+    }
+    if let Some(children) = node.children() {
+        reject_repeated(children, |name| matches!(name, "methods" | "tools"))?;
+        for child in children.nodes() {
+            match child.name().value() {
+                "methods" => {
+                    (grant.allowed_methods, grant.denied_methods) = parse_allow_deny(child)?;
+                }
+                "tools" => {
+                    (grant.allowed_tools, grant.denied_tools) = parse_allow_deny(child)?;
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Unknown setting '{other}' in mcp grant {}. Valid settings: methods, tools",
+                        grant.selector()
+                    ))
+                }
+            }
+        }
+    }
+    Ok(grant)
 }
 
 /// Settings an `mcp { authorization { } }` block takes.
@@ -3251,6 +3331,104 @@ mod tests {
                 ))
                 .expect_err("should refuse");
                 assert!(err.to_string().contains("authorization"), "{err}");
+            }
+        }
+
+        mod grants {
+            use super::*;
+
+            const AUTH: &str = "      authorization {\n\
+                 \x20       resource \"https://gw.example.com/mcp\"\n\
+                 \x20       authorization-server \"https://auth.example.com\"\n\
+                 \x20       jwks-uri \"https://auth.example.com/jwks.json\"\n\
+                 \x20       scopes-supported \"mcp:read\" \"mcp:call\"\n\
+                 \x20     }";
+
+            fn mcp(body: &str) -> String {
+                format!("    mcp {{\n{body}\n    }}")
+            }
+
+            fn refused(body: &str) -> String {
+                route_result(&mcp(body))
+                    .expect_err("should refuse")
+                    .to_string()
+            }
+
+            #[test]
+            fn grants_are_read_with_their_lists() {
+                let route = route_with(&mcp(&format!(
+                    "      grant scope=\"mcp:call\" {{\n\
+                     \x20       methods {{ allow \"tools/call\" \"tools/list\"; }}\n\
+                     \x20       tools {{ allow \"search\" \"fetch\"; deny \"deploy\"; }}\n\
+                     \x20     }}\n\
+                     \x20     grant client=\"https://app.example.com/c.json\" {{ tools {{ deny \"fetch\"; }} }}\n\
+                     \x20     grant subject=\"ops-bot\" {{ tools {{ allow \"deploy\"; }} }}\n{AUTH}"
+                )));
+                let grants = route.mcp.expect("mcp").grants;
+                assert_eq!(grants.len(), 3);
+                assert_eq!(grants[0].scope.as_deref(), Some("mcp:call"));
+                assert_eq!(grants[0].allowed_methods, ["tools/call", "tools/list"]);
+                assert_eq!(grants[0].allowed_tools, ["search", "fetch"]);
+                assert_eq!(grants[0].denied_tools, ["deploy"]);
+                assert_eq!(
+                    grants[1].client.as_deref(),
+                    Some("https://app.example.com/c.json")
+                );
+                assert_eq!(grants[1].denied_tools, ["fetch"]);
+                assert_eq!(grants[2].subject.as_deref(), Some("ops-bot"));
+            }
+
+            #[test]
+            fn a_grant_needs_authorization() {
+                let err = refused("      grant scope=\"mcp:call\" { tools { allow \"search\"; } }");
+                assert!(err.contains("needs an 'authorization' block"), "{err}");
+            }
+
+            #[test]
+            fn a_grant_matches_by_exactly_one_selector() {
+                for grant in [
+                    "grant { tools { allow \"a\"; } }",
+                    "grant \"mcp:call\" { tools { allow \"a\"; } }",
+                    "grant scope=\"mcp:call\" client=\"c\" { tools { allow \"a\"; } }",
+                    "grant scope=\"mcp:call\" scope=\"mcp:read\" { tools { allow \"a\"; } }",
+                    "grant audience=\"x\" { tools { allow \"a\"; } }",
+                ] {
+                    let err = refused(&format!("      {grant}\n{AUTH}"));
+                    assert!(
+                        err.contains("scope=") || err.contains("property"),
+                        "{grant}: {err}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_grant_scope_must_be_supported_and_valid() {
+                let err = refused(&format!(
+                    "      grant scope=\"mcp:write\" {{ tools {{ allow \"a\"; }} }}\n{AUTH}"
+                ));
+                assert!(
+                    err.contains("not in the authorization's scopes-supported"),
+                    "{err}"
+                );
+                let err = refused(&format!(
+                    "      grant scope=\"two words\" {{ tools {{ allow \"a\"; }} }}\n{AUTH}"
+                ));
+                assert!(err.contains("not a valid scope"), "{err}");
+            }
+
+            #[test]
+            fn an_empty_or_repeated_grant_is_refused() {
+                let err = refused(&format!("      grant scope=\"mcp:call\"\n{AUTH}"));
+                assert!(err.contains("gives and refuses nothing"), "{err}");
+                let err = refused(&format!(
+                    "      grant scope=\"mcp:call\" {{ tools {{ allow \"a\"; }} }}\n\
+                     \x20     grant scope=\"mcp:call\" {{ tools {{ allow \"b\"; }} }}\n{AUTH}"
+                ));
+                assert!(err.contains("written twice"), "{err}");
+                let err = refused(&format!(
+                    "      grant scope=\"mcp:call\" {{ upstreams {{ }} }}\n{AUTH}"
+                ));
+                assert!(err.contains("Valid settings: methods, tools"), "{err}");
             }
         }
 

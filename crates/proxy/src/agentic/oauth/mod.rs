@@ -371,6 +371,28 @@ impl RouteAuth {
     }
 }
 
+/// The `WWW-Authenticate` challenge for a request the caller's grants do not
+/// cover (RFC 6750 §3.1, MCP "Scope Challenge Handling"): `scopes` are the
+/// scopes that would let it through, and are left out when none would.
+pub fn insufficient_scope_challenge(auth: &McpAuthorization, scopes: &[String]) -> String {
+    let mut challenge = "Bearer error=\"insufficient_scope\"".to_string();
+    // Grant scopes are checked to be scope tokens at load, so they are safe
+    // to quote; one that somehow is not is left out rather than break the
+    // header.
+    let scopes: Vec<&str> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|s| zentinel_config::agentic::is_scope_token(s))
+        .collect();
+    if !scopes.is_empty() {
+        challenge.push_str(&format!(", scope=\"{}\"", scopes.join(" ")));
+    }
+    if let Some(metadata) = auth.metadata_url() {
+        challenge.push_str(&format!(", resource_metadata=\"{metadata}\""));
+    }
+    challenge
+}
+
 /// The bearer token of a request (RFC 6750 §2.1).
 ///
 /// A request with no `Authorization`, or one for another scheme, has no

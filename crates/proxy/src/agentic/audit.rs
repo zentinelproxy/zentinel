@@ -47,9 +47,9 @@ pub fn is_audited(method: &str) -> bool {
 
 /// What became of a call.
 ///
-/// `allowed`, `denied` and `rate_limited` are the decisions of
-/// `zentinel_mcp_calls_total`; the others name what that metric does not
-/// count separately.
+/// `allowed`, `denied`, `rate_limited` and `insufficient_scope` are
+/// decisions of `zentinel_mcp_calls_total` too; the others name what that
+/// metric does not count separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     /// Forwarded to the upstream.
@@ -61,6 +61,9 @@ pub enum Decision {
     RateLimited,
     /// Refused by one of the route's agents after the call was read.
     AgentRefused,
+    /// Within the route's policy, but not allowed by the grants of the
+    /// caller's access token.
+    InsufficientScope,
     /// On a multiplexing route: the name carries no upstream's prefix, or the
     /// method cannot be served there.
     Unroutable,
@@ -77,6 +80,7 @@ impl Decision {
             Self::Denied => "denied",
             Self::RateLimited => "rate_limited",
             Self::AgentRefused => "agent_refused",
+            Self::InsufficientScope => "insufficient_scope",
             Self::Unroutable => "unroutable",
             Self::UpstreamUnavailable => "upstream_unavailable",
         }
@@ -550,6 +554,7 @@ mod tests {
             Decision::Denied,
             Decision::RateLimited,
             Decision::AgentRefused,
+            Decision::InsufficientScope,
             Decision::Unroutable,
             Decision::UpstreamUnavailable,
         ]
@@ -563,6 +568,7 @@ mod tests {
                 "denied",
                 "rate_limited",
                 "agent_refused",
+                "insufficient_scope",
                 "unroutable",
                 "upstream_unavailable"
             ]

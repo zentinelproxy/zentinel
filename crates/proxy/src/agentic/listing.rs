@@ -28,7 +28,9 @@ use std::collections::HashSet;
 use serde_json::Value;
 use zentinel_config::agentic::McpConfig;
 
+use super::grants::{call_method, Granted};
 use super::mcp::permitted;
+use super::oauth::CallerIdentity;
 
 /// Largest listing response the proxy will buffer in order to rewrite it.
 ///
@@ -79,6 +81,12 @@ pub struct Plan {
     pub allowed: HashSet<String>,
     /// Tools and resources refused, applied after `allowed`.
     pub denied: HashSet<String>,
+    /// What the caller was granted, on a route with `grant` entries: an
+    /// entry is kept only if the caller may use it as well.
+    pub granted: Option<Granted>,
+    /// The method the listed entries are used with (`tools/call` for
+    /// `tools/list`).
+    pub call: Option<&'static str>,
 }
 
 impl Plan {
@@ -89,21 +97,53 @@ impl Plan {
     /// the response path so it can be tested against a parsed route. The gap
     /// between what an operator wrote and what the proxy enforced is what made
     /// the module next door dead code for a release.
-    pub fn for_method(cfg: &McpConfig, method: &str, framing: Framing) -> Option<Self> {
-        if !cfg.filter_tool_list {
-            return None;
-        }
+    ///
+    /// On a route with `grant` entries the listing is also cut down to what
+    /// `caller` was granted, whatever `filter-tool-list` says; a caller that
+    /// is not known is granted nothing.
+    pub fn for_method(
+        cfg: &McpConfig,
+        caller: Option<&CallerIdentity>,
+        method: &str,
+        framing: Framing,
+    ) -> Option<Self> {
+        // `filter-tool-list` governs the route's own lists only. A caller's
+        // grants always cut the listing down: advertising to a caller what it
+        // may not use would hand it an inventory it was not granted.
+        let route_filters =
+            cfg.filter_tool_list && !(cfg.allowed_tools.is_empty() && cfg.denied_tools.is_empty());
+        let granted = (!cfg.grants.is_empty()).then(|| Granted::for_caller(&cfg.grants, caller));
         // A route that permits everything hides nothing, and must not pay to
         // buffer a response in order to discover that.
-        if cfg.allowed_tools.is_empty() && cfg.denied_tools.is_empty() {
+        if !route_filters && granted.is_none() {
             return None;
         }
+        let list = |names: &[String]| match route_filters {
+            true => names.iter().cloned().collect(),
+            false => HashSet::new(),
+        };
         Some(Self {
             field: listed_field(method)?,
             framing,
-            allowed: cfg.allowed_tools.iter().cloned().collect(),
-            denied: cfg.denied_tools.iter().cloned().collect(),
+            allowed: list(&cfg.allowed_tools),
+            denied: list(&cfg.denied_tools),
+            granted,
+            call: call_method(method),
         })
+    }
+
+    /// Whether the entry named `name` stays in the listing.
+    pub fn keeps(&self, name: &str) -> bool {
+        permitted(name, &self.allowed, &self.denied)
+            && self
+                .granted
+                .as_ref()
+                .is_none_or(|g| g.permits(self.call, Some(name)))
+    }
+
+    /// Remove from `body` the entries this plan hides.
+    pub fn filter(&self, body: &[u8]) -> Filtered {
+        filter_with(body, self.framing, self.field, &|name| self.keeps(name))
     }
 }
 
@@ -136,23 +176,30 @@ pub fn filter(
     allowed: &HashSet<String>,
     denied: &HashSet<String>,
 ) -> Filtered {
+    filter_with(body, framing, field, &|name| {
+        permitted(name, allowed, denied)
+    })
+}
+
+/// Remove the entries `keep` refuses.
+fn filter_with(
+    body: &[u8],
+    framing: Framing,
+    field: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> Filtered {
     match framing {
-        Framing::Json => filter_json(body, field, allowed, denied),
-        Framing::Sse => filter_sse(body, field, allowed, denied),
+        Framing::Json => filter_json(body, field, keep),
+        Framing::Sse => filter_sse(body, field, keep),
     }
 }
 
-fn filter_json(
-    body: &[u8],
-    field: &str,
-    allowed: &HashSet<String>,
-    denied: &HashSet<String>,
-) -> Filtered {
+fn filter_json(body: &[u8], field: &str, keep: &dyn Fn(&str) -> bool) -> Filtered {
     let Ok(mut doc) = serde_json::from_slice::<Value>(body) else {
         return Filtered::Unfilterable("listing response is not valid JSON");
     };
 
-    match filter_document(&mut doc, field, allowed, denied) {
+    match filter_document(&mut doc, field, keep) {
         Removed::None => Filtered::Unchanged,
         Removed::Some(hidden) => match serde_json::to_vec(&doc) {
             Ok(body) => Filtered::Rewritten { body, hidden },
@@ -166,12 +213,7 @@ fn filter_json(
 /// A JSON-RPC response may be split across several `data:` lines, which the SSE
 /// grammar joins with a newline. They are re-emitted as one line, which is the
 /// same event to any conforming client.
-fn filter_sse(
-    body: &[u8],
-    field: &str,
-    allowed: &HashSet<String>,
-    denied: &HashSet<String>,
-) -> Filtered {
+fn filter_sse(body: &[u8], field: &str, keep: &dyn Fn(&str) -> bool) -> Filtered {
     let Ok(text) = std::str::from_utf8(body) else {
         return Filtered::Unfilterable("event stream is not valid UTF-8");
     };
@@ -212,7 +254,7 @@ fn filter_sse(
             // stream -- passes through untouched.
             match serde_json::from_str::<Value>(&data) {
                 Ok(mut doc) => {
-                    if let Removed::Some(n) = filter_document(&mut doc, field, allowed, denied) {
+                    if let Removed::Some(n) = filter_document(&mut doc, field, keep) {
                         hidden += n;
                         match serde_json::to_string(&doc) {
                             Ok(s) => data = s,
@@ -309,12 +351,7 @@ enum Removed {
 }
 
 /// Filter `result.<field>` in place, if this document has one.
-fn filter_document(
-    doc: &mut Value,
-    field: &str,
-    allowed: &HashSet<String>,
-    denied: &HashSet<String>,
-) -> Removed {
+fn filter_document(doc: &mut Value, field: &str, keep: &dyn Fn(&str) -> bool) -> Removed {
     let Some(entries) = doc
         .get_mut("result")
         .and_then(|r| r.get_mut(field))
@@ -327,7 +364,7 @@ fn filter_document(
     // An entry whose identity cannot be read is kept. Hiding it would be a
     // guess, and the enforcer would not refuse a call it cannot name either.
     entries.retain(|e| match identity(e) {
-        Some(name) => permitted(name, allowed, denied),
+        Some(name) => keep(name),
         None => true,
     });
     let hidden = before - entries.len();
@@ -647,7 +684,7 @@ mod tests {
     #[test]
     fn a_route_that_names_tools_gets_a_plan_that_hides_the_rest() {
         let c = cfg(&["get_weather"], &[]);
-        let plan = Plan::for_method(&c, "tools/list", Framing::Json).expect("a plan");
+        let plan = Plan::for_method(&c, None, "tools/list", Framing::Json).expect("a plan");
         let body = tools_list(&["get_weather", "execute_sql"]);
         let Filtered::Rewritten { body, hidden } =
             filter(&body, plan.framing, plan.field, &plan.allowed, &plan.denied)
@@ -662,7 +699,9 @@ mod tests {
     /// no plan, so no response is ever buffered.
     #[test]
     fn a_route_naming_no_tools_is_never_buffered() {
-        assert!(Plan::for_method(&McpConfig::default(), "tools/list", Framing::Json).is_none());
+        assert!(
+            Plan::for_method(&McpConfig::default(), None, "tools/list", Framing::Json).is_none()
+        );
     }
 
     #[test]
@@ -671,15 +710,19 @@ mod tests {
             filter_tool_list: false,
             ..cfg(&["get_weather"], &[])
         };
-        assert!(Plan::for_method(&c, "tools/list", Framing::Json).is_none());
+        assert!(Plan::for_method(&c, None, "tools/list", Framing::Json).is_none());
     }
 
     /// A route may forbid a tool without listing what it allows.
     #[test]
     fn a_denylist_alone_is_enough_to_get_a_plan() {
-        assert!(
-            Plan::for_method(&cfg(&[], &["execute_sql"]), "tools/list", Framing::Json).is_some()
-        );
+        assert!(Plan::for_method(
+            &cfg(&[], &["execute_sql"]),
+            None,
+            "tools/list",
+            Framing::Json
+        )
+        .is_some());
     }
 
     /// Only listing methods produce a plan; a `tools/call` response is not a
@@ -687,8 +730,91 @@ mod tests {
     #[test]
     fn a_non_listing_method_produces_no_plan() {
         let c = cfg(&["get_weather"], &[]);
-        assert!(Plan::for_method(&c, "tools/call", Framing::Json).is_none());
-        assert!(Plan::for_method(&c, "initialize", Framing::Json).is_none());
+        assert!(Plan::for_method(&c, None, "tools/call", Framing::Json).is_none());
+        assert!(Plan::for_method(&c, None, "initialize", Framing::Json).is_none());
+    }
+
+    /// On a route with grants the listing shows what the route allows and the
+    /// caller was granted, even when the route names no tools itself; and the
+    /// route's deny still wins over a grant.
+    #[test]
+    fn a_route_with_grants_lists_what_the_caller_was_granted() {
+        use zentinel_config::agentic::McpGrant;
+        let c = McpConfig {
+            grants: vec![McpGrant {
+                scope: Some("mcp:call".into()),
+                allowed_tools: vec!["search".into(), "fetch".into(), "deploy".into()],
+                ..McpGrant::default()
+            }],
+            ..cfg(&[], &["deploy"])
+        };
+        let caller = |scopes: &[&str]| CallerIdentity {
+            subject: None,
+            client_id: None,
+            issuer: "https://auth.example.com".into(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            jti: None,
+            expires_at: 0,
+        };
+        let body = tools_list(&["search", "fetch", "deploy", "other"]);
+
+        let plan = Plan::for_method(
+            &c,
+            Some(&caller(&["mcp:call"])),
+            "tools/list",
+            Framing::Json,
+        )
+        .expect("a plan");
+        let Filtered::Rewritten { body: out, hidden } = plan.filter(&body) else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!(hidden, 2);
+        assert_eq!(names_in(&out), ["search", "fetch"]);
+
+        let plan =
+            Plan::for_method(&c, Some(&caller(&[])), "tools/list", Framing::Json).expect("a plan");
+        let Filtered::Rewritten { body: out, .. } = plan.filter(&body) else {
+            panic!("expected a rewrite");
+        };
+        assert!(names_in(&out).is_empty());
+
+        let plan = Plan::for_method(&c, None, "tools/list", Framing::Json).expect("a plan");
+        assert!(matches!(
+            plan.filter(&body),
+            Filtered::Rewritten { hidden: 4, .. }
+        ));
+    }
+
+    /// `filter-tool-list #false` turns off the route's own filtering, not the
+    /// caller's grants.
+    #[test]
+    fn grants_filter_a_listing_even_with_the_setting_off() {
+        use zentinel_config::agentic::McpGrant;
+        let c = McpConfig {
+            filter_tool_list: false,
+            grants: vec![McpGrant {
+                scope: Some("mcp:call".into()),
+                allowed_tools: vec!["search".into(), "secret".into()],
+                ..McpGrant::default()
+            }],
+            ..cfg(&[], &["secret"])
+        };
+        let caller = CallerIdentity {
+            subject: None,
+            client_id: None,
+            issuer: "https://auth.example.com".into(),
+            scopes: vec!["mcp:call".into()],
+            jti: None,
+            expires_at: 0,
+        };
+        let plan =
+            Plan::for_method(&c, Some(&caller), "tools/list", Framing::Json).expect("a plan");
+        let body = tools_list(&["search", "secret", "deploy"]);
+        let Filtered::Rewritten { body: out, .. } = plan.filter(&body) else {
+            panic!("expected a rewrite");
+        };
+        // `secret` is the route's to hide, and the route said not to.
+        assert_eq!(names_in(&out), ["search", "secret"]);
     }
 
     #[test]

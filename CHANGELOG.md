@@ -161,7 +161,7 @@ for details.
   `typ` `at+jwt` unless `require-at-jwt-typ #false` is set, which many
   authorization servers (sending `typ` `JWT`) need. Two routes may not share
   a `resource`. Any valid token gets the route's
-  policy; per-scope grants come later. Metrics:
+  policy unless the route has grants (below). Metrics:
   `zentinel_mcp_auth_decisions_total{route,outcome}`,
   `zentinel_mcp_auth_jwks_refresh_total{route,result}`,
   `zentinel_mcp_auth_jwks_age_seconds{route}`.
@@ -174,11 +174,28 @@ for details.
   route), a digest of the MCP session id (never the id or the gateway's
   session token), the caller of a route with `authorization` (`sub`,
   `client_id`, `iss`; never the token), the decision (`allowed`, `denied`,
-  `rate_limited`, `agent_refused`, `unroutable`, `upstream_unavailable`), the
+  `rate_limited`, `agent_refused`, `insufficient_scope` (with the grants
+  below), `unroutable`, `upstream_unavailable`), the
   upstream's status, the status the client got, and the duration. Arguments
   and results are never written; `mcp { audit { arguments "size" } }` adds
   their size, `"hash"` their size and SHA-256. Names are cut to 256 bytes.
   `log-mcp-calls #false` in `audit-log` turns the events off.
+- MCP authorization grants (#793, phase 2): `grant scope="..."`,
+  `grant client="..."` (`client_id`, or `azp`) and `grant subject="..."`
+  in an `mcp` block with `authorization`, each with `methods` and `tools`
+  allow and deny lists. A request is allowed when one grant the caller
+  matches allows both its method and its tool, and no grant it matches denies
+  either; grants are never pooled. A caller matching no grant can only
+  `initialize`, `ping`, `server/discover` and send notifications. A call outside the caller's grants gets `403` with
+  `WWW-Authenticate: Bearer error="insufficient_scope", scope="...",
+  resource_metadata="..."` naming the caller's scopes and those that would
+  allow it (a JSON-RPC error body on a route with `upstreams`);
+  `tools/list`, `resources/list` and `prompts/list` show only what the
+  caller may use, on plain and multiplexing routes, whatever
+  `filter-tool-list` says. A `grant` without `authorization` is a configuration
+  error, in KDL, JSON and TOML. Refusals are counted as `insufficient_scope`
+  in `zentinel_mcp_auth_decisions_total` and `zentinel_mcp_calls_total`,
+  and as the `mcp_call` audit decision `insufficient_scope`.
 
 ### Documentation
 - A2A streaming (#796): policy and method-keyed rate limits apply when a
