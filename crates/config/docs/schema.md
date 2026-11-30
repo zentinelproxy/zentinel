@@ -313,7 +313,7 @@ beside `policies`. A `cache` block inside `policies` is not read.
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching for this route |
-| `default-ttl-secs` | `u64` | `3600` | Default TTL in seconds, for a response without `max-age` or `s-maxage`. At most 2147483648 (2^31); a larger value is applied as 2147483648, with a warning at startup |
+| `default-ttl-secs` | `u64` | `3600` | Default TTL in seconds, for a response without `max-age` or `s-maxage`. At most 2147483648 (2^31); a larger value is applied as 2147483648, with a warning at startup and at every reload |
 | `max-size-bytes` | `usize` | - | Max cached response size |
 | `cacheable-methods` | `[string]` | `["GET", "HEAD"]` | HTTP methods to cache |
 | `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache (each 100 to 599) |
@@ -327,6 +327,19 @@ beside `policies`. A `cache` block inside `policies` is not read.
 Other names are not settings and are reported as unknown keys by
 `zentinel lint`: `ttl-secs` (the TTL is `default-ttl-secs`),
 `respect-cache-control` and `ignore-no-cache`.
+
+A reload applies a route's `cache` block, as it applies the rest of the route:
+turning the cache on or off, changing a setting, and adding or removing a route
+take effect without a restart. A response already in the cache storage is not
+removed by a reload. The route's `enabled`, `cacheable-methods`,
+`exclude-extensions` and `exclude-paths` decide at once whether a request is
+answered from the cache, stored responses included: a route whose cache is off
+does not serve them, and does again if the cache is turned on before they expire
+or are evicted. `cacheable-status-codes`, `default-ttl-secs` and the stale
+periods apply when a response is stored, so only to responses stored after the
+reload; an earlier one is served until the lifetime it was stored with ends or
+it is evicted. The top-level `cache` block (storage) is read at startup and
+needs a restart.
 
 Responses to requests with `Authorization` (unless `Cache-Control` has `public`, `s-maxage` or `must-revalidate`), responses with `Set-Cookie`, and responses with `Vary: *` are not stored. Any other `Vary` keeps one entry per value of the request headers it names. See [What the Response Cache Stores](kdl-format.md#what-the-response-cache-stores).
 

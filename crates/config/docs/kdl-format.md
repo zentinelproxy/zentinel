@@ -817,6 +817,8 @@ route "api" {
 
 The `exclude-extensions` and `exclude-paths` options are useful when a broad route pattern (e.g., `path-prefix "/"`) should cache most content but skip certain dynamic paths or file types.
 
+A reload applies a route's `cache` block (see [RouteCacheConfig](schema.md#routecacheconfig)). The top-level `cache` block, which sets the storage, needs a restart.
+
 #### What the Response Cache Stores
 
 The response cache is shared by every client of a route, so it follows the shared-cache rules of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) sections 3.5 and 4.1. In addition to those rules, Zentinel does not store a response with `Set-Cookie`. All of this applies on top of the route's `cacheable-methods` and `cacheable-status-codes` and the response's own `Cache-Control` (`no-store`, `no-cache` and `private` are read by directive name on every `Cache-Control` line):
@@ -834,7 +836,7 @@ Each `Vary` variant is a separate entry, bounded by the cache's size and evictio
 
 To have a response to a request with `Authorization` stored, the upstream returns `Cache-Control: public` (or `s-maxage`). To have a response that sets a cookie stored, it must not send `Set-Cookie` on that response. A request with a `Cookie` header is cached like any other: if the response depends on the cookie, the upstream returns `Vary: Cookie`, or the route excludes the path with `exclude-paths`. To avoid per-value entries on a path, the upstream can stop sending `Vary` on it, but only if the response does not depend on that header.
 
-A response stays fresh for the `max-age` (or `s-maxage`) of its `Cache-Control`, or for `default-ttl-secs` when it has neither. A lifetime longer than 2147483648 seconds (2^31, about 68 years), including a `max-age` that is a number too large for 64 bits, is applied as 2147483648 seconds. That is the value [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) section 1.2.2 allows for a delta-seconds value a cache cannot represent; Zentinel uses it as the limit for every lifetime. A `default-ttl-secs` above it is logged at startup (`default-ttl-secs is longer than the cache applies`), with the value applied.
+A response stays fresh for the `max-age` (or `s-maxage`) of its `Cache-Control`, or for `default-ttl-secs` when it has neither. A lifetime longer than 2147483648 seconds (2^31, about 68 years), including a `max-age` that is a number too large for 64 bits, is applied as 2147483648 seconds. That is the value [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) section 1.2.2 allows for a delta-seconds value a cache cannot represent; Zentinel uses it as the limit for every lifetime. A `default-ttl-secs` above it is logged at startup and at every reload (`default-ttl-secs is longer than the cache applies`), with the value applied.
 
 Entries that an earlier version wrote to a `disk` or `hybrid` cache are still served until they expire. To stop that, stop Zentinel and empty `disk-path`.
 

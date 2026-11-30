@@ -266,6 +266,10 @@ impl ZentinelProxy {
         // which rebuilds its limiters from every reloaded config.
         let rate_limit_manager = Arc::new(Self::initialize_rate_limiters(&config));
 
+        // Initialize cache manager. Built before the reload handler, which
+        // registers the cache settings of every reloaded config's routes.
+        let cache_manager = Arc::new(Self::initialize_cache_manager(&config));
+
         // Initialize service type components. Built before the reload
         // handler, which rebuilds them from every reloaded config (#572).
         let route_components = RouteComponents::from_config(&config);
@@ -307,6 +311,7 @@ impl ZentinelProxy {
             upstream_pools.clone(),
             health_check_runner.clone(),
             rate_limit_manager.clone(),
+            cache_manager.clone(),
             agent_manager.clone(),
             route_components,
             geo_filter_manager.clone(),
@@ -387,9 +392,6 @@ impl ZentinelProxy {
 
         // Get trace ID format from config
         let trace_id_format = config.server.trace_id_format;
-
-        // Initialize cache manager
-        let cache_manager = Arc::new(Self::initialize_cache_manager(&config));
 
         // Initialize fallback metrics (best-effort, log warning if fails)
         if let Err(e) = init_fallback_metrics() {
@@ -543,6 +545,7 @@ impl ZentinelProxy {
         upstream_pools: Registry<UpstreamPool>,
         health_check_runner: Arc<HealthCheckRunner>,
         rate_limit_manager: Arc<RateLimitManager>,
+        cache_manager: Arc<CacheManager>,
         agent_manager: Arc<AgentManager>,
         route_components: RouteComponents,
         geo_filter_manager: Arc<GeoFilterManager>,
@@ -768,16 +771,17 @@ impl ZentinelProxy {
                     // Everything the new routes refer to goes in before them, and
                     // what the new configuration no longer lists comes out after
                     // them: a route the reload added, or whose error pages,
-                    // schema, static files, limit, health check or upstream it
-                    // changed, is never served without them, and a route of the
-                    // previous configuration keeps what it uses until the swap.
-                    // That holds for the route components, the rate limiters,
-                    // the health checks, the upstream pools, the geo filters and
-                    // the agents. The one exception is a route the new
-                    // configuration still lists that no longer has a component
-                    // of a kind (its `api-schema` was taken out, or a handler
-                    // now serves it instead of static files): it loses that
-                    // component before the swap (`RouteComponents::reconcile`).
+                    // schema, static files, limit, cache settings, health check or
+                    // upstream it changed, is never served without them, and a
+                    // route of the previous configuration keeps what it uses
+                    // until the swap. That holds for the route components, the
+                    // rate limiters, the route cache settings, the health checks,
+                    // the upstream pools, the geo filters and the agents. The one
+                    // exception is a route the new configuration still lists that
+                    // no longer has a component of a kind (its `api-schema` was
+                    // taken out, or a handler now serves it instead of static
+                    // files): it loses that component before the swap
+                    // (`RouteComponents::reconcile`).
                     //
                     // Each route's error pages, API schema validator and
                     // static file server, rebuilt before its routes go live.
@@ -793,6 +797,17 @@ impl ZentinelProxy {
                     // limiters keep their buckets.
                     let new_limiters = Self::initialize_rate_limiters(&new_config);
                     let mut limiter_changes = rate_limit_manager.add_listed(&new_limiters);
+
+                    // Each route's cache settings (its `cache` block, or the
+                    // defaults of its service type) were registered once at
+                    // startup, so a change to them only took effect after a
+                    // restart, and a route added by a reload was never cached.
+                    // A route the new configuration still lists gets its new
+                    // settings at once, whether its cache is now on or off. The
+                    // ones of a route it drops stay until those routes are gone.
+                    // Responses already in the cache stay as they are.
+                    let new_cache_configs = Self::route_cache_configs(&new_config);
+                    cache_manager.add_listed(&new_cache_configs);
 
                     // Start added health checks and restart changed ones. They
                     // run whether or not the pools below could be built, so a
@@ -867,6 +882,16 @@ impl ZentinelProxy {
                         removed = component_changes.removed,
                         unchanged = component_changes.unchanged,
                         "Route components reloaded"
+                    );
+
+                    // Only now, with the routes that used them gone, drop the cache
+                    // settings of the routes the new configuration dropped.
+                    let cache_removed = cache_manager.remove_unlisted(&new_cache_configs);
+                    info!(
+                        registered = new_cache_configs.len(),
+                        enabled = new_cache_configs.values().filter(|c| c.enabled).count(),
+                        removed = cache_removed,
+                        "Route cache settings reloaded"
                     );
 
                     // Only now, with the routes that named them gone, drop the geo
@@ -1162,6 +1187,96 @@ impl ZentinelProxy {
         manager
     }
 
+    /// The cache settings of one route: its own `cache` block if it has one,
+    /// otherwise the defaults of its service type.
+    ///
+    /// Startup and every reload build them here, and so they warn alike: about
+    /// an `exclude-paths` pattern that does not compile, which is left out, and
+    /// about a `default-ttl-secs` longer than the cache applies.
+    fn route_cache_config(route: &zentinel_config::RouteConfig) -> CacheConfig {
+        // Use per-route cache config if present, otherwise fall back to service-type defaults
+        let cache_config = if let Some(ref rc) = route.policies.cache {
+            // Pre-compile exclude_paths glob patterns into regex at registration time
+            let exclude_paths = rc
+                .exclude_paths
+                .iter()
+                .filter_map(|pattern| {
+                    let regex_str = crate::cache::compile_glob_to_regex(pattern);
+                    match regex::Regex::new(&regex_str) {
+                        Ok(re) => Some(re),
+                        Err(e) => {
+                            warn!(
+                                route_id = %route.id,
+                                pattern = %pattern,
+                                error = %e,
+                                "Failed to compile cache exclude-path pattern"
+                            );
+                            None
+                        }
+                    }
+                })
+                .collect();
+
+            CacheConfig {
+                enabled: rc.enabled,
+                default_ttl_secs: rc.default_ttl_secs,
+                max_size_bytes: rc.max_size_bytes,
+                cache_private: rc.cache_private,
+                stale_while_revalidate_secs: rc.stale_while_revalidate_secs,
+                stale_if_error_secs: rc.stale_if_error_secs,
+                cacheable_methods: rc.cacheable_methods.clone(),
+                cacheable_status_codes: rc.cacheable_status_codes.clone(),
+                exclude_extensions: rc.exclude_extensions.clone(),
+                exclude_paths,
+            }
+        } else {
+            match route.service_type {
+                zentinel_config::ServiceType::Static => CacheConfig {
+                    enabled: true,
+                    default_ttl_secs: 3600,
+                    max_size_bytes: 50 * 1024 * 1024, // 50MB for static
+                    stale_while_revalidate_secs: 60,
+                    stale_if_error_secs: 300,
+                    ..Default::default()
+                },
+                zentinel_config::ServiceType::Api => CacheConfig {
+                    enabled: false,
+                    default_ttl_secs: 60,
+                    ..Default::default()
+                },
+                zentinel_config::ServiceType::Web => CacheConfig {
+                    enabled: false,
+                    default_ttl_secs: 300,
+                    ..Default::default()
+                },
+                _ => CacheConfig::default(),
+            }
+        };
+
+        if cache_config.enabled {
+            // `CacheManager::calculate_ttl` applies at most this lifetime.
+            let applied_ttl_secs = cache_config.applied_default_ttl_secs();
+            if applied_ttl_secs != cache_config.default_ttl_secs {
+                warn!(
+                    route_id = %route.id,
+                    configured_ttl_secs = cache_config.default_ttl_secs,
+                    applied_ttl_secs = applied_ttl_secs,
+                    "default-ttl-secs is longer than the cache applies; the longest lifetime is used"
+                );
+            }
+        }
+        cache_config
+    }
+
+    /// The cache settings of every route of `config`, by route id.
+    fn route_cache_configs(config: &Config) -> HashMap<String, CacheConfig> {
+        config
+            .routes
+            .iter()
+            .map(|route| (route.id.clone(), Self::route_cache_config(route)))
+            .collect()
+    }
+
     /// Initialize cache manager from configuration
     fn initialize_cache_manager(config: &Config) -> CacheManager {
         let manager = CacheManager::new();
@@ -1169,82 +1284,12 @@ impl ZentinelProxy {
         let mut enabled_count = 0;
 
         for route in &config.routes {
-            // Use per-route cache config if present, otherwise fall back to service-type defaults
-            let cache_config = if let Some(ref rc) = route.policies.cache {
-                // Pre-compile exclude_paths glob patterns into regex at registration time
-                let exclude_paths = rc
-                    .exclude_paths
-                    .iter()
-                    .filter_map(|pattern| {
-                        let regex_str = crate::cache::compile_glob_to_regex(pattern);
-                        match regex::Regex::new(&regex_str) {
-                            Ok(re) => Some(re),
-                            Err(e) => {
-                                warn!(
-                                    route_id = %route.id,
-                                    pattern = %pattern,
-                                    error = %e,
-                                    "Failed to compile cache exclude-path pattern"
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .collect();
-
-                CacheConfig {
-                    enabled: rc.enabled,
-                    default_ttl_secs: rc.default_ttl_secs,
-                    max_size_bytes: rc.max_size_bytes,
-                    cache_private: rc.cache_private,
-                    stale_while_revalidate_secs: rc.stale_while_revalidate_secs,
-                    stale_if_error_secs: rc.stale_if_error_secs,
-                    cacheable_methods: rc.cacheable_methods.clone(),
-                    cacheable_status_codes: rc.cacheable_status_codes.clone(),
-                    exclude_extensions: rc.exclude_extensions.clone(),
-                    exclude_paths,
-                }
-            } else {
-                match route.service_type {
-                    zentinel_config::ServiceType::Static => CacheConfig {
-                        enabled: true,
-                        default_ttl_secs: 3600,
-                        max_size_bytes: 50 * 1024 * 1024, // 50MB for static
-                        stale_while_revalidate_secs: 60,
-                        stale_if_error_secs: 300,
-                        ..Default::default()
-                    },
-                    zentinel_config::ServiceType::Api => CacheConfig {
-                        enabled: false,
-                        default_ttl_secs: 60,
-                        ..Default::default()
-                    },
-                    zentinel_config::ServiceType::Web => CacheConfig {
-                        enabled: false,
-                        default_ttl_secs: 300,
-                        ..Default::default()
-                    },
-                    _ => CacheConfig::default(),
-                }
-            };
-
+            let cache_config = Self::route_cache_config(route);
             if cache_config.enabled {
                 enabled_count += 1;
-                // `CacheManager::calculate_ttl` applies at most this lifetime.
-                let applied_ttl_secs = cache_config
-                    .default_ttl_secs
-                    .min(crate::cache::MAX_FRESHNESS_LIFETIME_SECS);
-                if applied_ttl_secs != cache_config.default_ttl_secs {
-                    warn!(
-                        route_id = %route.id,
-                        configured_ttl_secs = cache_config.default_ttl_secs,
-                        applied_ttl_secs = applied_ttl_secs,
-                        "default-ttl-secs is longer than the cache applies; the longest lifetime is used"
-                    );
-                }
                 info!(
                     route_id = %route.id,
-                    default_ttl_secs = applied_ttl_secs,
+                    default_ttl_secs = cache_config.applied_default_ttl_secs(),
                     from_config = route.policies.cache.is_some(),
                     "HTTP caching enabled for route"
                 );
@@ -2541,6 +2586,7 @@ mod reload_rollback_tests {
         manager: Arc<ConfigManager>,
         routes: Arc<RwLock<RouteMatcher>>,
         limits: Arc<RateLimitManager>,
+        cache: Arc<CacheManager>,
         agents: Arc<AgentManager>,
         components: RouteComponents,
         pools: Registry<UpstreamPool>,
@@ -2591,6 +2637,7 @@ mod reload_rollback_tests {
                 ZentinelProxy::build_listener_matchers(&config).expect("config A compiles"),
             ));
             let limits = Arc::new(ZentinelProxy::initialize_rate_limiters(&config));
+            let cache = Arc::new(ZentinelProxy::initialize_cache_manager(&config));
             let components = RouteComponents::from_config(&config);
             let health = Arc::new(HealthCheckRunner::new());
             let mut initial_pools = HashMap::new();
@@ -2615,6 +2662,7 @@ mod reload_rollback_tests {
                 pools.clone(),
                 Arc::clone(&health),
                 Arc::clone(&limits),
+                Arc::clone(&cache),
                 Arc::clone(&agents),
                 components.clone(),
                 Arc::clone(&geo),
@@ -2632,6 +2680,7 @@ mod reload_rollback_tests {
                 manager,
                 routes,
                 limits,
+                cache,
                 agents,
                 components,
                 pools,
@@ -3508,6 +3557,117 @@ mod reload_rollback_tests {
         assert!(components.static_servers.contains("added").await);
     }
 
+    /// Routes `(id, cache block)` on the path prefix `/<id>`, served by the
+    /// built-in status handler.
+    fn kdl_cached(routes: &[(&str, &str)]) -> String {
+        let routes: String = routes
+            .iter()
+            .map(|(id, cache)| {
+                format!(
+                    r#"route "{id}" {{
+                        matches {{ path-prefix "/{id}" }}
+                        builtin-handler "status"
+                        {cache}
+                    }}
+                    "#
+                )
+            })
+            .collect();
+        format!(
+            r#"
+            schema-version "1.0"
+            system {{ worker-threads 0 }}
+            listeners {{
+                listener "http" {{ address "127.0.0.1:19291" protocol "http" }}
+            }}
+            routes {{ {routes} }}
+            "#
+        )
+    }
+
+    /// The reload handler registered each route's cache settings only at
+    /// startup, so a route a reload added was never cached and one whose
+    /// `cache` block it changed kept its old settings. They are now in place
+    /// before the routes swap, and the settings of a route the new
+    /// configuration drops stay until the swap, as the previous routes still
+    /// use them.
+    ///
+    /// The handler cannot swap while this test holds a read lock on the
+    /// route matcher, so whatever the test sees under that lock was done
+    /// before the swap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // As above: the read lock holds the handler at the swap, and the parked
+    // handler blocks a worker thread.
+    #[allow(clippy::await_holding_lock)]
+    async fn route_cache_settings_are_in_place_before_the_routes_swap() {
+        let on = "cache { enabled #true; default-ttl-secs 60 }";
+        let h = Harness::start_with(
+            true,
+            &kdl_cached(&[("kept", on), ("changed", on), ("removed", on)]),
+        )
+        .await;
+        assert!(["kept", "changed", "removed"]
+            .iter()
+            .all(|id| h.cache.is_enabled(id)));
+
+        let at_the_swap = h.hold_the_swap();
+        h.write(&kdl_cached(&[
+            ("kept", on),
+            ("changed", "cache { enabled #false }"),
+            ("added", "cache { enabled #true; default-ttl-secs 5 }"),
+        ]));
+        h.manager
+            .reload(ReloadTrigger::Manual)
+            .await
+            .expect("the reload applies");
+        assert!(
+            h.parked_at_the_swap().await,
+            "the reload handler never reached the route swap"
+        );
+
+        assert_eq!(
+            h.cache
+                .get_route_config("added")
+                .map(|config| (config.enabled, config.default_ttl_secs)),
+            Some((true, 5)),
+            "route `added` had no cache settings when the route matcher was swapped"
+        );
+        assert!(
+            !h.cache.is_enabled("changed"),
+            "route `changed` kept its old cache settings when the route matcher was swapped"
+        );
+        assert!(
+            h.cache.is_enabled("removed"),
+            "the cache settings of route `removed` were dropped before the route matcher \
+             was swapped, while the previous routes still serve it"
+        );
+
+        drop(at_the_swap);
+        assert!(
+            within_5s(async || h.cache.get_route_config("removed").is_none()).await,
+            "the cache settings of the removed route were not dropped after the swap"
+        );
+        assert_eq!(h.routed("/added").as_deref(), Some("added"));
+        assert!(h.cache.is_enabled("kept") && h.cache.is_enabled("added"));
+        assert!(!h.cache.is_enabled("changed"));
+        assert_eq!(h.cache.route_count(), 3);
+
+        // A rollback brings back the previous configuration's settings.
+        h.manager
+            .rollback("test".to_string())
+            .await
+            .expect("rollback");
+        assert!(
+            within_5s(async || {
+                h.cache.is_enabled("changed")
+                    && h.cache.is_enabled("removed")
+                    && h.cache.get_route_config("added").is_none()
+            })
+            .await,
+            "after the rollback the cache settings are not the previous configuration's"
+        );
+    }
+
     /// The counts of a reload of route components are the same as when it was
     /// one step: what the new configuration adds, replaces and leaves as it
     /// is comes from `reconcile`, what it drops from `remove_unlisted`, and
@@ -3667,6 +3827,14 @@ mod cache_default_ttl_log_tests {
     /// The log lines written while the cache manager is initialized for a
     /// route with caching on and the given `default-ttl-secs`.
     fn startup_log(default_ttl_secs: &str) -> String {
+        log_of(default_ttl_secs, |config| {
+            ZentinelProxy::initialize_cache_manager(config);
+        })
+    }
+
+    /// The log lines written by `build` for a route with caching on and the
+    /// given `default-ttl-secs`.
+    fn log_of(default_ttl_secs: &str, build: impl FnOnce(&Config)) -> String {
         let kdl = format!(
             r#"
             schema-version "1.0"
@@ -3695,9 +3863,7 @@ mod cache_default_ttl_log_tests {
             .with_writer(buffer.clone())
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            ZentinelProxy::initialize_cache_manager(&config);
-        });
+        tracing::subscriber::with_default(subscriber, || build(&config));
         let logged = buffer.0.lock().unwrap().clone();
         String::from_utf8(logged).expect("the log is UTF-8")
     }
@@ -3723,6 +3889,22 @@ mod cache_default_ttl_log_tests {
                 "{log}"
             );
         }
+    }
+
+    /// A reload builds each route's cache settings as startup does, so it
+    /// warns alike.
+    #[test]
+    fn a_reload_warns_about_a_default_ttl_above_the_longest_lifetime() {
+        let log = log_of("18446744073709551615", |config| {
+            ZentinelProxy::route_cache_configs(config);
+        });
+        assert!(
+            log.lines().any(|line| line.contains("WARN")
+                && line.contains("default-ttl-secs")
+                && line.contains("route_id=cached")
+                && line.contains("applied_ttl_secs=2147483648")),
+            "{log}"
+        );
     }
 
     #[test]
