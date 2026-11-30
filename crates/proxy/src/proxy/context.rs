@@ -483,6 +483,13 @@ pub struct RequestContext {
     /// `authorization`. Set in `request_filter` before the route's policy,
     /// its agents or the multiplexer see the request.
     pub(crate) mcp_identity: Option<std::sync::Arc<crate::agentic::oauth::CallerIdentity>>,
+    /// The credential sent to this request's MCP upstream, and the
+    /// `Authorization` value it gave (marked sensitive), so a `401` refusing
+    /// the token can make a `client-credentials` grant drop it.
+    pub(crate) mcp_upstream_credential: Option<(
+        std::sync::Arc<crate::agentic::credentials::Credential>,
+        http::HeaderValue,
+    )>,
     /// The MCP call this request makes, once a decision on it is reached,
     /// for the `mcp_call` audit event `logging` writes when the request ends.
     /// Only set when that event is written at all.
@@ -816,6 +823,7 @@ impl RequestContext {
             mcp_listing_body: Vec::new(),
             mcp_proxied_call: None,
             mcp_identity: None,
+            mcp_upstream_credential: None,
             mcp_audit: None,
             mcp_scope_challenge: None,
             request_agents_processed: false,

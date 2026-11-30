@@ -264,11 +264,54 @@ struct Raw {
 }
 
 /// POST one JSON-RPC message with the given MCP headers.
+///
+/// The credential's current token is taken for every POST
+/// ([`Credential::bearer`], from its cache), so a token renewed during a
+/// fan-out is used from then on. Without a token nothing is sent.
+///
+/// An upstream that refuses the endpoint's access token as invalid (`401`
+/// with `WWW-Authenticate: Bearer error="invalid_token"`) gets the message
+/// once more with a new token, when the credential is a grant that drops
+/// the refused token ([`Credential::reject`]). Sending it again is safe: a
+/// request refused for its token was not processed, and the gateway only
+/// originates handshakes, listings and notifications.
 async fn post(
     to: &Endpoint,
     body: &Value,
     headers: &[(&'static str, String)],
 ) -> Result<Raw, GatewayError> {
+    let mut retried = false;
+    loop {
+        let bearer = match &to.credential {
+            None => None,
+            Some(credential) => Some(
+                credential
+                    .bearer()
+                    .await
+                    .map_err(|e| GatewayError::Unreachable(e.to_string()))?,
+            ),
+        };
+        let (raw, invalid_token) = post_once(to, body, headers, bearer.as_ref()).await?;
+        if invalid_token && !retried {
+            if let (Some(credential), Some(sent)) = (&to.credential, &bearer) {
+                if credential.reject(sent) {
+                    retried = true;
+                    continue;
+                }
+            }
+        }
+        return Ok(raw);
+    }
+}
+
+/// One POST. Returns what came back, and whether it refused the bearer
+/// token as invalid.
+async fn post_once(
+    to: &Endpoint,
+    body: &Value,
+    headers: &[(&'static str, String)],
+    bearer: Option<&http::HeaderValue>,
+) -> Result<(Raw, bool), GatewayError> {
     let mut req = client()
         .post(to.url())
         .header("content-type", "application/json")
@@ -279,11 +322,8 @@ async fn post(
     for (name, value) in headers {
         req = req.header(*name, value.as_str());
     }
-    if let Some(credential) = &to.credential {
-        req = req.header(
-            super::credentials::HEADER,
-            credential.header_value().clone(),
-        );
+    if let Some(bearer) = bearer {
+        req = req.header(super::credentials::HEADER, bearer.clone());
     }
 
     let resp = req
@@ -293,6 +333,13 @@ async fn post(
         .map_err(|e| GatewayError::Unreachable(e.to_string()))?;
 
     let status = resp.status().as_u16();
+    let invalid_token = status == 401
+        && resp
+            .headers()
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(super::credentials::says_invalid_token);
     let session = resp
         .headers()
         .get("mcp-session-id")
@@ -308,11 +355,14 @@ async fn post(
             text.len()
         )));
     }
-    Ok(Raw {
-        status,
-        session,
-        text,
-    })
+    Ok((
+        Raw {
+            status,
+            session,
+            text,
+        },
+        invalid_token,
+    ))
 }
 
 /// Turn a POST's outcome into a reply, or into the refusal it was.

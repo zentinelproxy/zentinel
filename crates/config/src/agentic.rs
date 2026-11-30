@@ -140,16 +140,20 @@ pub struct McpConfig {
     pub credentials: Option<McpCredentials>,
 }
 
-/// Where the proxy reads a static credential for an upstream MCP server.
+/// Where the proxy gets the credential it sends an upstream MCP server.
 ///
-/// Exactly one of `bearer_env` and `bearer_file` is set. The value is read
-/// when the configuration is loaded, and again on every reload; it is sent
-/// as `Authorization: Bearer <value>` on every request to that upstream,
+/// Exactly one of `bearer_env`, `bearer_file` and `client_credentials` is
+/// set. A static token (`bearer_env`, `bearer_file`) is read when the
+/// configuration is loaded, and again on every reload. With
+/// `client_credentials` the proxy obtains an access token from an
+/// authorization server itself (OAuth 2.1 `client_credentials` grant) and
+/// keeps it fresh. Either way the token is sent as
+/// `Authorization: Bearer <token>` on every request to that upstream,
 /// proxied or originated by the gateway, in place of any `Authorization`
 /// the client sent.
 ///
-/// This holds only where the secret is, never the secret itself, so it can
-/// be logged, compared and serialized like the rest of the configuration.
+/// This holds only where secrets are, never a secret itself, so it can be
+/// logged, compared and serialized like the rest of the configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpCredentials {
@@ -160,46 +164,207 @@ pub struct McpCredentials {
     /// newline) is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_file: Option<std::path::PathBuf>,
+    /// Obtain tokens with the OAuth `client_credentials` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_credentials: Option<McpClientCredentials>,
+}
+
+/// How the proxy authenticates itself to the token endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpClientAuth {
+    /// `client_secret_basic`: HTTP Basic authentication (RFC 6749 §2.3.1).
+    /// The default, as the one every authorization server must support.
+    #[default]
+    Basic,
+    /// `client_secret_post`: `client_id` and `client_secret` in the form
+    /// body.
+    Post,
+}
+
+impl McpClientAuth {
+    /// How it is written in configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Post => "post",
+        }
+    }
+}
+
+/// An OAuth `client_credentials` grant the proxy runs against an
+/// authorization server to get tokens for an upstream MCP server.
+///
+/// The client secret is read from an environment variable or a file, when
+/// the configuration is loaded and on every reload, like a static token.
+/// Tokens are requested when first needed, cached until shortly before they
+/// expire, and never written to configuration, logs or audit records.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpClientCredentials {
+    /// The authorization server's token endpoint: `https`, or `http` to a
+    /// loopback host.
+    pub token_endpoint: String,
+    /// The proxy's client id at the authorization server.
+    pub client_id: String,
+    /// The environment variable holding the client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    /// The file holding the client secret. Surrounding whitespace is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<std::path::PathBuf>,
+    /// Scopes to ask for, sent space-separated as `scope`. Empty sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// The RFC 8707 resource indicator to ask a token for, normally the
+    /// upstream's canonical MCP URL. Unset, none is sent: the proxy does not
+    /// derive one, because the address it connects to (a peer, often an IP
+    /// and port) is not the URL the authorization server knows the upstream
+    /// by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// How the client authenticates to the token endpoint.
+    #[serde(default, skip_serializing_if = "is_default_client_auth")]
+    pub client_auth: McpClientAuth,
+}
+
+fn is_default_client_auth(auth: &McpClientAuth) -> bool {
+    *auth == McpClientAuth::Basic
+}
+
+impl McpClientCredentials {
+    /// Where the client secret is read from, for messages.
+    pub fn secret_source(&self) -> String {
+        match (&self.client_secret_env, &self.client_secret_file) {
+            (Some(var), _) => format!("client-secret-env \"{var}\""),
+            (_, Some(path)) => format!("client-secret-file \"{}\"", path.display()),
+            _ => "no client secret".to_string(),
+        }
+    }
+
+    /// Check the block: a usable token endpoint, client id, exactly one
+    /// secret source, valid scopes and resource.
+    pub fn validate(&self) -> Result<(), String> {
+        let ctx = "mcp credentials client-credentials";
+        if self.token_endpoint.is_empty() {
+            return Err(format!("{ctx} needs a token-endpoint"));
+        }
+        credential_url(ctx, "token-endpoint", &self.token_endpoint, true)?;
+        if self.client_id.is_empty() {
+            return Err(format!("{ctx} needs a client-id"));
+        }
+        if self.client_id.chars().any(char::is_control) {
+            return Err(format!("{ctx} client-id holds a control character"));
+        }
+        match (&self.client_secret_env, &self.client_secret_file) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(format!(
+                    "{ctx} takes exactly one of client-secret-env and client-secret-file"
+                ))
+            }
+            (Some(var), None) => check_env_name(&format!("{ctx} client-secret-env"), var)?,
+            (None, Some(path)) => {
+                if path.as_os_str().is_empty() {
+                    return Err(format!("{ctx} client-secret-file names no file"));
+                }
+            }
+        }
+        for scope in &self.scopes {
+            if !is_scope_token(scope) {
+                return Err(format!(
+                    "{ctx} scope '{scope}' is not a valid scope: one word of visible ASCII \
+                     without '\"' or '\\'"
+                ));
+            }
+        }
+        if let Some(resource) = &self.resource {
+            credential_url(ctx, "resource", resource, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Check a URL of a `client-credentials` block: absolute, with a host, no
+/// fragment and no user information; when `fetched`, also `https` or `http`
+/// to a loopback host.
+fn credential_url(ctx: &str, name: &str, value: &str, fetched: bool) -> Result<(), String> {
+    let url = url::Url::parse(value)
+        .map_err(|e| format!("{ctx} {name} '{value}' is not an absolute URL: {e}"))?;
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{ctx} {name} '{value}' has no host"));
+    }
+    if fetched && !is_secure_or_loopback(&url) {
+        return Err(format!(
+            "{ctx} {name} '{value}' must be an https:// URL (http:// is accepted only for a \
+             loopback host such as 127.0.0.1 or localhost)"
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(format!("{ctx} {name} '{value}' must not have a fragment"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "{ctx} {name} '{value}' must not carry a user name or password"
+        ));
+    }
+    Ok(())
+}
+
+/// Check the name of an environment variable a secret is read from.
+fn check_env_name(setting: &str, var: &str) -> Result<(), String> {
+    if var.is_empty() {
+        Err(format!("{setting} names no variable"))
+    } else if var.contains('=') || var.contains('\0') {
+        Err(format!(
+            "{setting} \"{var}\" is not a variable name: it contains '=' or a NUL character"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl McpCredentials {
-    /// Where the secret is read from, for messages: `bearer-env "X"` or
-    /// `bearer-file "/p"`. Never the secret.
+    /// Where the secret is read from, for messages: `bearer-env "X"`,
+    /// `bearer-file "/p"` or `client-credentials "<token endpoint>"`. Never
+    /// the secret.
     pub fn source(&self) -> String {
-        match (&self.bearer_env, &self.bearer_file) {
-            (Some(var), _) => format!("bearer-env \"{var}\""),
-            (_, Some(path)) => format!("bearer-file \"{}\"", path.display()),
+        match (
+            &self.bearer_env,
+            &self.bearer_file,
+            &self.client_credentials,
+        ) {
+            (Some(var), _, _) => format!("bearer-env \"{var}\""),
+            (_, Some(path), _) => format!("bearer-file \"{}\"", path.display()),
+            (_, _, Some(cc)) => format!("client-credentials \"{}\"", cc.token_endpoint),
             _ => "no source".to_string(),
         }
     }
 
     /// Check the block, whatever format the configuration was read from:
-    /// exactly one source, and a usable variable name or path.
+    /// exactly one source, and a usable variable name, path or grant.
     pub fn validate(&self) -> Result<(), String> {
-        match (&self.bearer_env, &self.bearer_file) {
-            (Some(_), Some(_)) | (None, None) => {
-                Err("mcp credentials take exactly one of bearer-env and bearer-file".to_string())
-            }
-            (Some(var), None) => {
-                if var.is_empty() {
-                    Err("mcp credentials bearer-env names no variable".to_string())
-                } else if var.contains('=') || var.contains('\0') {
-                    Err(format!(
-                        "mcp credentials bearer-env \"{var}\" is not a variable name: it \
-                         contains '=' or a NUL character"
-                    ))
-                } else {
-                    Ok(())
-                }
-            }
-            (None, Some(path)) => {
-                if path.as_os_str().is_empty() {
-                    Err("mcp credentials bearer-file names no file".to_string())
-                } else {
-                    Ok(())
-                }
+        let sources = usize::from(self.bearer_env.is_some())
+            + usize::from(self.bearer_file.is_some())
+            + usize::from(self.client_credentials.is_some());
+        if sources != 1 {
+            return Err(
+                "mcp credentials take exactly one of bearer-env, bearer-file and \
+                 client-credentials"
+                    .to_string(),
+            );
+        }
+        if let Some(var) = &self.bearer_env {
+            check_env_name("mcp credentials bearer-env", var)?;
+        }
+        if let Some(path) = &self.bearer_file {
+            if path.as_os_str().is_empty() {
+                return Err("mcp credentials bearer-file names no file".to_string());
             }
         }
+        if let Some(cc) = &self.client_credentials {
+            cc.validate()?;
+        }
+        Ok(())
     }
 }
 

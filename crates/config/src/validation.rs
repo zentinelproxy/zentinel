@@ -2019,6 +2019,59 @@ mod tests {
         bad["routes"][0]["mcp"]["credentials"] = serde_json::json!({"bearer": "A"});
         assert!(Config::from_json(&bad.to_string()).is_err());
 
+        // A client-credentials grant, with the same checks as in KDL.
+        let mut cc = value.clone();
+        cc["routes"][0]["mcp"]["credentials"] = serde_json::json!({
+            "client_credentials": {
+                "token_endpoint": "https://auth.example.com/token",
+                "client_id": "gw",
+                "client_secret_env": "GW_SECRET",
+                "scopes": ["mcp:call"],
+                "client_auth": "post",
+            }
+        });
+        let config = Config::from_json(&cc.to_string()).expect("loads");
+        config.validate().expect("a client-credentials grant");
+        for (grant, expected) in [
+            (
+                serde_json::json!({"token_endpoint": "http://auth.example.com/t",
+                    "client_id": "gw", "client_secret_env": "S"}),
+                "must be an https:// URL",
+            ),
+            (
+                serde_json::json!({"token_endpoint": "https://auth.example.com/t",
+                    "client_id": "", "client_secret_env": "S"}),
+                "needs a client-id",
+            ),
+            (
+                serde_json::json!({"token_endpoint": "https://auth.example.com/t",
+                    "client_id": "gw"}),
+                "exactly one of client-secret-env",
+            ),
+        ] {
+            let mut bad = value.clone();
+            bad["routes"][0]["mcp"]["credentials"] =
+                serde_json::json!({ "client_credentials": grant });
+            let err = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains(expected), "{grant}: {err}");
+        }
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]["credentials"] = serde_json::json!({
+            "bearer_env": "A",
+            "client_credentials": {"token_endpoint": "https://a.example/t",
+                "client_id": "gw", "client_secret_env": "S"},
+        });
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("two sources")
+            .to_string();
+        assert!(err.contains("exactly one of"), "{err}");
+
         // A route with upstreams takes them per entry only.
         let mut bad = value;
         bad["routes"][0]["mcp"]["upstreams"] = serde_json::json!([

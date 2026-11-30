@@ -49,9 +49,10 @@ const GAUGE_TICK: Duration = Duration::from_secs(15);
 /// How long a request waits for a fetch in flight before giving up on it.
 const WAIT_FOR_FETCH: Duration = Duration::from_secs(6);
 
-/// The HTTP client for key sets: one for the process, so connections to an
-/// authorization server are reused across refreshes.
-fn client() -> &'static reqwest::Client {
+/// The HTTP client for key sets, and for the token requests of upstream
+/// credentials ([`crate::agentic::credentials`]): one for the process, so
+/// connections to an authorization server are reused across refreshes.
+pub(crate) fn client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -326,18 +327,31 @@ async fn fetch(uri: &str) -> Result<(KeySet, Duration), String> {
         .and_then(|v| v.to_str().ok())
         .map(refresh_interval)
         .unwrap_or(DEFAULT_REFRESH);
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if body.len() + chunk.len() > MAX_JWKS_BYTES {
-            return Err(format!("larger than {MAX_JWKS_BYTES} bytes"));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_bounded(&mut resp, MAX_JWKS_BYTES).await?;
     let keys = KeySet::parse(&body)?;
     if keys.keys.is_empty() {
         return Err("no usable signing key".to_string());
     }
     Ok((keys, ttl))
+}
+
+/// Read a response body of at most `max` bytes, refusing a larger one as
+/// soon as it is seen to be larger.
+pub(crate) async fn read_bounded(
+    resp: &mut reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(format!("larger than {max} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("larger than {max} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The refresh interval a `Cache-Control` value asks for, within

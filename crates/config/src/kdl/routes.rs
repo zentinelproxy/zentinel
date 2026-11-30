@@ -11,8 +11,8 @@ use zentinel_common::budget::{
 };
 
 use crate::agentic::{
-    A2aConfig, McpAudit, McpAuthorization, McpConfig, McpCredentials, McpUpstream,
-    UninspectableBody, UnknownMethods,
+    A2aConfig, McpAudit, McpAuthorization, McpClientAuth, McpClientCredentials, McpConfig,
+    McpCredentials, McpUpstream, UninspectableBody, UnknownMethods,
 };
 use crate::filters::RateLimitKey;
 use crate::{kdl::retrypolicy_helper::parse_retry_policy, routes::*};
@@ -852,7 +852,18 @@ fn parse_mcp_config(node: &kdl::KdlNode) -> Result<McpConfig> {
 }
 
 /// Settings an `mcp { credentials { } }` block takes.
-const MCP_CREDENTIALS_KEYS: &[&str] = &["bearer-env", "bearer-file"];
+const MCP_CREDENTIALS_KEYS: &[&str] = &["bearer-env", "bearer-file", "client-credentials"];
+
+/// Settings a `credentials { client-credentials { } }` block takes.
+const MCP_CLIENT_CREDENTIALS_KEYS: &[&str] = &[
+    "token-endpoint",
+    "client-id",
+    "client-secret-env",
+    "client-secret-file",
+    "scope",
+    "resource",
+    "client-auth",
+];
 
 /// Parse a `credentials` block, of a route's `mcp` block or of one of its
 /// `upstreams` entries.
@@ -860,6 +871,16 @@ const MCP_CREDENTIALS_KEYS: &[&str] = &["bearer-env", "bearer-file"];
 /// ```kdl
 /// credentials { bearer-env "GITHUB_MCP_TOKEN" }
 /// credentials { bearer-file "/run/secrets/mcp-token" }
+/// credentials {
+///     client-credentials {
+///         token-endpoint "https://auth.example.com/oauth/token"
+///         client-id "zentinel-gw"
+///         client-secret-env "GW_CLIENT_SECRET"   // or client-secret-file
+///         scope "mcp:call"                       // optional, repeatable
+///         resource "https://github-mcp.internal/mcp" // optional
+///         client-auth "basic"                    // or "post"
+///     }
+/// }
 /// ```
 ///
 /// Only where the secret is read from is parsed here; the proxy reads it.
@@ -872,7 +893,9 @@ fn parse_mcp_credentials(node: &kdl::KdlNode) -> Result<McpCredentials> {
              credentials {{ bearer-env \"VAR\" }}"
         ));
     }
+    let mut client_credentials = None;
     if let Some(children) = node.children() {
+        reject_repeated(children, |name| name == "client-credentials")?;
         for child in children.nodes() {
             let name = child.name().value();
             if !MCP_CREDENTIALS_KEYS.contains(&name) {
@@ -881,14 +904,59 @@ fn parse_mcp_credentials(node: &kdl::KdlNode) -> Result<McpCredentials> {
                     MCP_CREDENTIALS_KEYS.join(", ")
                 ));
             }
+            if name == "client-credentials" {
+                client_credentials = Some(parse_mcp_client_credentials(child)?);
+            }
         }
     }
     let credentials = McpCredentials {
         bearer_env: get_string_entry(node, "bearer-env")?,
         bearer_file: get_string_entry(node, "bearer-file")?.map(PathBuf::from),
+        client_credentials,
     };
     credentials.validate().map_err(|e| anyhow::anyhow!(e))?;
     Ok(credentials)
+}
+
+/// Parse the `client-credentials` block of a `credentials` block.
+fn parse_mcp_client_credentials(node: &kdl::KdlNode) -> Result<McpClientCredentials> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "mcp credentials client-credentials takes a block of settings: \
+             client-credentials {{ token-endpoint \"https://...\" ... }}"
+        ));
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let name = child.name().value();
+            if !MCP_CLIENT_CREDENTIALS_KEYS.contains(&name) {
+                return Err(anyhow::anyhow!(
+                    "Unknown setting '{name}' in mcp credentials client-credentials block. \
+                     Valid settings: {}",
+                    MCP_CLIENT_CREDENTIALS_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+    let client_auth = match get_string_entry(node, "client-auth")?.as_deref() {
+        None | Some("basic") => McpClientAuth::Basic,
+        Some("post") => McpClientAuth::Post,
+        Some(other) => {
+            return Err(anyhow::anyhow!(
+                "Unknown client-auth '{other}' in mcp credentials client-credentials. Valid \
+                 values: basic, post"
+            ))
+        }
+    };
+    Ok(McpClientCredentials {
+        token_endpoint: get_string_entry(node, "token-endpoint")?.unwrap_or_default(),
+        client_id: get_string_entry(node, "client-id")?.unwrap_or_default(),
+        client_secret_env: get_string_entry(node, "client-secret-env")?,
+        client_secret_file: get_string_entry(node, "client-secret-file")?.map(PathBuf::from),
+        scopes: string_args_of_children(node, "scope")?,
+        resource: get_string_entry(node, "resource")?,
+        client_auth,
+    })
 }
 
 /// Settings an `mcp { audit { } }` block takes.
@@ -3162,6 +3230,141 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(err.contains("Unknown setting 'token'"), "{err}");
+        }
+
+        /// A `client-credentials` block is read with every setting, and the
+        /// defaults are what the documentation says.
+        #[test]
+        fn mcp_client_credentials_are_read() {
+            let route = route_with(
+                "    mcp {\n      credentials {\n        client-credentials {\n\
+                 \x20         token-endpoint \"https://auth.example.com/oauth/token\"\n\
+                 \x20         client-id \"zentinel-gw\"\n\
+                 \x20         client-secret-env \"GW_CLIENT_SECRET\"\n\
+                 \x20         scope \"mcp:call\"\n\
+                 \x20         scope \"mcp:read\" \"mcp:list\"\n\
+                 \x20         resource \"https://github-mcp.internal/mcp\"\n\
+                 \x20         client-auth \"post\"\n\
+                 \x20       }\n      }\n    }",
+            );
+            let creds = route.mcp.unwrap().credentials.expect("credentials parsed");
+            assert_eq!(creds.bearer_env, None);
+            let cc = creds.client_credentials.expect("client-credentials");
+            assert_eq!(cc.token_endpoint, "https://auth.example.com/oauth/token");
+            assert_eq!(cc.client_id, "zentinel-gw");
+            assert_eq!(cc.client_secret_env.as_deref(), Some("GW_CLIENT_SECRET"));
+            assert_eq!(cc.scopes, vec!["mcp:call", "mcp:read", "mcp:list"]);
+            assert_eq!(
+                cc.resource.as_deref(),
+                Some("https://github-mcp.internal/mcp")
+            );
+            assert_eq!(cc.client_auth, McpClientAuth::Post);
+
+            let route = route_with(
+                "    mcp {\n      credentials {\n        client-credentials {\n\
+                 \x20         token-endpoint \"http://127.0.0.1:9/token\"\n\
+                 \x20         client-id \"gw\"\n\
+                 \x20         client-secret-file \"/run/secrets/gw\"\n\
+                 \x20       }\n      }\n    }",
+            );
+            let cc = route
+                .mcp
+                .unwrap()
+                .credentials
+                .unwrap()
+                .client_credentials
+                .unwrap();
+            assert_eq!(cc.client_auth, McpClientAuth::Basic);
+            assert!(cc.scopes.is_empty());
+            assert_eq!(cc.resource, None);
+        }
+
+        #[test]
+        fn mcp_client_credentials_that_cannot_be_used_are_refused() {
+            let ok = "token-endpoint \"https://a.example/t\"; client-id \"gw\"; \
+                      client-secret-env \"S\";";
+            let cases = [
+                (
+                    format!("bearer-env \"A\"; client-credentials {{ {ok} }}"),
+                    "exactly one of",
+                ),
+                (
+                    "client-credentials { client-id \"gw\"; client-secret-env \"S\"; }".to_string(),
+                    "needs a token-endpoint",
+                ),
+                (
+                    "client-credentials { token-endpoint \"http://auth.example/t\"; \
+                     client-id \"gw\"; client-secret-env \"S\"; }"
+                        .to_string(),
+                    "must be an https:// URL",
+                ),
+                (
+                    "client-credentials { token-endpoint \"/token\"; client-id \"gw\"; \
+                     client-secret-env \"S\"; }"
+                        .to_string(),
+                    "not an absolute URL",
+                ),
+                (
+                    "client-credentials { token-endpoint \"https://u:p@a.example/t\"; \
+                     client-id \"gw\"; client-secret-env \"S\"; }"
+                        .to_string(),
+                    "user name or password",
+                ),
+                (
+                    "client-credentials { token-endpoint \"https://a.example/t\"; \
+                     client-secret-env \"S\"; }"
+                        .to_string(),
+                    "needs a client-id",
+                ),
+                (
+                    "client-credentials { token-endpoint \"https://a.example/t\"; \
+                     client-id \"gw\"; }"
+                        .to_string(),
+                    "exactly one of client-secret-env and client-secret-file",
+                ),
+                (
+                    format!("client-credentials {{ {ok} client-secret-file \"/f\"; }}"),
+                    "exactly one of client-secret-env and client-secret-file",
+                ),
+                (
+                    "client-credentials { token-endpoint \"https://a.example/t\"; \
+                     client-id \"gw\"; client-secret-env \"A=B\"; }"
+                        .to_string(),
+                    "not a variable name",
+                ),
+                (
+                    format!("client-credentials {{ {ok} scope \"a\\\"b\"; }}"),
+                    "not a valid scope",
+                ),
+                (
+                    format!("client-credentials {{ {ok} resource \"not a url\"; }}"),
+                    "resource",
+                ),
+                (
+                    format!("client-credentials {{ {ok} client-auth \"jwt\"; }}"),
+                    "Unknown client-auth 'jwt'",
+                ),
+                (
+                    format!("client-credentials {{ {ok} client-secret \"x\"; }}"),
+                    "Unknown setting 'client-secret'",
+                ),
+                (
+                    format!("client-credentials {{ {ok} }}\n        client-credentials {{ {ok} }}"),
+                    "client-credentials",
+                ),
+                (
+                    "client-credentials \"https://a.example/t\"".to_string(),
+                    "block of settings",
+                ),
+            ];
+            for (block, expected) in cases {
+                let err = route_result(&format!(
+                    "    mcp {{\n      credentials {{\n        {block}\n      }}\n    }}"
+                ))
+                .expect_err(&block)
+                .to_string();
+                assert!(err.contains(expected), "{block}: {err}");
+            }
         }
 
         #[test]

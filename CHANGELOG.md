@@ -107,6 +107,22 @@ for details.
 ## [Unreleased]
 
 ### Upgrade notes
+- **MCP session tokens are bound to their caller (#793).** On a route that
+  fronts several MCP servers and has `authorization`, the session token now
+  belongs to the caller it was issued to (`iss`, `sub` and `client_id` of its
+  access token). A token issued before the upgrade is bound to nobody and is
+  not used: the servers it names are initialised again on the client's next
+  request, which gets a new token. A token presented by a different caller is
+  likewise treated as no session. Routes without `authorization` are not
+  affected.
+- **An MCP upstream's `401` is a `502` when the proxy holds the credential
+  (#793).** On a route with `mcp { authorization }`, or one that sends its
+  upstream configured `credentials`, an upstream's `401` to a proxied request
+  now reaches the client as `502 Bad Gateway` without the upstream's
+  `WWW-Authenticate`, since the client did not send the upstream its own
+  credential (it passed through as `401` before). It is logged and counted in
+  `zentinel_blocked_requests_total{reason="mcp_upstream_unauthorized"}`. A
+  route with neither still passes the `401` through.
 - **MCP (#795).** On a plain MCP route a `GET` or `DELETE` without a body is
   forwarded: the `GET` that opens or resumes (`Last-Event-ID`) a server stream
   and the `DELETE` that ends a session. Under the default
@@ -234,6 +250,27 @@ for details.
   (#897).
 
 ### Added
+- MCP upstream credentials from an authorization server (#793): a
+  `credentials { client-credentials { } }` block makes the proxy get access
+  tokens for an upstream MCP server with the OAuth `client_credentials` grant
+  (`token-endpoint`, `client-id`, `client-secret-env` or
+  `client-secret-file`, optional `scope`, RFC 8707 `resource` and
+  `client-auth "post"`), instead of a static `bearer-env` or `bearer-file`.
+  Tokens are fetched when first needed, by one request however many arrive
+  at once, cached and renewed at 80% of their lifetime; a failed renewal
+  keeps the unexpired token, and without one nothing is sent to the upstream
+  (`503`, or the server is left out on a route with `upstreams`). An
+  upstream's `401` with `error="invalid_token"` drops the token (at most once
+  every 10 seconds). A reload re-reads the client secret and keeps the token
+  of an unchanged grant. Defaults: 300 s lifetime without `expires_in`, a
+  refused token dropped at most every 10 s, 1–30 s backoff after a failed
+  token request, and the first token fetched by the first request that needs
+  it. The secret and tokens are never logged; new metric
+  `zentinel_mcp_upstream_token_fetch_total{upstream,result}`.
+- MCP session binding (#793): on a route with `upstreams` and
+  `authorization`, the gateway's session token is bound to its caller, and
+  one caller's token gives another none of its upstream sessions (see the
+  upgrade notes).
 - Agent `response-body-mode "stream"` and `"hybrid"` / `"hybrid:<bytes>"`
   (#835): response bodies sent to agents chunk by chunk, each chunk forwarded
   to the client once the agents have decided on it, so the proxy holds no more
