@@ -18,7 +18,8 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
- [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)); circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
+| [26.11_13](#261113---2026-11-30) | 0.6.67 | 2026-11-30 | **MCP authorization: routes as OAuth protected resources, per-caller tool grants, static and client-credentials upstream credentials, caller-bound sessions; fallback on failed attempts and on upstreams with no target to select** (read the upgrade notes); per-call MCP audit trail; MCP transport rules and per-upstream protocol revisions on multiplexed routes; response bodies streamed to agents; idle metric families recorded; budget rollover carries tokens over |
+| [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)); circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
  [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits ([GHSA-22x2-x9p8-m3q4](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-22x2-x9p8-m3q4)); inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
 | [26.11_10](#261110---2026-11-26) | 0.6.64 | 2026-11-26 | **Security fixes in two bundled agents: Content Scanner 0.6.0 scans uploads without a `Content-Type`, MQTT Gateway 0.6.0 checks every packet in a WebSocket frame** (read the upgrade notes); `chunk-timeout-ms` applies and new `body-agent-time-ms` bounds agent time per streamed body; streamed-body metrics; a replacement chunk of another length is refused when the length was declared |
 | [26.11_9](#26119---2026-11-26) | 0.6.63 | 2026-11-26 | **Security fixes in two bundled agents: WAF 0.5.0 matches encoded headers and bodies, GraphQL Security 0.6.0 analyzes named fragments** (read the upgrade notes); a streaming request chunk replacement reaches the upstream as its bytes |
@@ -106,7 +107,20 @@ for details.
 
 ## [Unreleased]
 
+## [26.11_13] - 2026-11-30
+
+**Crate version:** 0.6.67
+
 ### Upgrade notes
+- **Multiplexed MCP tool calls count towards their target's breaker (#872).**
+  A tool call on a route that fronts several MCP servers is reported to the
+  circuit breaker and balancer of the upstream target it went to, like any
+  proxied request: its success and latency, a `5xx` answer and a refused or
+  timed-out connection. The breaker of an MCP upstream now opens under its
+  `circuit-breaker` settings (an upstream without the block has the default:
+  5 failures in a row, open 30 s), and a tool call now counts as an attempt
+  against the route's `retry-policy` `max-attempts`. The access log's
+  `upstream_addr` is filled in for tool calls.
 - **MCP session tokens are bound to their caller (#793).** On a route that
   fronts several MCP servers and has `authorization`, the session token now
   belongs to the caller it was issued to (`iss`, `sub` and `client_id` of its
@@ -190,6 +204,12 @@ for details.
   effect for these counts too.
 
 ### Fixed
+- A refused HTTP/2 stream (`REFUSED_STREAM`, or a stream above a `GOAWAY`'s
+  last stream id) that the proxy sends again no longer counts as a failure of
+  its target on the first attempt; later attempts still count (#882).
+- On a reload that drops a route, its error pages, API schema validator and
+  static file server are removed after the route table is swapped, so a
+  request still routed to it in between is served with them (#886).
 - `zentinel_fallback_exhausted_total` (#899) counts a request whose fallback
   trigger fired with no fallback left (each one tried or skipped, or the
   route's or the fallback's `max-attempts`, or a body too large to replay,
