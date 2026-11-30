@@ -457,11 +457,12 @@ the request claims; one that disagrees is refused.
 | `on-uninspectable-body` | `string` | `"deny"` | A body that cannot be parsed: `deny` or `allow` |
 | `methods` | block | - | `allow "<method>" ...` and `deny "<method>" ...`. An empty allow list means all methods; the deny list applies after it |
 | `tools` | block | - | `allow "<name>" ...` and `deny "<name>" ...` for tools and resources, applied the same way |
-| `upstreams` | block | - | MCP servers presented as one endpoint, one `upstream "<id>" prefix="<p>"` each |
+| `upstreams` | block | - | MCP servers presented as one endpoint, one `upstream "<id>" prefix="<p>"` each, optionally with a `credentials` block (see [Upstream credentials](#mcp-credentials)) |
 | `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams` |
 | `authorization` | block | - | Make the route an OAuth protected resource; see [Authorization](#mcp-authorization) |
 | `audit` | block | - | `arguments "none"` (default), `"size"` or `"hash"`: what the audit record of a call says about its arguments; see [Audit trail](#mcp-audit) |
 | `grant` | block | - | What callers may use, by token scope, client or subject; repeatable; needs `authorization`. See [Grants](#mcp-grants) |
+| `credentials` | block | - | `bearer-env "<VAR>"` or `bearer-file "<path>"`: the credential sent to the route's upstream. Not on a route with `upstreams`, whose entries carry their own. See [Upstream credentials](#mcp-credentials) |
 
 <a id="mcp-protocol-versions"></a>
 #### Protocol versions
@@ -554,7 +555,8 @@ The client's `Authorization` header is never passed on to the upstream (on a
 route with `upstreams`, neither to a proxied tool call nor to a listing the
 proxy asks for itself). It is removed before the route's `policies {
 request-headers }`, so a `set "Authorization"` there still reaches the
-upstream. Without `grant` entries any valid token gets the route's `methods`
+upstream, unless the route has [upstream credentials](#mcp-credentials),
+which take precedence. Without `grant` entries any valid token gets the route's `methods`
 and `tools` policy; with them, see [Grants](#mcp-grants). Tokens are never logged; a refusal is logged with the token's
 `kid` and claimed `iss`, an accepted request at debug level with `sub`,
 `client_id` (or `azp`) and `iss`.
@@ -581,6 +583,81 @@ route "tools" {
     }
 }
 ```
+
+<a id="mcp-credentials"></a>
+#### Upstream credentials
+
+The client's access token is never passed on (see
+[Authorization](#mcp-authorization)), so an upstream MCP server that needs a
+credential of its own gets one the operator configures: on a plain route in
+the `mcp` block, on a route with `upstreams` in each entry that needs one.
+
+```kdl
+route "tools" {
+    matches { path-prefix "/mcp" }
+    upstream "mcp-tools"
+    mcp {
+        authorization { /* ... */ }
+        credentials { bearer-file "/run/secrets/mcp-token" }
+    }
+}
+
+route "mux" {
+    matches { path-prefix "/mux" }
+    upstream "github-mcp"
+    mcp {
+        authorization { /* ... */ }
+        session-key "..."
+        upstreams {
+            upstream "github-mcp" prefix="github" path="/mcp" {
+                credentials { bearer-env "GITHUB_MCP_TOKEN" }
+            }
+            upstream "docs-mcp" prefix="docs"   // sent no credential
+        }
+    }
+}
+```
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `bearer-env` | `string` | The environment variable holding the token |
+| `bearer-file` | `string` | The file holding the token. Surrounding whitespace, such as a trailing newline, is ignored |
+
+Exactly one of the two. The value is the token alone, one run of visible
+ASCII without spaces (not `Bearer ...`), and is sent as `Authorization:
+Bearer <token>` on every request to that upstream: proxied requests and
+tool calls, and the requests the proxy makes itself on a route with
+`upstreams` (the era probe, the `initialize` handshake and its
+notification, listings, forwarded notifications). It replaces any
+`Authorization` the request carried, the client's or one set by the route's
+`policies { request-headers }` or filters. A shadowed copy of the request
+(`shadow`) is sent without it.
+
+The credential is read when the configuration is loaded, and again on every
+reload (`SIGHUP`, or a change to a configuration file), so a rotated file or
+variable takes effect on the next reload. An unset variable, a file that is
+missing, unreadable or empty, or a value with whitespace inside stops
+startup, and rejects a reload, which keeps the running configuration and
+its credentials. A file that group or others can read is used, with a
+warning (`0600` or `0400` is expected). `zentinel test` does not read the
+credentials.
+
+The credential is never logged, written to the audit log, counted in a
+metric or shown by the `config` builtin handler; errors and logs name only
+the variable or file. The configuration holds only the variable name or
+path.
+
+A route with credentials but no `authorization` is allowed, with a warning:
+every client that can reach the route then uses the upstream with the
+configured credential. The client's own `Authorization` is still replaced
+on such a route.
+
+`credentials` is refused in the `mcp` block of a route with `upstreams`
+(put it on each entry), and on the entry of a route with a single
+`upstreams` entry, which does not multiplex and forwards to the route's own
+`upstream`. JSON and TOML take `mcp.credentials` and
+`mcp.upstreams[].credentials`, objects with `bearer_env` or `bearer_file`,
+with the same checks.
 
 <a id="mcp-audit"></a>
 #### Audit trail

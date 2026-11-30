@@ -18,7 +18,8 @@ mod validators;
 pub use coordinator::GracefulReloadCoordinator;
 pub use signals::{SignalManager, SignalType};
 pub use validators::{
-    GeoDatabaseValidator, RouteMatcherValidator, RouteValidator, UpstreamValidator,
+    GeoDatabaseValidator, McpCredentialsValidator, RouteMatcherValidator, RouteValidator,
+    UpstreamValidator,
 };
 
 // Re-export for use by proxy initialization

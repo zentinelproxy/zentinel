@@ -371,6 +371,7 @@ mod tests {
             upstream: name.to_string(),
             prefix: prefix.to_string(),
             path: "/".to_string(),
+            credentials: None,
         }
     }
 
