@@ -16,6 +16,7 @@ use pingora_cache::{
 };
 use pingora_timeout::sleep;
 use std::os::unix::io::RawFd;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
@@ -39,6 +40,7 @@ use super::handlers;
 use super::listener_addr::listener_for_addr;
 use super::model_routing;
 use super::model_routing_metrics::get_model_routing_metrics;
+use super::request_metrics::{self, ActiveRequest};
 use super::ZentinelProxy;
 use zentinel_common::observability::RequestMetrics;
 use zentinel_common::types::is_idempotent_method;
@@ -222,6 +224,10 @@ impl ZentinelProxy {
             ctx.config = Some(self.config_manager.current());
         }
         apply_route_scope(ctx);
+        let scope = ctx.scope();
+        if let Some(active) = ctx.active_request.as_mut() {
+            active.set_scope(scope);
+        }
     }
 
     /// Route matcher for the listener a request arrived on.
@@ -616,6 +622,12 @@ impl ProxyHttp for ZentinelProxy {
         // Track active request - single increment point for all request types
         // (proxied, builtin, static, rejected). Paired with dec_requests() in logging().
         self.reload_coordinator.inc_requests();
+        // The same request in the active-requests gauges, taken off when the
+        // context is dropped or `logging()` ends it.
+        ctx.active_request = Some(ActiveRequest::start(
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.scoped_metrics),
+        ));
 
         // X-Forwarded-* and the client IP, before anything reads either: route
         // matching on headers, rate limiting, geo filters and agents (#515).
@@ -778,6 +790,13 @@ impl ProxyHttp for ZentinelProxy {
                 // Each selection is an attempt at the request, which the
                 // route's `max-attempts` counts. (No backoff is applied.)
                 ctx.request_attempts += 1;
+                request_metrics::record_upstream_attempt(
+                    &self.metrics,
+                    &self.scoped_metrics,
+                    &call.upstream,
+                    ctx.route_id.as_deref().unwrap_or("unknown"),
+                    &ctx.scope(),
+                );
                 let selection_ctx = crate::upstream::RequestContext {
                     client_ip: ctx.client_socket_addr(),
                     headers: std::collections::HashMap::new(),
@@ -793,7 +812,20 @@ impl ProxyHttp for ZentinelProxy {
                         if let Some(audit) = ctx.mcp_audit.as_mut() {
                             audit.target = Some(target.clone());
                         }
-                        ctx.record_selection(&pool, peer.address().to_string(), target, trial);
+                        ctx.record_selection(
+                            &pool,
+                            peer.address().to_string(),
+                            target.clone(),
+                            trial,
+                        );
+                        request_metrics::refresh_breaker_state(
+                            &self.metrics,
+                            &self.scoped_metrics,
+                            &pool,
+                            &target,
+                            &ctx.scope(),
+                        )
+                        .await;
                         debug!(
                             correlation_id = %ctx.trace_id,
                             upstream = %call.upstream,
@@ -1303,6 +1335,13 @@ impl ProxyHttp for ZentinelProxy {
         // Count first, then decide: this call *is* attempt N, so gating on
         // the pre-increment value skipped the backoff before the first retry.
         ctx.request_attempts += 1;
+        request_metrics::record_upstream_attempt(
+            &self.metrics,
+            &self.scoped_metrics,
+            upstream_name,
+            ctx.route_id.as_deref().unwrap_or("unknown"),
+            &ctx.scope(),
+        );
         if ctx.request_attempts > 1 {
             if let Some(policy) = route_match.config.retry_policy.as_ref() {
                 let backoff = policy.backoff_for(ctx.request_attempts);
@@ -1394,7 +1433,17 @@ impl ProxyHttp for ZentinelProxy {
                     // Track the active request for the drain lifecycle, and
                     // record the target: this attempt's result is reported
                     // under it, not under the address a hostname resolved to.
-                    ctx.record_selection(&pool, peer_addr, target, trial);
+                    ctx.record_selection(&pool, peer_addr, target.clone(), trial);
+                    // Selecting the target is where an open breaker whose
+                    // timeout has passed turns half-open.
+                    request_metrics::refresh_breaker_state(
+                        &self.metrics,
+                        &self.scoped_metrics,
+                        &pool,
+                        &target,
+                        &ctx.scope(),
+                    )
+                    .await;
                     // Apply per-route policy timeout (lowest priority)
                     if let Some(ref rc) = ctx.route_config {
                         if let Some(timeout_secs) = rc.policies.timeout_secs {
@@ -1616,6 +1665,12 @@ impl ProxyHttp for ZentinelProxy {
                                 "Request rate limited"
                             );
                             self.metrics.record_blocked_request("rate_limited");
+                            request_metrics::record_rate_limit_hit(
+                                &self.scoped_metrics,
+                                route_id,
+                                request_metrics::rate_limit_policy(&rate_result.limiter),
+                                &ctx.scope(),
+                            );
 
                             // Audit log the rate limit
                             let audit_entry = AuditLogEntry::rate_limited(
@@ -4548,6 +4603,16 @@ impl ProxyHttp for ZentinelProxy {
         {
             // Counted here, once for this attempt; `logging` leaves it out.
             ctx.attempt_failure_reported = true;
+            let route_id = ctx.route_id.as_deref().unwrap_or("unknown");
+            let scope = ctx.scope();
+            request_metrics::record_upstream_failure(
+                &self.metrics,
+                &self.scoped_metrics,
+                upstream_id,
+                route_id,
+                request_metrics::upstream_failure_reason(Some(&enhanced_error), 0),
+                &scope,
+            );
             // The target this attempt selected, as configured, which the
             // pool's breakers are keyed by. It is recorded when the peer is
             // selected; the peer's address is the target only when that was
@@ -4558,9 +4623,19 @@ impl ProxyHttp for ZentinelProxy {
                 .unwrap_or_else(|| peer.address().to_string());
             let upstream_pools = self.upstream_pools.clone();
             let upstream_id_owned = upstream_id.to_string();
+            let metrics = Arc::clone(&self.metrics);
+            let scoped_metrics = Arc::clone(&self.scoped_metrics);
             tokio::spawn(async move {
                 if let Some(pool) = upstream_pools.get(&upstream_id_owned).await {
                     pool.report_result(&target, false).await;
+                    request_metrics::refresh_breaker_state(
+                        &metrics,
+                        &scoped_metrics,
+                        &pool,
+                        &target,
+                        &scope,
+                    )
+                    .await;
                 }
             });
         }
@@ -4571,6 +4646,7 @@ impl ProxyHttp for ZentinelProxy {
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
         // Decrement active requests
         self.reload_coordinator.dec_requests();
+        ctx.active_request = None;
 
         let status = session
             .response_written()
@@ -4679,8 +4755,27 @@ impl ProxyHttp for ZentinelProxy {
                 if !ctx.attempt_failure_reported {
                     match outcome {
                         TargetOutcome::Success | TargetOutcome::Failure => {
+                            let scope = ctx.scope();
+                            if outcome == TargetOutcome::Failure {
+                                request_metrics::record_upstream_failure(
+                                    &self.metrics,
+                                    &self.scoped_metrics,
+                                    upstream_id,
+                                    ctx.route_id.as_deref().unwrap_or("unknown"),
+                                    request_metrics::upstream_failure_reason(error, status),
+                                    &scope,
+                                );
+                            }
                             pool.report_result_with_latency(report_target, success, Some(duration))
                                 .await;
+                            request_metrics::refresh_breaker_state(
+                                &self.metrics,
+                                &self.scoped_metrics,
+                                &pool,
+                                report_target,
+                                &scope,
+                            )
+                            .await;
                         }
                         // Neither a success, which would also reset the
                         // breaker's run of real failures, nor a failure. If
@@ -5964,6 +6059,12 @@ impl ZentinelProxy {
                                     "MCP tool call rate limited on a multiplexing route"
                                 );
                                 self.metrics.record_blocked_request("rate_limited");
+                                request_metrics::record_rate_limit_hit(
+                                    &self.scoped_metrics,
+                                    &route_id,
+                                    request_metrics::rate_limit_policy(&result.limiter),
+                                    &ctx.scope(),
+                                );
                                 if let Some(route) = route.as_deref() {
                                     self.record_mcp_call(
                                         route,
@@ -6893,6 +6994,12 @@ impl ZentinelProxy {
                                 "Agentic call rate limited"
                             );
                             self.metrics.record_blocked_request("rate_limited");
+                            request_metrics::record_rate_limit_hit(
+                                &self.scoped_metrics,
+                                route_id,
+                                request_metrics::rate_limit_policy(&result.limiter),
+                                &ctx.scope(),
+                            );
                             self.record_mcp_call(
                                 &route,
                                 ctx,
@@ -7926,6 +8033,12 @@ impl ZentinelProxy {
                             );
                             self.metrics
                                 .record_blocked_request("inference_rate_limited");
+                            request_metrics::record_rate_limit_hit(
+                                &self.scoped_metrics,
+                                route_id,
+                                "inference",
+                                &ctx.scope(),
+                            );
 
                             // Audit log the token rate limit
                             let audit_entry = AuditLogEntry::new(

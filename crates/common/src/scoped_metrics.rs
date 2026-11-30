@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use crate::ids::Scope;
 use crate::observability::RequestMetrics;
+use crate::types::CircuitBreakerState;
 
 /// Scope-aware metrics collector.
 ///
@@ -57,7 +58,8 @@ pub struct ScopedMetrics {
     /// Rate limit hits by scope
     rate_limit_hits: IntCounterVec,
 
-    /// Circuit breaker state by scope
+    /// Circuit breaker state of an upstream target, by the scope of the
+    /// request that last saw it
     circuit_breaker_state: IntGaugeVec,
 }
 
@@ -105,7 +107,7 @@ impl ScopedMetrics {
 
         let upstream_attempts = register_int_counter_vec_with_registry!(
             "zentinel_scoped_upstream_attempts_total",
-            "Total upstream connection attempts with scope labels",
+            "Total attempts at sending a request to an upstream, with scope labels",
             &["namespace", "service", "upstream", "route"],
             registry
         )
@@ -113,7 +115,7 @@ impl ScopedMetrics {
 
         let upstream_failures = register_int_counter_vec_with_registry!(
             "zentinel_scoped_upstream_failures_total",
-            "Total upstream connection failures with scope labels",
+            "Total upstream attempts that failed, counted against the target's circuit breaker, with scope labels",
             &["namespace", "service", "upstream", "route", "reason"],
             registry
         )
@@ -121,7 +123,7 @@ impl ScopedMetrics {
 
         let rate_limit_hits = register_int_counter_vec_with_registry!(
             "zentinel_scoped_rate_limit_hits_total",
-            "Total rate limit hits with scope labels",
+            "Total requests refused by a rate limit, with scope labels",
             &["namespace", "service", "route", "policy"],
             registry
         )
@@ -129,8 +131,8 @@ impl ScopedMetrics {
 
         let circuit_breaker_state = register_int_gauge_vec_with_registry!(
             "zentinel_scoped_circuit_breaker_state",
-            "Circuit breaker state (0=closed, 1=open) with scope labels",
-            &["namespace", "service", "upstream"],
+            "Circuit breaker state of an upstream target (0=closed, 1=open, 2=half-open) with scope labels",
+            &["namespace", "service", "upstream", "target"],
             registry
         )
         .context("Failed to register scoped_circuit_breaker_state metric")?;
@@ -219,7 +221,10 @@ impl ScopedMetrics {
             .inc();
     }
 
-    /// Record a rate limit hit with scope information.
+    /// Record a request a rate limit refused, with scope information.
+    ///
+    /// `policy` names the kind of limit (`global`, `route`, `inference`), a
+    /// fixed set, never a value from the request.
     pub fn record_rate_limit_hit(&self, route: &str, policy: &str, scope: &Scope) {
         let (namespace, service) = Self::scope_labels(scope);
         self.rate_limit_hits
@@ -227,13 +232,21 @@ impl ScopedMetrics {
             .inc();
     }
 
-    /// Update circuit breaker state with scope information.
-    pub fn set_circuit_breaker_state(&self, upstream: &str, is_open: bool, scope: &Scope) {
+    /// Update the circuit breaker state of `target` in `upstream`, as seen by
+    /// a request in `scope`.
+    ///
+    /// The value is that of [`RequestMetrics::circuit_breaker_state_value`].
+    pub fn set_circuit_breaker_state(
+        &self,
+        upstream: &str,
+        target: &str,
+        state: CircuitBreakerState,
+        scope: &Scope,
+    ) {
         let (namespace, service) = Self::scope_labels(scope);
-        let state = if is_open { 1 } else { 0 };
         self.circuit_breaker_state
-            .with_label_values(&[namespace, service, upstream])
-            .set(state);
+            .with_label_values(&[namespace, service, upstream, target])
+            .set(RequestMetrics::circuit_breaker_state_value(state));
     }
 }
 

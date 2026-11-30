@@ -340,6 +340,9 @@ pub struct RequestContext {
     /// does however the request ends; releasing in `logging()` alone would
     /// depend on every exit path reaching it.
     pub(crate) in_flight: Vec<zentinel_common::limits::InFlightPermit>,
+    /// This request in the active-requests gauges, from `early_request_filter`
+    /// until `logging` (or the context is dropped, whichever comes first).
+    pub(crate) active_request: Option<super::request_metrics::ActiveRequest>,
 
     // === Request metadata (cached for logging) ===
     /// HTTP method
@@ -907,6 +910,7 @@ impl RequestContext {
             response_agent_chunk_index: 0,
             response_agent_bytes_sent: 0,
             in_flight: Vec::new(),
+            active_request: None,
         }
     }
 
