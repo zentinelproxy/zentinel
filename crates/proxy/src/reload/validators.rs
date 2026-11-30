@@ -187,6 +187,48 @@ impl ConfigValidator for GeoDatabaseValidator {
     }
 }
 
+/// Rejects a configuration with an MCP upstream credential that cannot be
+/// read.
+///
+/// The reload handler reads every `credentials` block of every MCP route
+/// (an environment variable or a file) before the routes go live. One that
+/// cannot be read -- an unset variable, a missing, unreadable or empty file
+/// -- would leave the upstream without the credential it needs, so the
+/// configuration is rejected before it is stored, and the proxy keeps
+/// running on the current configuration and its credentials. The error
+/// names each route, entry and source, never a credential.
+pub struct McpCredentialsValidator;
+
+#[async_trait::async_trait]
+impl ConfigValidator for McpCredentialsValidator {
+    async fn validate(&self, config: &Config) -> ZentinelResult<()> {
+        // Lowered, so a scoped route is named by the id the proxy gives it.
+        let config = config.lower_scopes();
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::agentic::credentials::UpstreamCredentials::check(&config)
+        })
+        .await;
+        match checked {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(ZentinelError::Config {
+                message: format!("Configuration rejected: {e:#}"),
+                source: None,
+            }),
+            Err(e) => Err(ZentinelError::Config {
+                message: format!(
+                    "Configuration rejected: the check of the MCP upstream credentials did not \
+                     finish: {e}"
+                ),
+                source: None,
+            }),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "McpCredentialsValidator"
+    }
+}
+
 /// Upstream configuration validator
 ///
 /// Performs runtime-specific upstream validation. The schema-level validation

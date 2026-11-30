@@ -464,6 +464,7 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Validating MCP authorization");
     validate_mcp_authorization(config, &mut errors);
     mcp_audit_warnings(config);
+    mcp_credentials_warnings(config);
 
     // Validate namespaces and services
     trace!("Validating namespaces");
@@ -557,8 +558,36 @@ pub(crate) fn mcp_audit_warnings(config: &Config) -> Vec<String> {
     warnings
 }
 
-/// Check the `authorization` block and the `grant` entries of every MCP
-/// route, in every scope.
+/// Warn about an MCP route that sends its upstreams a configured credential
+/// but authenticates nobody itself.
+///
+/// Allowed, because something in front of the proxy (a private network,
+/// mTLS, an agent) may be what decides who reaches the route. But without
+/// `authorization` on the route, any client that reaches it uses the
+/// upstream with the operator's credential, which is worth saying out loud.
+/// The configured credential still replaces the client's own
+/// `Authorization`. Returns the warnings, which are also logged.
+pub(crate) fn mcp_credentials_warnings(config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (place, route) in routes_in_every_scope(config) {
+        let Some(mcp) = route.mcp.as_ref() else {
+            continue;
+        };
+        if mcp.has_credentials() && mcp.authorization.is_none() {
+            let warning = format!(
+                "{place} sends its MCP upstream a configured credential but has no mcp \
+                 'authorization': any client that can reach the route uses the upstream with \
+                 that credential"
+            );
+            warn!("{warning}");
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+/// Check the `authorization` block, the `grant` entries and the
+/// `credentials` blocks of every MCP route, in every scope.
 ///
 /// The KDL parser runs the same checks on the block it reads; a JSON or TOML
 /// configuration is only checked here. Also refuses two routes with the same
@@ -574,6 +603,9 @@ fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
             continue;
         };
         if let Err(e) = mcp.validate_grants() {
+            errors.push(format!("{place}: {e}"));
+        }
+        if let Err(e) = mcp.validate_credentials() {
             errors.push(format!("{place}: {e}"));
         }
         let Some(auth) = mcp.authorization.as_ref() else {
@@ -1929,6 +1961,114 @@ mod tests {
             .expect_err("a grant without a selector must be refused")
             .to_string();
         assert!(err.contains("exactly one of"), "{err}");
+    }
+
+    /// The checks of `credentials` are not only the KDL parser's: a JSON
+    /// configuration gets them when it is validated, and an unknown field
+    /// in the block is refused when it is read.
+    #[test]
+    fn a_json_config_gets_the_mcp_credentials_checks() {
+        let kdl = mcp_auth_config(&mcp_auth_route(
+            "tools",
+            "/mcp",
+            "https://gw.example.com/mcp",
+        ));
+        let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+        value["routes"][0]["mcp"]["credentials"] = serde_json::json!({"bearer_env": "TOOLS_TOKEN"});
+        let config = Config::from_json(&value.to_string()).expect("loads");
+        config.validate().expect("credentials on a plain route");
+        assert_eq!(
+            config.routes[0]
+                .mcp
+                .as_ref()
+                .unwrap()
+                .credentials
+                .as_ref()
+                .unwrap()
+                .bearer_env
+                .as_deref(),
+            Some("TOOLS_TOKEN")
+        );
+        // Round-trips, holding the variable name and nothing more.
+        let again = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            again["routes"][0]["mcp"]["credentials"],
+            serde_json::json!({"bearer_env": "TOOLS_TOKEN"})
+        );
+
+        for (credentials, expected) in [
+            (serde_json::json!({}), "exactly one of"),
+            (
+                serde_json::json!({"bearer_env": "A", "bearer_file": "/f"}),
+                "exactly one of",
+            ),
+            (serde_json::json!({"bearer_env": ""}), "names no variable"),
+            (serde_json::json!({"bearer_file": ""}), "names no file"),
+        ] {
+            let mut bad = value.clone();
+            bad["routes"][0]["mcp"]["credentials"] = credentials.clone();
+            let err = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains(expected), "{credentials}: {err}");
+        }
+
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]["credentials"] = serde_json::json!({"bearer": "A"});
+        assert!(Config::from_json(&bad.to_string()).is_err());
+
+        // A route with upstreams takes them per entry only.
+        let mut bad = value;
+        bad["routes"][0]["mcp"]["upstreams"] = serde_json::json!([
+            {"upstream": "tools", "prefix": "a"},
+            {"upstream": "tools", "prefix": "b", "credentials": {"bearer_file": "/b"}},
+        ]);
+        bad["routes"][0]["mcp"]["session_key"] = "00".repeat(32).into();
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("route-level credentials with upstreams")
+            .to_string();
+        assert!(err.contains("belong on each upstream entry"), "{err}");
+        bad["routes"][0]["mcp"]
+            .as_object_mut()
+            .unwrap()
+            .remove("credentials");
+        Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect("credentials on an entry of a multiplexing route");
+    }
+
+    /// Credentials on a route that authenticates nobody are allowed, and
+    /// reported.
+    #[test]
+    fn mcp_credentials_without_authorization_are_reported() {
+        let route = |mcp: &str| {
+            format!(
+                r#"route "tools" {{
+                    matches {{ path "/mcp" }}
+                    upstream "tools"
+                    mcp {{ {mcp} }}
+                }}"#
+            )
+        };
+        let config = Config::from_kdl(&mcp_auth_config(&route(
+            r#"credentials { bearer-env "T"; }"#,
+        )))
+        .unwrap();
+        config.validate().expect("allowed");
+        let warnings = mcp_credentials_warnings(&config);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("no mcp 'authorization'"),
+            "{warnings:?}"
+        );
+
+        let config = Config::from_kdl(&mcp_auth_config(&route(""))).unwrap();
+        assert!(mcp_credentials_warnings(&config).is_empty());
     }
 
     /// One resource identifier names one route, compared canonically.

@@ -18,11 +18,12 @@
 //! [#443]: https://github.com/zentinelproxy/zentinel/issues/443
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 
+use super::credentials::Credential;
 use super::mcp;
 
 /// Protocol revision the gateway announces upstream.
@@ -219,6 +220,42 @@ pub fn client() -> &'static reqwest::Client {
     })
 }
 
+/// An upstream MCP endpoint the gateway talks to: its URL, and the
+/// credential the route's configuration gives it, if any
+/// ([`super::credentials`]).
+///
+/// Every request the gateway originates to it -- the era probe, the
+/// `initialize` handshake and its notification, listings, forwarded
+/// notifications -- carries the credential, exactly as a proxied call to
+/// the same upstream does. Its `Debug` says whether there is a credential,
+/// never what it is.
+#[derive(Clone)]
+pub struct Endpoint {
+    url: String,
+    credential: Option<Arc<Credential>>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("url", &self.url)
+            .field("credential", &self.credential.as_ref().map(|c| c.source()))
+            .finish()
+    }
+}
+
+impl Endpoint {
+    /// An endpoint at `url`, sent `credential` when there is one.
+    pub fn new(url: String, credential: Option<Arc<Credential>>) -> Self {
+        Self { url, credential }
+    }
+
+    /// The URL requests are POSTed to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
 /// What came back from one POST, before it is judged.
 struct Raw {
     status: u16,
@@ -228,12 +265,12 @@ struct Raw {
 
 /// POST one JSON-RPC message with the given MCP headers.
 async fn post(
-    url: &str,
+    to: &Endpoint,
     body: &Value,
     headers: &[(&'static str, String)],
 ) -> Result<Raw, GatewayError> {
     let mut req = client()
-        .post(url)
+        .post(to.url())
         .header("content-type", "application/json")
         // Both framings, because a Streamable HTTP server may answer either and
         // a gateway that accepted only one would fail against conforming
@@ -241,6 +278,12 @@ async fn post(
         .header("accept", "application/json, text/event-stream");
     for (name, value) in headers {
         req = req.header(*name, value.as_str());
+    }
+    if let Some(credential) = &to.credential {
+        req = req.header(
+            super::credentials::HEADER,
+            credential.header_value().clone(),
+        );
     }
 
     let resp = req
@@ -295,14 +338,14 @@ fn judge(raw: Raw) -> Result<UpstreamReply, GatewayError> {
 /// The body is completed with what that revision requires
 /// ([`prepare_request`]) and sent with its headers ([`request_headers`]).
 pub async fn call(
-    url: &str,
+    to: &Endpoint,
     body: &Value,
     state: &UpstreamState,
 ) -> Result<UpstreamReply, GatewayError> {
     let mut body = body.clone();
     prepare_request(&mut body, state);
     let headers = request_headers(&body, state);
-    judge(post(url, &body, &headers).await?)
+    judge(post(to, &body, &headers).await?)
 }
 
 /// Complete a request for the revision agreed with its upstream.
@@ -413,9 +456,13 @@ pub fn parse_reply(text: &str) -> Result<Value, GatewayError> {
 ///
 /// A notification has no reply: a conforming server answers `202 Accepted`
 /// with no body, so any 2xx is success and the body is not read as JSON-RPC.
-pub async fn notify(url: &str, body: &Value, state: &UpstreamState) -> Result<(), GatewayError> {
+pub async fn notify(
+    to: &Endpoint,
+    body: &Value,
+    state: &UpstreamState,
+) -> Result<(), GatewayError> {
     let headers = request_headers(body, state);
-    let raw = post(url, body, &headers).await?;
+    let raw = post(to, body, &headers).await?;
     if !(200..300).contains(&raw.status) {
         return Err(GatewayError::Refused {
             status: raw.status,
@@ -441,8 +488,8 @@ pub async fn notify(url: &str, body: &Value, state: &UpstreamState) -> Result<()
 /// begin normal operations"); a server may refuse requests until it arrives.
 /// A failure to deliver it is not an error here: the session is open, and a
 /// server that insists on it refuses the next call, which is reported there.
-pub async fn open_session(url: &str) -> Result<UpstreamState, GatewayError> {
-    let reply = judge(post(url, &initialize_body(), &[]).await?)?;
+pub async fn open_session(to: &Endpoint) -> Result<UpstreamState, GatewayError> {
+    let reply = judge(post(to, &initialize_body(), &[]).await?)?;
     let revision = reply
         .doc
         .pointer("/result/protocolVersion")
@@ -458,7 +505,7 @@ pub async fn open_session(url: &str) -> Result<UpstreamState, GatewayError> {
         revision: revision.to_string(),
         session: reply.session.filter(|s| is_session_id(s)),
     };
-    let _ = notify(url, &initialized_notification(), &state).await;
+    let _ = notify(to, &initialized_notification(), &state).await;
     Ok(state)
 }
 
@@ -510,18 +557,18 @@ pub fn forget_era(url: &str) {
 /// Get ready to talk to an upstream the client holds nothing for: find out
 /// which era it speaks (from the cache, or by probing it), and open a session
 /// on a 2025 upstream.
-pub async fn connect(url: &str) -> Result<UpstreamState, GatewayError> {
-    let era = match cached_era(url) {
+pub async fn connect(to: &Endpoint) -> Result<UpstreamState, GatewayError> {
+    let era = match cached_era(to.url()) {
         Some(era) => era,
         None => {
-            let era = probe(url).await?;
-            remember_era(url, era);
+            let era = probe(to).await?;
+            remember_era(to.url(), era);
             era
         }
     };
     match era {
         Era::Modern => Ok(UpstreamState::modern()),
-        Era::Legacy => open_session(url).await,
+        Era::Legacy => open_session(to).await,
     }
 }
 
@@ -532,12 +579,12 @@ pub async fn connect(url: &str) -> Result<UpstreamState, GatewayError> {
 /// `server/discover` is one every modern server has ("Servers MUST implement
 /// `server/discover`", Versioning). How the answer is read is
 /// [`classify_probe`].
-async fn probe(url: &str) -> Result<Era, GatewayError> {
+async fn probe(to: &Endpoint) -> Result<Era, GatewayError> {
     let modern = UpstreamState::modern();
     let mut body = discover_request();
     prepare_request(&mut body, &modern);
     let headers = request_headers(&body, &modern);
-    let raw = post(url, &body, &headers).await?;
+    let raw = post(to, &body, &headers).await?;
     let doc = parse_reply(&raw.text).ok();
     classify_probe(raw.status, doc.as_ref())
 }
@@ -625,20 +672,20 @@ pub fn classify_probe(status: u16, doc: Option<&Value>) -> Result<Era, GatewayEr
 /// Returns what to keep for this upstream (`None` when nothing usable is
 /// known) and the listing's reply.
 pub async fn list(
-    url: &str,
+    to: &Endpoint,
     request: &Value,
     known: Option<UpstreamState>,
 ) -> (Option<UpstreamState>, Result<Value, GatewayError>) {
     let mut state = match known {
         Some(s) => s,
-        None => match connect(url).await {
+        None => match connect(to).await {
             Ok(s) => s,
             Err(e) => return (None, Err(e)),
         },
     };
     let mut retried = false;
     loop {
-        match call(url, request, &state).await {
+        match call(to, request, &state).await {
             Ok(reply) => {
                 if let Some(s) = reply.session.filter(|s| is_session_id(s)) {
                     if !state.is_modern() {
@@ -649,8 +696,8 @@ pub async fn list(
             }
             Err(e) if !retried && e.warrants_reconnect() => {
                 retried = true;
-                forget_era(url);
-                state = match connect(url).await {
+                forget_era(to.url());
+                state = match connect(to).await {
                     Ok(s) => s,
                     Err(e) => return (None, Err(e)),
                 };

@@ -221,6 +221,18 @@ for details.
   error, in KDL, JSON and TOML. Refusals are counted as `insufficient_scope`
   in `zentinel_mcp_auth_decisions_total` and `zentinel_mcp_calls_total`,
   and as the `mcp_call` audit decision `insufficient_scope`.
+- MCP upstream credentials (#793, phase 3): `credentials { bearer-env "VAR" }`
+  or `credentials { bearer-file "/path" }` in a plain route's `mcp` block, or
+  in an `upstreams` entry (`upstream "github-mcp" prefix="github" {
+  credentials { ... } }`) on a route with several. The token is sent as
+  `Authorization: Bearer <token>` on every request to that upstream, proxied
+  or made by the gateway itself (era probe, `initialize`, listings,
+  notifications), in place of whatever `Authorization` the request carried;
+  a shadowed copy goes without it. It is read at startup and on every reload:
+  an unset variable or a missing, unreadable or empty file stops startup and
+  rejects a reload. It is never logged, audited or shown by the `config`
+  handler. Credentials on a route without `authorization` are allowed with a
+  warning. Checked the same way in KDL, JSON and TOML.
 
 ### Documentation
 - A2A streaming (#796): policy and method-keyed rate limits apply when a
