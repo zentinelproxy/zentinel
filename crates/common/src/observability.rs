@@ -97,6 +97,8 @@ pub struct RequestMetrics {
     mcp_auth_jwks_refresh: IntCounterVec,
     /// Age of the key set in use, per MCP route with `authorization`
     mcp_auth_jwks_age: IntGaugeVec,
+    /// Token requests for upstream MCP servers with `client-credentials`
+    mcp_upstream_token_fetch: IntCounterVec,
     /// A2A calls, by route, method and decision
     a2a_calls: IntCounterVec,
     /// Agent-card capabilities turned off because the route refuses them
@@ -333,6 +335,15 @@ impl RequestMetrics {
             registry
         )
         .context("Failed to register mcp_auth_jwks_refresh metric")?;
+
+        let mcp_upstream_token_fetch = register_int_counter_vec_with_registry!(
+            "zentinel_mcp_upstream_token_fetch_total",
+            "Access token requests the proxy made for an upstream MCP server with \
+             client-credentials, by upstream and result",
+            &["upstream", "result"],
+            registry
+        )
+        .context("Failed to register mcp_upstream_token_fetch metric")?;
 
         let mcp_auth_jwks_age = register_int_gauge_vec_with_registry!(
             "zentinel_mcp_auth_jwks_age_seconds",
@@ -591,6 +602,7 @@ impl RequestMetrics {
             mcp_auth_decisions,
             mcp_auth_jwks_refresh,
             mcp_auth_jwks_age,
+            mcp_upstream_token_fetch,
             a2a_calls,
             a2a_card_filtered,
             request_body_size,
@@ -825,6 +837,14 @@ impl RequestMetrics {
     pub fn record_mcp_auth_jwks_refresh(&self, route: &str, result: &str) {
         self.mcp_auth_jwks_refresh
             .with_label_values(&[route, result])
+            .inc();
+    }
+
+    /// Count a token request for an upstream MCP server. `upstream` is the
+    /// upstream's configured id, `result` is `success` or `failure`.
+    pub fn record_mcp_upstream_token_fetch(&self, upstream: &str, result: &str) {
+        self.mcp_upstream_token_fetch
+            .with_label_values(&[upstream, result])
             .inc();
     }
 

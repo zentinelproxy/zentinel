@@ -127,33 +127,109 @@ impl Multiplexer {
     /// upstream agreed to, the gateway cannot send the `MCP-Protocol-Version`
     /// a strict server requires, so those upstreams are initialised again.
     /// See [`TOKEN_ENTRY_PREFIX`].
-    pub fn sessions(&self, token: Option<&str>) -> BTreeMap<String, UpstreamState> {
-        token
-            .and_then(|t| self.codec.decode(t).ok())
-            .unwrap_or_default()
+    ///
+    /// On a route with `authorization`, `caller` is the [`caller_binding`] of
+    /// the request's access token, and the token is read only if it was
+    /// issued to that same caller. A token bound to another caller, or to
+    /// none (issued before the route had `authorization`, or by a gateway
+    /// from before tokens were bound), yields no sessions, as an unreadable
+    /// one does: the caller gets upstream sessions of its own, and never
+    /// another caller's. The [`Ownership`] says which it was, for the log.
+    pub fn sessions(
+        &self,
+        token: Option<&str>,
+        caller: Option<&str>,
+    ) -> (BTreeMap<String, UpstreamState>, Ownership) {
+        let Some(map) = token.and_then(|t| self.codec.decode(t).ok()) else {
+            return (BTreeMap::new(), Ownership::None);
+        };
+        let ownership = match (caller, map.get(BINDING_KEY)) {
+            (None, _) => Ownership::Own,
+            (Some(want), Some(have)) if want == have => Ownership::Own,
+            (Some(_), Some(_)) => Ownership::Foreign,
+            (Some(_), None) => Ownership::Unbound,
+        };
+        if ownership != Ownership::Own {
+            return (BTreeMap::new(), ownership);
+        }
+        let sessions = map
             .iter()
             .filter_map(|(k, v)| {
                 let prefix = k.strip_prefix(TOKEN_ENTRY_PREFIX)?;
                 Some((prefix.to_string(), UpstreamState::decode(v)?))
             })
-            .collect()
+            .collect();
+        (sessions, ownership)
     }
 
-    /// Build the `Mcp-Session-Id` to hand back to the client.
+    /// Build the `Mcp-Session-Id` to hand back to the client, bound to
+    /// `caller` ([`caller_binding`]) on a route with `authorization`.
     ///
     /// An upstream whose session ID cannot be carried is left out, and is
     /// initialised again on its next use.
     pub fn token(
         &self,
         sessions: &BTreeMap<String, UpstreamState>,
+        caller: Option<&str>,
     ) -> Result<String, SessionError> {
-        let map: BTreeMap<String, String> = sessions
+        let mut map: BTreeMap<String, String> = sessions
             .iter()
             .filter(|(_, s)| s.session.as_deref().is_none_or(is_encodable))
             .map(|(k, s)| (format!("{TOKEN_ENTRY_PREFIX}{k}"), s.encode()))
             .collect();
+        if let Some(caller) = caller {
+            map.insert(BINDING_KEY.to_string(), caller.to_string());
+        }
         self.codec.encode(&map)
     }
+}
+
+/// Whose a session token was, as [`Multiplexer::sessions`] read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// No token, or one that does not decrypt.
+    None,
+    /// The caller's own, or the route authenticates nobody.
+    Own,
+    /// Bound to a different caller: possibly a replayed token.
+    Foreign,
+    /// Bound to no caller, on a route that authenticates.
+    Unbound,
+}
+
+/// The token entry naming the caller a session token was issued to.
+///
+/// Its `.` keeps it apart from every upstream entry: a prefix cannot contain
+/// one, and it does not start with [`TOKEN_ENTRY_PREFIX`].
+pub const BINDING_KEY: &str = "caller.";
+
+/// What a session token records of the caller it was issued to: a digest
+/// of the access token's `iss`, `sub` and `client_id`, so the token stays
+/// small whatever the claims hold, and the claims cannot collide with the
+/// token's own separators. Only ever compared, inside the encrypted token.
+pub fn caller_binding(identity: &super::oauth::CallerIdentity) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"zentinel-mcp-session-caller\0");
+    // Each field length-prefixed, and absence distinct from empty.
+    for field in [
+        Some(identity.issuer.as_str()),
+        identity.subject.as_deref(),
+        identity.client_id.as_deref(),
+    ] {
+        match field {
+            None => hash.update([0u8]),
+            Some(v) => {
+                hash.update([1u8]);
+                hash.update((v.len() as u64).to_be_bytes());
+                hash.update(v.as_bytes());
+            }
+        }
+    }
+    URL_SAFE_NO_PAD.encode(&hash.finalize()[..16])
 }
 
 /// What every entry's key in a session token starts with: the token format.
@@ -462,8 +538,8 @@ mod tests {
             },
         );
         s.insert("warehouse".to_string(), UpstreamState::modern());
-        let token = m.token(&s).expect("encoded");
-        assert_eq!(m.sessions(Some(&token)), s);
+        let token = m.token(&s, None).expect("encoded");
+        assert_eq!(m.sessions(Some(&token), None).0, s);
     }
 
     /// A token from before revisions were recorded holds bare session IDs.
@@ -483,7 +559,7 @@ mod tests {
         let mut old = BTreeMap::new();
         old.insert("docs".to_string(), "sess-a1".to_string());
         let token = codec.encode(&old).expect("encoded");
-        assert!(m.sessions(Some(&token)).is_empty());
+        assert!(m.sessions(Some(&token), None).0.is_empty());
     }
 
     /// A gateway on the first format looks entries up by bare prefix and
@@ -506,7 +582,7 @@ mod tests {
                 session: Some("sess-a1".to_string()),
             },
         );
-        let token = m.token(&s).expect("encoded");
+        let token = m.token(&s, None).expect("encoded");
         let codec = SessionCodec::new(&decode_key(KEY).expect("key")).expect("codec");
         let raw = codec.decode(&token).expect("decoded");
         assert!(!raw.contains_key("docs") && !raw.contains_key("warehouse"));
@@ -522,8 +598,84 @@ mod tests {
             .expect("ok")
             .expect("multiplexer");
 
-        assert!(m.sessions(None).is_empty());
-        assert!(m.sessions(Some("nonsense")).is_empty());
+        assert!(m.sessions(None, None).0.is_empty());
+        assert_eq!(m.sessions(Some("nonsense"), None).1, Ownership::None);
+        assert!(m.sessions(Some("nonsense"), None).0.is_empty());
+    }
+
+    fn identity(sub: Option<&str>, client: Option<&str>) -> super::super::oauth::CallerIdentity {
+        super::super::oauth::CallerIdentity {
+            subject: sub.map(str::to_string),
+            client_id: client.map(str::to_string),
+            issuer: "https://auth.example.com".to_string(),
+            scopes: vec![],
+            jti: None,
+            expires_at: 0,
+        }
+    }
+
+    /// On a route with `authorization` a token is read only by the caller
+    /// it was issued to; anyone else, and a token bound to no caller, gets
+    /// no sessions.
+    #[test]
+    fn a_bound_token_is_read_only_by_its_caller() {
+        let c = cfg(
+            vec![upstream("docs", "docs"), upstream("wh", "warehouse")],
+            Some(KEY),
+        );
+        let m = Multiplexer::from_config(&c)
+            .expect("ok")
+            .expect("multiplexer");
+        let mut s = BTreeMap::new();
+        s.insert(
+            "docs".to_string(),
+            UpstreamState {
+                revision: "2025-06-18".to_string(),
+                session: Some("sess-a1".to_string()),
+            },
+        );
+        let alice = caller_binding(&identity(Some("alice"), Some("app")));
+        let bob = caller_binding(&identity(Some("bob"), Some("app")));
+        let token = m.token(&s, Some(&alice)).expect("encoded");
+
+        assert_eq!(
+            m.sessions(Some(&token), Some(&alice)),
+            (s.clone(), Ownership::Own)
+        );
+        assert_eq!(
+            m.sessions(Some(&token), Some(&bob)),
+            (BTreeMap::new(), Ownership::Foreign)
+        );
+        // A route without authorization reads it as before.
+        assert_eq!(m.sessions(Some(&token), None).0, s);
+
+        let unbound = m.token(&s, None).expect("encoded");
+        assert_eq!(
+            m.sessions(Some(&unbound), Some(&alice)),
+            (BTreeMap::new(), Ownership::Unbound)
+        );
+    }
+
+    #[test]
+    fn callers_differ_by_subject_client_and_issuer() {
+        let base = caller_binding(&identity(Some("alice"), Some("app")));
+        assert_eq!(base, caller_binding(&identity(Some("alice"), Some("app"))));
+        assert_ne!(
+            base,
+            caller_binding(&identity(Some("alice"), Some("other")))
+        );
+        assert_ne!(base, caller_binding(&identity(Some("alice"), None)));
+        assert_ne!(base, caller_binding(&identity(None, Some("app"))));
+        // Fields cannot run into one another.
+        assert_ne!(
+            caller_binding(&identity(Some("ab"), Some("c"))),
+            caller_binding(&identity(Some("a"), Some("bc")))
+        );
+        let mut other_issuer = identity(Some("alice"), Some("app"));
+        other_issuer.issuer = "https://other.example.com".to_string();
+        assert_ne!(base, caller_binding(&other_issuer));
+        assert!(is_encodable(&base));
+        assert!(!base.contains('.'));
     }
 
     #[test]

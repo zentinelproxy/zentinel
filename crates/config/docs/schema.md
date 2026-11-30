@@ -516,11 +516,11 @@ the request claims; one that disagrees is refused.
 | `methods` | block | - | `allow "<method>" ...` and `deny "<method>" ...`. An empty allow list means all methods; the deny list applies after it |
 | `tools` | block | - | `allow "<name>" ...` and `deny "<name>" ...` for tools and resources, applied the same way |
 | `upstreams` | block | - | MCP servers presented as one endpoint, one `upstream "<id>" prefix="<p>"` each, optionally with a `credentials` block (see [Upstream credentials](#mcp-credentials)) |
-| `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams` |
+| `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams`. With `authorization` the token is bound to its caller; see [Session binding](#mcp-session-binding) |
 | `authorization` | block | - | Make the route an OAuth protected resource; see [Authorization](#mcp-authorization) |
 | `audit` | block | - | `arguments "none"` (default), `"size"` or `"hash"`: what the audit record of a call says about its arguments; see [Audit trail](#mcp-audit) |
 | `grant` | block | - | What callers may use, by token scope, client or subject; repeatable; needs `authorization`. See [Grants](#mcp-grants) |
-| `credentials` | block | - | `bearer-env "<VAR>"` or `bearer-file "<path>"`: the credential sent to the route's upstream. Not on a route with `upstreams`, whose entries carry their own. See [Upstream credentials](#mcp-credentials) |
+| `credentials` | block | - | `bearer-env "<VAR>"`, `bearer-file "<path>"` or `client-credentials { }`: the credential sent to the route's upstream. Not on a route with `upstreams`, whose entries carry their own. See [Upstream credentials](#mcp-credentials) |
 
 <a id="mcp-protocol-versions"></a>
 #### Protocol versions
@@ -714,8 +714,129 @@ on such a route.
 (put it on each entry), and on the entry of a route with a single
 `upstreams` entry, which does not multiplex and forwards to the route's own
 `upstream`. JSON and TOML take `mcp.credentials` and
-`mcp.upstreams[].credentials`, objects with `bearer_env` or `bearer_file`,
-with the same checks.
+`mcp.upstreams[].credentials`, objects with `bearer_env`, `bearer_file` or
+`client_credentials` (its settings in snake case, `scopes` a list), with the
+same checks.
+
+<a id="mcp-client-credentials"></a>
+##### Tokens from an authorization server (`client-credentials`)
+
+Instead of a static token, the proxy can get access tokens for an upstream
+itself, as an OAuth 2.1 client using the `client_credentials` grant:
+
+```kdl
+upstream "github-mcp" prefix="github" path="/mcp" {
+    credentials {
+        client-credentials {
+            token-endpoint "https://auth.example.com/oauth/token"
+            client-id "zentinel-gw"
+            client-secret-env "GW_CLIENT_SECRET"   // or client-secret-file "/run/secrets/gw"
+            scope "mcp:call"                       // optional, repeatable
+            resource "https://github-mcp.internal/mcp"
+        }
+    }
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `token-endpoint` | `string` | **required** | The authorization server's token endpoint. `https://`, or `http://` to a loopback host; no user name, password or fragment |
+| `client-id` | `string` | **required** | The proxy's client id at the authorization server |
+| `client-secret-env` | `string` | - | The environment variable holding the client secret |
+| `client-secret-file` | `string` | - | The file holding the client secret; surrounding whitespace is ignored. Exactly one of the two |
+| `scope` | `[string]` | - | Scopes to ask for, sent space-separated as `scope`. Repeatable, and takes several values |
+| `resource` | `string` | - | The RFC 8707 resource indicator to ask a token for, normally the upstream's canonical MCP URL. Unset, none is sent: the proxy does not derive one from the upstream's target, which is an address and port rather than the URL the authorization server knows the server by. Set it when the authorization server issues audience-restricted tokens |
+| `client-auth` | `string` | `"basic"` | How the proxy authenticates: `basic` (`client_secret_basic`, HTTP Basic with the id and secret form-encoded) or `post` (`client_secret_post`, both in the form body) |
+
+The client secret is read like a static token: when the configuration is
+loaded and on every reload, with the same errors for a variable that is not
+set or a file that is missing or empty. No token is requested at load: the
+first request that needs one asks the token endpoint
+(`POST`, `application/x-www-form-urlencoded`, `grant_type=client_credentials`),
+and every request that arrives meanwhile waits for that one answer instead of
+asking again. The answer must be `200` with an `access_token`, a
+`token_type` of `Bearer` (in any case) and, usually, `expires_in`; without
+`expires_in` the token is taken to last 300 seconds, and no lifetime is
+believed beyond 24 hours. The token is sent as `Authorization: Bearer
+<token>` exactly where a static one would be.
+
+A token is renewed once 80% of its lifetime has passed, and is no longer
+sent in the last tenth of its lifetime (at most the last 5 seconds). A
+request takes at most 5 seconds, follows no redirect, and a response larger
+than 64 KiB is refused. When a request fails, the token held is still sent
+while it has not expired, and the token endpoint is not asked again for 1
+second, doubling to 30 seconds while it keeps failing. With no token that
+can be sent, nothing is sent to the upstream: a proxied request, including a
+tool call on a route with `upstreams`, is answered `503`, and a request the
+gateway makes itself leaves that server out (its tools are omitted from a
+listing; a tool call that first needs a session opened with it gets a
+JSON-RPC error).
+
+An upstream that answers `401` with `WWW-Authenticate: Bearer
+error="invalid_token"` makes the proxy drop the token it sent, so the next
+request gets a new one; at most once every 10 seconds, so an upstream that
+refuses every token does not turn into a stream of token requests. A
+proxied request refused this way is not sent again (the client gets `502`,
+see below), and the client's next request carries the new token. A request the
+gateway makes itself (the era probe, `initialize`, a listing, a
+notification) is sent once more with the new token: a request refused for
+its token was not processed.
+
+Defaults, in one place: a token response without `expires_in` is taken to
+last 300 seconds; a refused token is dropped at most once every 10 seconds;
+after a failed token request the endpoint is not asked again for 1 second,
+doubling to 30; and the first token is requested lazily, by the first request
+that needs one (which waits for it), not when the configuration is loaded.
+
+A reload that leaves a grant unchanged (the same settings and the same
+client secret, for the same route and upstream) keeps the token it holds;
+a changed grant, such as a rotated secret, starts without one.
+
+The client secret and the tokens are never logged, written to the audit log,
+counted in a metric or shown by the `config` builtin handler; a failed token
+request is logged with the HTTP status and the OAuth `error` code, never a
+response body. Metric: `zentinel_mcp_upstream_token_fetch_total{upstream,result}`,
+with `upstream` the configured upstream id and `result` `success` or
+`failure`.
+
+<a id="mcp-upstream-401"></a>
+##### An upstream that answers `401`
+
+On a route with `authorization`, or when the proxy sent the upstream a
+configured credential (static or `client-credentials`), the client did not
+present its own credential to the upstream, so an upstream's `401` to a
+proxied request (a tool call on a route with `upstreams` included) is about
+the proxy, not the client. It reaches the client as `502 Bad Gateway`,
+without the upstream's `WWW-Authenticate`: a `401` would tell the client its
+own token is invalid, and the challenge would name the upstream's
+authorization server. It is logged at `warn` with the route and upstream id
+(never a token) and counted in
+`zentinel_blocked_requests_total{reason="mcp_upstream_unauthorized"}`; the
+audit record keeps the upstream's status (`401`). The response body is the
+upstream's. On a route with neither `authorization` nor credentials, the
+`401` is passed through unchanged.
+
+<a id="mcp-session-binding"></a>
+#### Session binding
+
+On a route with `upstreams` and `authorization`, the session token the
+gateway hands a client (`Mcp-Session-Id`, which holds the client's sessions
+with each upstream, encrypted) is bound to the caller it was issued to: it
+records a digest of the access token's `iss`, `sub` and `client_id` (or
+`azp`). A session token presented with an access token of another caller is
+not used: it is treated as no session at all, the servers are initialised
+again for this caller, and the response carries a new token bound to it.
+This is what happens with a token that does not decrypt, so a conforming
+client sees nothing unusual; the caller is not refused, since its own access
+token is valid. A caller therefore never reaches another caller's upstream
+sessions by replaying their session token. Such a request is logged at
+`warn` ("issued to a different caller").
+
+A token issued before the route had `authorization`, or by an earlier
+version without binding, is treated the same way once (its servers are
+initialised again). On a route without `authorization` nothing is bound.
+A route with a single upstream passes the upstream's own `Mcp-Session-Id`
+through, and binding it to the caller is the upstream's to do.
 
 <a id="mcp-audit"></a>
 #### Audit trail

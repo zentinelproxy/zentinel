@@ -2567,7 +2567,11 @@ impl ProxyHttp for ZentinelProxy {
 
             if let Some(mcp) = ctx.route_config.as_ref().and_then(|r| r.mcp.as_ref()) {
                 if let Ok(Some(mux)) = crate::agentic::multiplex::Multiplexer::from_config(mcp) {
-                    if let Ok(token) = mux.token(&sessions) {
+                    let caller = ctx
+                        .mcp_identity
+                        .as_deref()
+                        .map(crate::agentic::multiplex::caller_binding);
+                    if let Ok(token) = mux.token(&sessions, caller.as_deref()) {
                         upstream_response
                             .insert_header(crate::agentic::gateway::SESSION_HEADER, token)
                             .ok();
@@ -3169,7 +3173,9 @@ impl ProxyHttp for ZentinelProxy {
         // The credential configured for this MCP upstream, last, so that it
         // replaces whatever `Authorization` the client sent or the route's
         // header policy and filters set.
-        let credential_sent = self.apply_mcp_upstream_credential(upstream_request, ctx)?;
+        let credential_sent = self
+            .apply_mcp_upstream_credential(upstream_request, ctx)
+            .await?;
 
         // === Traffic Mirroring / Shadowing ===
         // Check if this route has shadow configuration
@@ -3268,6 +3274,9 @@ impl ProxyHttp for ZentinelProxy {
     {
         if let Some(call) = ctx.mcp_audit.as_mut() {
             call.upstream_status = Some(upstream_response.status.as_u16());
+        }
+        if upstream_response.status.as_u16() == 401 {
+            self.handle_mcp_upstream_401(upstream_response, ctx)?;
         }
         if let Some(config) = ctx.config.as_ref().map(std::sync::Arc::clone) {
             super::filters::finalize_compression(session, upstream_response, ctx, &config);
@@ -5845,12 +5854,19 @@ impl ZentinelProxy {
     /// set.
     ///
     /// A route configured with a credential that is not loaded (only between
-    /// a reload storing a route and its credentials being loaded) is refused
-    /// with `503` rather than sent without it.
-    fn apply_mcp_upstream_credential(
+    /// a reload storing a route and its credentials being loaded), or with a
+    /// `client-credentials` grant that has no token and cannot get one, is
+    /// refused with `503` rather than sent without it.
+    ///
+    /// The credential and the value sent are kept on the context, so that an
+    /// upstream refusing the token as invalid makes a grant drop it
+    /// (`upstream_response_filter`). The request itself is not retried: its
+    /// body has been streamed to the upstream, and the client is answered
+    /// `502` (`handle_mcp_upstream_401`); its next request carries a new token.
+    async fn apply_mcp_upstream_credential(
         &self,
         upstream_request: &mut pingora::http::RequestHeader,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<bool> {
         let Some(mcp) = ctx.route_config.as_deref().and_then(|r| r.mcp.as_ref()) else {
             return Ok(false);
@@ -5882,11 +5898,86 @@ impl ZentinelProxy {
                 "MCP upstream credentials are not loaded",
             ));
         };
-        upstream_request.insert_header(
-            crate::agentic::credentials::HEADER,
-            credential.header_value().clone(),
-        )?;
+        let value = match credential.bearer().await {
+            Ok(value) => value,
+            Err(e) => {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = %route_id,
+                    source = %credential.source(),
+                    error = %e,
+                    "MCP upstream credential has no usable token; refusing"
+                );
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(503),
+                    "MCP upstream access token is not available",
+                ));
+            }
+        };
+        upstream_request.insert_header(crate::agentic::credentials::HEADER, value.clone())?;
+        ctx.mcp_upstream_credential = Some((credential, value));
         Ok(true)
+    }
+
+    /// An MCP upstream answered `401`.
+    ///
+    /// When the proxy sent it a credential of its own, a grant drops the
+    /// token it sent if the upstream called it invalid, so the next request
+    /// gets a new one.
+    ///
+    /// When the client did not present its own credential to the upstream --
+    /// the route has `authorization` (the client's token is never passed on)
+    /// or sent a configured credential (which replaced the client's) -- the
+    /// refusal is about the proxy's credential, not the client's. It goes to
+    /// the client as `502 Bad Gateway` without the upstream's
+    /// `WWW-Authenticate`: a `401` would tell the client its own token is
+    /// invalid, and the challenge would name the upstream's authorization
+    /// server. A route with neither passes the `401` through unchanged.
+    fn handle_mcp_upstream_401(
+        &self,
+        upstream_response: &mut ResponseHeader,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let Some(mcp) = ctx.route_config.as_deref().and_then(|r| r.mcp.as_ref()) else {
+            return Ok(());
+        };
+        let invalid_token = upstream_response
+            .headers
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(crate::agentic::credentials::says_invalid_token);
+        if let Some((credential, sent)) = ctx.mcp_upstream_credential.as_ref() {
+            if invalid_token {
+                credential.reject(sent);
+            }
+        }
+        if mcp.authorization.is_none() && ctx.mcp_upstream_credential.is_none() {
+            return Ok(());
+        }
+        let upstream = ctx
+            .mcp_proxied_call
+            .as_ref()
+            .map(|c| c.upstream.as_str())
+            .or_else(|| {
+                ctx.route_config
+                    .as_deref()
+                    .and_then(|r| r.upstream.as_deref())
+            })
+            .unwrap_or_default();
+        warn!(
+            correlation_id = %ctx.trace_id,
+            route_id = ctx.route_id.as_deref().unwrap_or_default(),
+            upstream = %upstream,
+            credential_sent = ctx.mcp_upstream_credential.is_some(),
+            invalid_token,
+            "MCP upstream refused the proxy's request with 401; answering 502"
+        );
+        self.metrics
+            .record_blocked_request("mcp_upstream_unauthorized");
+        upstream_response.set_status(502)?;
+        upstream_response.remove_header("www-authenticate");
+        Ok(())
     }
 
     /// Serve a route that fronts several MCP upstreams as one endpoint.
@@ -6128,7 +6219,29 @@ impl ZentinelProxy {
             }
         }
 
-        let mut sessions = mux.sessions(client_sid.as_deref());
+        // On a route with `authorization` the session token is bound to the
+        // caller it was issued to: one presented by anyone else holds no
+        // sessions for them, so a caller never reaches another's upstream
+        // sessions by replaying its token.
+        let caller = ctx
+            .mcp_identity
+            .as_deref()
+            .map(crate::agentic::multiplex::caller_binding);
+        let (mut sessions, ownership) = mux.sessions(client_sid.as_deref(), caller.as_deref());
+        match ownership {
+            crate::agentic::multiplex::Ownership::Foreign => warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = ?ctx.route_id,
+                client_ip = %ctx.client_ip,
+                "MCP session token was issued to a different caller; its sessions are not used"
+            ),
+            crate::agentic::multiplex::Ownership::Unbound => debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = ?ctx.route_id,
+                "MCP session token is not bound to a caller; its sessions are not used"
+            ),
+            _ => {}
+        }
 
         match crate::agentic::multiplex::ClientMessage::of(&envelope) {
             crate::agentic::multiplex::ClientMessage::Request => {}
@@ -6377,7 +6490,7 @@ impl ZentinelProxy {
             }
         }
 
-        let token = mux.token(&sessions).ok();
+        let token = mux.token(&sessions, caller.as_deref()).ok();
         self.write_mcp_response(session, ctx, status, Some(&reply), token.as_deref(), None)
             .await
     }
@@ -6653,7 +6766,7 @@ impl ZentinelProxy {
                     .route_id
                     .as_deref()
                     .and_then(|route_id| self.mcp_credentials.for_upstream(route_id, &up.prefix));
-                if loaded.is_none() {
+                let Some(loaded) = loaded else {
                     // Only between a reload storing a route and its
                     // credentials being loaded. Not sent without them.
                     warn!(
@@ -6662,8 +6775,24 @@ impl ZentinelProxy {
                         "MCP upstream has credentials configured but none loaded; not contacted"
                     );
                     return None;
+                };
+                // Checked before the upstream is contacted, so that one whose
+                // grant cannot get a token is skipped like an unreachable one.
+                match loaded.bearer().await {
+                    Ok(_) => Some(loaded),
+                    Err(e) => {
+                        // A grant with no token that could not get one. Not
+                        // contacted without it.
+                        warn!(
+                            correlation_id = %ctx.trace_id,
+                            upstream = %up.upstream,
+                            source = %loaded.source(),
+                            error = %e,
+                            "MCP upstream credential has no usable token; not contacted"
+                        );
+                        return None;
+                    }
                 }
-                loaded
             }
         };
         Some(crate::agentic::gateway::Endpoint::new(
