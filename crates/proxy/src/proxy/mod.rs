@@ -29,8 +29,6 @@ pub use model_routing_metrics::{
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
-use pingora::http::ResponseHeader;
-use pingora::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,6 +93,9 @@ pub struct ZentinelProxy {
     /// Metrics collector
     pub(super) metrics: Arc<zentinel_common::observability::RequestMetrics>,
     /// Scoped metrics collector (with namespace/service labels)
+    // TODO(#883): created (which registers its metric families) but never
+    // recorded to, so the namespace/service-labelled request metrics stay empty.
+    #[allow(dead_code)]
     pub(super) scoped_metrics: Arc<ScopedMetrics>,
     /// Application state
     pub(super) app_state: Arc<AppState>,
@@ -113,6 +114,8 @@ pub struct ZentinelProxy {
     /// Trace ID format for request tracing
     pub(super) trace_id_format: TraceIdFormat,
     /// Active health check runner
+    // The reload task holds its own handle; tests read this one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) health_check_runner: Arc<HealthCheckRunner>,
     /// Requests in flight, proxy-wide and per namespace, for
     /// `limits { max-in-flight-requests }`. Lives as long as the proxy, not a

@@ -14,8 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use super::propagation::{PropagationChecker, PropagationConfig};
 use super::provider::{
-    challenge_record_fqdn, normalize_domain, DnsProvider, DnsProviderError, DnsResult,
-    ACME_CHALLENGE_RECORD,
+    challenge_record_fqdn, normalize_domain, DnsProvider, DnsResult, ACME_CHALLENGE_RECORD,
 };
 
 /// Information about a pending DNS-01 challenge

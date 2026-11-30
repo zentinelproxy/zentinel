@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, trace, warn};
 
 use super::{LoadBalancer, RequestContext, TargetSelection, UpstreamTarget};
-use zentinel_common::errors::{ZentinelError, ZentinelResult};
+use zentinel_common::errors::ZentinelResult;
 use zentinel_config::upstreams::StickySessionConfig;
 
 type HmacSha256 = Hmac<Sha256>;

@@ -29,7 +29,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 /// Inference health check for LLM/AI backends.
 ///
@@ -59,6 +59,7 @@ struct ModelsResponse {
 struct ModelInfo {
     id: String,
     #[serde(default)]
+    #[allow(dead_code)] // Part of the models-list response; not checked.
     object: String,
 }
 

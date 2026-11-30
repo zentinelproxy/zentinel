@@ -18,7 +18,7 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 use zentinel_common::ids::Scope;
 use zentinel_common::types::{CircuitBreakerConfig, CircuitBreakerState};

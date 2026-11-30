@@ -35,6 +35,8 @@ pub enum Status {
     NotInstalled,
 
     /// Built into the proxy (echo agent)
+    // Nothing reports this status yet; summary and display already handle it.
+    #[allow(dead_code)]
     BuiltIn,
 }
 
@@ -80,21 +82,6 @@ impl BundleStatus {
             agents,
             paths: paths.clone(),
         }
-    }
-
-    /// Check if all agents are installed and up to date
-    pub fn is_complete(&self) -> bool {
-        self.agents
-            .iter()
-            .all(|a| a.status == Status::UpToDate || a.status == Status::BuiltIn)
-    }
-
-    /// Get agents that need to be installed or updated
-    pub fn pending_agents(&self) -> Vec<&AgentStatus> {
-        self.agents
-            .iter()
-            .filter(|a| a.status == Status::NotInstalled || a.status == Status::Outdated)
-            .collect()
     }
 
     /// Get count of each status type
@@ -282,112 +269,6 @@ mod tests {
         assert_eq!(summary.outdated, 1);
         assert_eq!(summary.not_installed, 1);
         assert_eq!(summary.built_in, 1);
-    }
-
-    #[test]
-    fn test_is_complete_true() {
-        let status = BundleStatus {
-            bundle_version: "26.01_1".to_string(),
-            agents: vec![
-                AgentStatus {
-                    name: "waf".to_string(),
-                    expected_version: "0.2.0".to_string(),
-                    installed_version: Some("0.2.0".to_string()),
-                    status: Status::UpToDate,
-                },
-                AgentStatus {
-                    name: "echo".to_string(),
-                    expected_version: "built-in".to_string(),
-                    installed_version: Some("built-in".to_string()),
-                    status: Status::BuiltIn,
-                },
-            ],
-            paths: InstallPaths::user(),
-        };
-
-        assert!(status.is_complete());
-    }
-
-    #[test]
-    fn test_is_complete_false_not_installed() {
-        let status = BundleStatus {
-            bundle_version: "26.01_1".to_string(),
-            agents: vec![AgentStatus {
-                name: "waf".to_string(),
-                expected_version: "0.2.0".to_string(),
-                installed_version: None,
-                status: Status::NotInstalled,
-            }],
-            paths: InstallPaths::user(),
-        };
-
-        assert!(!status.is_complete());
-    }
-
-    #[test]
-    fn test_is_complete_false_outdated() {
-        let status = BundleStatus {
-            bundle_version: "26.01_1".to_string(),
-            agents: vec![AgentStatus {
-                name: "waf".to_string(),
-                expected_version: "0.2.0".to_string(),
-                installed_version: Some("0.1.0".to_string()),
-                status: Status::Outdated,
-            }],
-            paths: InstallPaths::user(),
-        };
-
-        assert!(!status.is_complete());
-    }
-
-    #[test]
-    fn test_pending_agents() {
-        let status = BundleStatus {
-            bundle_version: "26.01_1".to_string(),
-            agents: vec![
-                AgentStatus {
-                    name: "waf".to_string(),
-                    expected_version: "0.2.0".to_string(),
-                    installed_version: Some("0.2.0".to_string()),
-                    status: Status::UpToDate,
-                },
-                AgentStatus {
-                    name: "ratelimit".to_string(),
-                    expected_version: "0.2.0".to_string(),
-                    installed_version: Some("0.1.0".to_string()),
-                    status: Status::Outdated,
-                },
-                AgentStatus {
-                    name: "denylist".to_string(),
-                    expected_version: "0.2.0".to_string(),
-                    installed_version: None,
-                    status: Status::NotInstalled,
-                },
-            ],
-            paths: InstallPaths::user(),
-        };
-
-        let pending = status.pending_agents();
-        assert_eq!(pending.len(), 2);
-        assert!(pending.iter().any(|a| a.name == "ratelimit"));
-        assert!(pending.iter().any(|a| a.name == "denylist"));
-        assert!(!pending.iter().any(|a| a.name == "waf"));
-    }
-
-    #[test]
-    fn test_pending_agents_empty() {
-        let status = BundleStatus {
-            bundle_version: "26.01_1".to_string(),
-            agents: vec![AgentStatus {
-                name: "waf".to_string(),
-                expected_version: "0.2.0".to_string(),
-                installed_version: Some("0.2.0".to_string()),
-                status: Status::UpToDate,
-            }],
-            paths: InstallPaths::user(),
-        };
-
-        assert!(status.pending_agents().is_empty());
     }
 
     #[test]

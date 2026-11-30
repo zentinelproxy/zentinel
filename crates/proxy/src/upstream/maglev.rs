@@ -224,15 +224,6 @@ impl MaglevBalancer {
                 .unwrap_or_else(|| "/".to_string()),
         }
     }
-
-    /// Get healthy targets for fallback selection
-    async fn get_healthy_targets(&self) -> Vec<&UpstreamTarget> {
-        let health = self.health_status.read().await;
-        self.targets
-            .iter()
-            .filter(|t| *health.get(&t.full_address()).unwrap_or(&true))
-            .collect()
-    }
 }
 
 #[async_trait]

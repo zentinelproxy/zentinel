@@ -6,7 +6,7 @@
 
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::{debug, trace};
 
 use zentinel_config::TokenRateLimit;
@@ -196,7 +196,7 @@ pub struct TokenRateLimiter {
 impl TokenRateLimiter {
     /// Create a new token rate limiter
     pub fn new(config: TokenRateLimit) -> Self {
-        let request_buckets = config.requests_per_minute.map(|rpm| DashMap::new());
+        let request_buckets = config.requests_per_minute.map(|_| DashMap::new());
 
         Self {
             token_buckets: DashMap::new(),

@@ -14,17 +14,17 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use instant_acme::{
     Account, AccountBuilder, AuthorizationStatus, CertificateIdentifier, ChallengeType, Identifier,
-    LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus, RenewalInfo, RetryPolicy,
+    NewAccount, NewOrder, Order, OrderStatus, RenewalInfo,
 };
 use tokio::sync::RwLock;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 
 use zentinel_config::server::AcmeConfig;
 
-use super::ari::{self, AriError};
+use super::ari::AriError;
 use super::dns::challenge::{create_challenge_info, Dns01ChallengeInfo};
 use super::error::{is_retryable_acme_error, AcmeError, ACME_RETRY_BACKOFF, ACME_RETRY_MAX};
-use super::storage::{CertificateStorage, StoredAccountCredentials};
+use super::storage::CertificateStorage;
 
 /// Let's Encrypt production directory URL
 const LETSENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";

@@ -32,7 +32,7 @@ use crate::rate_limit::HeaderAccessor;
 use crate::routing::RequestInfo;
 use zentinel_agent_protocol::RequestCompleteEvent;
 
-use super::context::{AgentBlock, FallbackReason, RequestContext};
+use super::context::{AgentBlock, RequestContext};
 use super::fallback::FallbackEvaluator;
 use super::fallback_metrics::get_fallback_metrics;
 use super::handlers;
@@ -436,7 +436,6 @@ fn cache_status_member(cache_name: &str, status: &super::context::CacheStatus) -
     match status {
         CacheStatus::HitMemory => format!("{cache_name}; hit; detail=memory"),
         CacheStatus::HitDisk => format!("{cache_name}; hit; detail=disk"),
-        CacheStatus::Hit => format!("{cache_name}; hit"),
         CacheStatus::HitStale => format!("{cache_name}; fwd=stale"),
         CacheStatus::Miss => format!("{cache_name}; fwd=miss"),
         CacheStatus::Bypass(reason) => match *reason {
@@ -3808,7 +3807,7 @@ impl ProxyHttp for ZentinelProxy {
     async fn cache_hit_filter(
         &self,
         session: &mut Session,
-        meta: &CacheMeta,
+        _meta: &CacheMeta,
         hit_handler: &mut HitHandler,
         is_fresh: bool,
         ctx: &mut Self::CTX,
@@ -5530,7 +5529,7 @@ impl ZentinelProxy {
         session: &mut Session,
         ctx: &mut RequestContext,
     ) -> Result<bool, Box<Error>> {
-        use crate::agentic::{gateway, jsonrpc, listing, multiplex::Multiplexer, namespace};
+        use crate::agentic::{gateway, jsonrpc, listing, multiplex::Multiplexer};
 
         // Held apart from `ctx`, which the agents below need mutably.
         let route_config = ctx.route_config.clone();
@@ -8816,7 +8815,6 @@ mod cache_status_tests {
 
     #[test]
     fn members_describe_each_outcome() {
-        assert_eq!(cache_status_member("edge", &CacheStatus::Hit), "edge; hit");
         assert_eq!(
             cache_status_member("edge", &CacheStatus::HitMemory),
             "edge; hit; detail=memory"

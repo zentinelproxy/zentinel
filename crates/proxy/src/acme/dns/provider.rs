@@ -283,7 +283,7 @@ mod tests {
             Ok(record_id)
         }
 
-        async fn delete_txt_record(&self, domain: &str, record_id: &str) -> DnsResult<()> {
+        async fn delete_txt_record(&self, _domain: &str, record_id: &str) -> DnsResult<()> {
             if self.fail_on_delete {
                 return Err(DnsProviderError::RecordDeletion {
                     record_id: record_id.to_string(),

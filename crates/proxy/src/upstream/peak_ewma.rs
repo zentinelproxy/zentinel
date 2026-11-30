@@ -399,6 +399,9 @@ mod tests {
 
         // Update with high latency
         stats.update(Duration::from_millis(100), Duration::from_millis(100));
+        // TODO(#883): `after_high` is never asserted on; the test probably meant to
+        // check `after_low < after_high` (the EWMA moved down after the decay).
+        #[allow(unused_variables)]
         let after_high = stats.ewma_ns.load(Ordering::Relaxed);
 
         // Wait for decay and update with low latency

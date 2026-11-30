@@ -38,15 +38,6 @@ use zentinel_config::{CacheBackend, CacheStorageConfig};
 // Cache Configuration
 // ============================================================================
 
-/// Default cache size: 100MB
-const DEFAULT_CACHE_SIZE_BYTES: usize = 100 * 1024 * 1024;
-
-/// Default eviction limit: 100MB
-const DEFAULT_EVICTION_LIMIT_BYTES: usize = 100 * 1024 * 1024;
-
-/// Default lock timeout: 10 seconds
-const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 10;
-
 /// The longest freshness lifetime the cache applies, in seconds: 2^31, about
 /// 68 years.
 ///
@@ -385,6 +376,7 @@ struct PurgeEntry {
     /// When this purge was registered
     created_at: Instant,
     /// Pattern for wildcard matching (None for exact key purges)
+    #[allow(dead_code)] // Kept for the Debug output; matching uses `compiled_patterns`.
     pattern: Option<String>,
 }
 

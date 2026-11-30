@@ -16,9 +16,6 @@ pub enum InstallError {
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
-    #[error("Installation directory does not exist: {0}")]
-    DirNotFound(String),
-
     #[error("Failed to create directory: {0}")]
     CreateDir(String),
 }
@@ -554,9 +551,6 @@ mod tests {
     fn test_install_error_display() {
         let err = InstallError::PermissionDenied("/root".to_string());
         assert!(err.to_string().contains("/root"));
-
-        let err = InstallError::DirNotFound("/missing".to_string());
-        assert!(err.to_string().contains("/missing"));
     }
 
     #[test]

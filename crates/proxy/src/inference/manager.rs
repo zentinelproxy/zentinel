@@ -33,8 +33,6 @@ struct RouteInferenceState {
     rate_limit_key: (InferenceLimitKey, MissingKeyAction),
     /// What the budget counts a request against
     budget_key: (InferenceLimitKey, MissingKeyAction),
-    /// Route ID for logging
-    route_id: String,
 }
 
 /// The keys a request is counted against by its route's token rate limit
@@ -184,7 +182,6 @@ impl InferenceRateLimitManager {
                 token_counter,
                 rate_limit_key,
                 budget_key,
-                route_id: route_id.to_string(),
             };
 
             self.routes.insert(route_id.to_string(), Arc::new(state));

@@ -66,7 +66,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::jsonrpc::{self, ParseError};
+use super::jsonrpc;
 
 /// Header carrying the protocol version.
 pub const HEADER_VERSION: &str = "a2a-version";

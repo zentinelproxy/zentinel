@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use instant_acme::{CertificateIdentifier, SuggestedWindow};
-use rand::RngExt;
 use rustls::pki_types::CertificateDer;
-use tracing::{debug, warn};
 
 use super::error::AcmeError;
 

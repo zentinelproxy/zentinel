@@ -3,7 +3,7 @@
 //! Routes inference requests to different upstreams based on the model name.
 //! Supports glob patterns for flexible model matching (e.g., `gpt-4*`, `claude-*`).
 
-use zentinel_config::{InferenceProvider, ModelRoutingConfig, ModelUpstreamMapping};
+use zentinel_config::{InferenceProvider, ModelRoutingConfig};
 
 /// Result of model-based routing lookup.
 #[derive(Debug, Clone)]
@@ -147,15 +147,10 @@ pub fn extract_model_from_body(body: &[u8]) -> Option<String> {
     (!model.is_empty()).then(|| model.to_string())
 }
 
-/// The model a request names: the `x-model` / `x-model-id` header, else
-/// the body's `model` field. The header takes precedence.
-pub fn extract_request_model(headers: &http::HeaderMap, body: &[u8]) -> Option<String> {
-    extract_model_from_headers(headers).or_else(|| extract_model_from_body(body))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zentinel_config::ModelUpstreamMapping;
 
     #[test]
     fn test_model_from_body() {
@@ -168,21 +163,6 @@ mod tests {
         assert_eq!(extract_model_from_body(br#"{"messages":[]}"#), None);
         assert_eq!(extract_model_from_body(b"not json"), None);
         assert_eq!(extract_model_from_body(b""), None);
-    }
-
-    #[test]
-    fn test_request_model_header_precedence() {
-        let body = br#"{"model":"from-body"}"#;
-        let mut headers = http::HeaderMap::new();
-        assert_eq!(
-            extract_request_model(&headers, body),
-            Some("from-body".to_string())
-        );
-        headers.insert("x-model-id", "from-header".parse().unwrap());
-        assert_eq!(
-            extract_request_model(&headers, body),
-            Some("from-header".to_string())
-        );
     }
 
     fn create_test_config() -> ModelRoutingConfig {

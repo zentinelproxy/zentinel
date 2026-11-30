@@ -376,7 +376,7 @@ impl LoadBalancer for LeastTokensQueuedBalancer {
         &self,
         selection: &TargetSelection,
         success: bool,
-        latency: Option<Duration>,
+        _latency: Option<Duration>,
     ) {
         // Update health based on success
         self.report_health(&selection.address, success).await;
@@ -389,7 +389,7 @@ impl LoadBalancer for LeastTokensQueuedBalancer {
         &self,
         address: &str,
         success: bool,
-        latency: Option<Duration>,
+        _latency: Option<Duration>,
     ) {
         self.report_health(address, success).await;
     }

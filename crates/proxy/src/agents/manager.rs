@@ -17,7 +17,6 @@ use zentinel_agent_protocol::{
 };
 use zentinel_common::{
     errors::{ZentinelError, ZentinelResult},
-    types::CircuitBreakerConfig,
     Admission, CircuitBreaker, TrialSlot,
 };
 use zentinel_config::{AgentConfig, BodyStreamingMode, Config, FailureMode};
@@ -110,8 +109,6 @@ impl ReloadHook for AgentReloadHook {
 pub struct AgentManager {
     /// Configured agents
     agents: Arc<RwLock<HashMap<String, Arc<AgentV2>>>>,
-    /// Circuit breakers per agent
-    circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
     /// Global agent metrics
     metrics: Arc<AgentMetrics>,
     /// Per-agent semaphores for queue isolation (prevents noisy neighbor problem)
@@ -335,7 +332,6 @@ impl AgentManager {
         info!(agent_count = agents.len(), "Creating agent manager");
 
         let mut agent_map = HashMap::new();
-        let breakers = HashMap::new();
         let mut semaphores = HashMap::new();
 
         for config in agents {
@@ -378,7 +374,6 @@ impl AgentManager {
 
         Ok(Self {
             agents: Arc::new(RwLock::new(agent_map)),
-            circuit_breakers: Arc::new(RwLock::new(breakers)),
             metrics: Arc::new(AgentMetrics::default()),
             agent_semaphores: Arc::new(RwLock::new(semaphores)),
         })
@@ -2229,7 +2224,7 @@ mod body_mode_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
-    use zentinel_common::types::CircuitBreakerState;
+    use zentinel_common::types::{CircuitBreakerConfig, CircuitBreakerState};
 
     fn agent_from_kdl(circuit_breaker: &str) -> AgentConfig {
         let kdl = format!(

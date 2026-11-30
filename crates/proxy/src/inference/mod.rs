@@ -73,7 +73,7 @@ pub use streaming::{
 pub use tiktoken::{tiktoken_manager, TiktokenEncoding, TiktokenManager};
 pub use tokens::{usage_from_body, TokenCounter, TokenEstimate, TokenSource};
 
-use zentinel_config::{InferenceConfig, InferenceProvider};
+use zentinel_config::InferenceConfig;
 
 /// Create a provider adapter based on the configured provider type
 pub fn create_inference_provider(config: &InferenceConfig) -> Box<dyn InferenceProviderAdapter> {

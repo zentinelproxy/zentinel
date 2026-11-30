@@ -233,8 +233,6 @@ impl LocalityAwareBalancer {
 
     /// Select from targets using random selection
     fn select_random<'a>(&self, targets: &[&'a ZonedTarget]) -> Option<&'a ZonedTarget> {
-        use rand::seq::SliceRandom;
-
         if targets.is_empty() {
             return None;
         }

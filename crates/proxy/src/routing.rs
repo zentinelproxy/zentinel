@@ -1008,7 +1008,6 @@ impl std::fmt::Debug for CompiledMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zentinel_common::ids::Scope;
     use zentinel_common::types::Priority;
     use zentinel_config::{MatchCondition, RouteConfig};
 
@@ -1353,7 +1352,6 @@ mod tests {
 #[cfg(test)]
 mod probe_113 {
     use super::*;
-    use zentinel_common::ids::Scope;
     use zentinel_common::types::Priority;
     use zentinel_config::{MatchCondition, RouteConfig};
 
@@ -1453,7 +1451,6 @@ mod probe_113 {
 mod route_cache_correctness {
     use super::*;
     use std::collections::HashMap;
-    use zentinel_common::ids::Scope;
     use zentinel_common::types::Priority;
     use zentinel_config::{MatchCondition, RouteConfig};
 
@@ -1663,7 +1660,6 @@ mod route_cache_correctness {
 mod route_matching_edges {
     use super::*;
     use std::collections::HashMap;
-    use zentinel_common::ids::Scope;
     use zentinel_common::types::Priority;
     use zentinel_config::{MatchCondition, RouteConfig};
 

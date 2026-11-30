@@ -355,7 +355,6 @@ impl ConfigManager {
 
         // Spawn event handler task with proper debounce
         let manager = Arc::new(self.clone_for_task());
-        let config_path_log = self.config_path.clone();
         tokio::spawn(async move {
             loop {
                 // Wait for at least one file change notification

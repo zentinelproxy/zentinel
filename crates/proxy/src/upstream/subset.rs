@@ -16,7 +16,6 @@
 use async_trait::async_trait;
 use rand::seq::IndexedRandom;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -222,7 +221,6 @@ impl SubsetBalancer {
                 Some(healthy[idx])
             }
             SubsetInnerAlgorithm::Random => {
-                use rand::seq::SliceRandom;
                 let mut rng = rand::rng();
                 healthy.choose(&mut rng).copied()
             }

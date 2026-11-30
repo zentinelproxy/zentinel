@@ -70,7 +70,7 @@
 
 use std::collections::HashSet;
 
-use super::jsonrpc::{self, Envelope, ParseError};
+use super::jsonrpc::{self, Envelope};
 
 /// Header carrying the protocol version, mirrored from `_meta`.
 pub const HEADER_PROTOCOL_VERSION: &str = "mcp-protocol-version";
