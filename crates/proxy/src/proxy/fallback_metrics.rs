@@ -136,6 +136,7 @@ impl FallbackMetrics {
     fn reason_label(reason: &FallbackReason) -> &'static str {
         match reason {
             FallbackReason::HealthCheckFailed => "health_check_failed",
+            FallbackReason::NoHealthyTarget => "no_healthy_target",
             FallbackReason::BudgetExhausted => "budget_exhausted",
             FallbackReason::ErrorCode(_) => "error_code",
             FallbackReason::ConnectionError(_) => "connection_error",

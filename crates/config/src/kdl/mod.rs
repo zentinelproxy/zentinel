@@ -3613,7 +3613,7 @@ mod tests {
         assert_eq!(anthropic.upstream, "anthropic-fallback");
         assert!(matches!(
             anthropic.provider,
-            crate::InferenceProvider::Anthropic
+            Some(crate::InferenceProvider::Anthropic)
         ));
         assert!(anthropic.skip_if_unhealthy);
         assert_eq!(
@@ -3631,7 +3631,10 @@ mod tests {
 
         let local = &fallback.upstreams[1];
         assert_eq!(local.upstream, "local-gpu");
-        assert!(matches!(local.provider, crate::InferenceProvider::Generic));
+        assert!(matches!(
+            local.provider,
+            Some(crate::InferenceProvider::Generic)
+        ));
         assert!(local.skip_if_unhealthy);
         assert_eq!(
             local.model_mapping.get("gpt-4*"),
@@ -3706,6 +3709,7 @@ mod tests {
         let fb_upstream = &fallback.upstreams[0];
         assert_eq!(fb_upstream.upstream, "fallback");
         assert!(!fb_upstream.skip_if_unhealthy); // default false
+        assert!(fb_upstream.provider.is_none()); // the route's provider
         assert!(fb_upstream.model_mapping.is_empty()); // default empty
     }
 

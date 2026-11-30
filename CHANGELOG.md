@@ -168,8 +168,33 @@ for details.
   --strict` fails on it): remove the line. The `latency_threshold` reason of
   `zentinel_fallback_attempts_total` is gone; `connection_error` and
   `error_code` now occur.
+- **An upstream with no target to select now fails over (#899).** When the
+  upstream a request is about to go to has every target out of rotation (its
+  circuit breaker open for each one, or each failing its health check at the
+  moment of selection), the request used to get an error at once, even on a
+  route with a `fallback`. Now, where `on-health-failure` is on (the default),
+  it goes to the next `fallback-upstream` instead, with `X-Fallback-Reason:
+  no_healthy_target` and a new `no_healthy_target` reason in
+  `zentinel_fallback_attempts_total`. Set `on-health-failure #false` to keep
+  the old behaviour. The hop counts as an attempt (`retry-policy`
+  `max-attempts`) and against the fallback's `max-attempts`.
+- **A `fallback-upstream`'s `provider` and `skip-if-unhealthy` apply (#899).**
+  Both were read and never applied. A fallback with `skip-if-unhealthy #true`
+  whose targets all fail their health check is now passed over, on every hop
+  (before the request and after a failed attempt), without counting against
+  `max-attempts`. A fallback's `provider` now reads the tokens of its
+  responses (the token rate limit's actual usage, streamed token counts). A
+  `fallback-upstream` without `provider` keeps the route's `inference`
+  `provider`; it used to stand for `generic`. The `provider` a
+  `model-routing` rule names, also recorded and not used until now, takes
+  effect for these counts too.
 
 ### Fixed
+- `zentinel_fallback_exhausted_total` (#899) counts a request whose fallback
+  trigger fired with no fallback left (each one tried or skipped, or the
+  route's or the fallback's `max-attempts`, or a body too large to replay,
+  refused the hop), once per request. It used to count only a request that
+  had fallen back and then found no target to select.
 - Fallback triggers on a failed attempt (#890): `on-connection-error` and
   `on-error-codes` send the request to the route's next fallback upstream (see
   the upgrade notes). The upstream the attempt failed on has the failure

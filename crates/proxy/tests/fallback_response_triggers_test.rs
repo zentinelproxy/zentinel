@@ -11,6 +11,12 @@
 //! `on-latency-threshold-ms` is reported as not applied, and a slow primary
 //! still answers.
 //!
+//! A primary with no target to select (its circuit breaker open) sends the
+//! request to the fallback too (`on-health-failure`, #899), a hop after a
+//! failed attempt passes over a `skip-if-unhealthy` fallback with no healthy
+//! target, and a trigger that finds no fallback left counts
+//! `zentinel_fallback_exhausted_total` once.
+//!
 //! Runs the real binary against in-test backends.
 
 #![cfg(unix)]
@@ -277,6 +283,8 @@ struct Setup<'a> {
     fallback_extra: &'a str,
     /// More of the `fallback-upstream "standby"` block (`model-mapping`).
     standby_extra: &'a str,
+    /// More of the `upstream "standby"` block (`health-check`).
+    standby_upstream_extra: &'a str,
     /// More of the route (`retry-policy`).
     route_extra: &'a str,
     /// The primary's circuit breaker's `failure-threshold`.
@@ -292,6 +300,7 @@ impl Default for Setup<'_> {
             triggers: "",
             fallback_extra: "",
             standby_extra: "",
+            standby_upstream_extra: "",
             route_extra: "",
             breaker_threshold: 1000,
         }
@@ -328,6 +337,7 @@ upstreams {{
     }}
     upstream "standby" {{
         target "127.0.0.1:{standby}"
+        {standby_upstream_extra}
     }}
     {spare_upstream}
 }}
@@ -363,6 +373,7 @@ observability {{
         fallback_extra = s.fallback_extra,
         triggers = s.triggers,
         standby_extra = s.standby_extra,
+        standby_upstream_extra = s.standby_upstream_extra,
     )
 }
 
@@ -377,6 +388,17 @@ fn fallback_attempts(proxy: &Proxy, reason: &str) -> u64 {
         .metrics()
         .lines()
         .filter(|l| l.starts_with("zentinel_fallback_attempts_total{") && l.contains(&label))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum()
+}
+
+/// The value of the fallback exhausted counter, 0 if none.
+fn fallback_exhausted(proxy: &Proxy) -> u64 {
+    proxy
+        .metrics()
+        .lines()
+        .filter(|l| l.starts_with("zentinel_fallback_exhausted_total{"))
         .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
         .map(|v| v as u64)
         .sum()
@@ -756,4 +778,153 @@ fn a_latency_threshold_is_reported_and_does_not_fall_back() {
         proxy.log()
     );
     assert_eq!(standby.received(), 0);
+}
+
+/// A primary whose circuit breaker is open has no target to select: the
+/// request goes to the fallback (`on-health-failure`, on by default) without
+/// contacting the primary, instead of being refused.
+#[test]
+fn a_primary_with_its_breaker_open_is_passed_over_for_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = spawn_backend("primary", Mode::Status(503));
+    let standby = spawn_backend("standby", Mode::Status(200));
+    let proxy = start(
+        dir.path(),
+        &Setup {
+            primary: primary.port,
+            standby: standby.port,
+            triggers: "on-error-codes 503",
+            breaker_threshold: 1,
+            ..Setup::default()
+        },
+    );
+
+    // The primary's 503 opens its breaker; the standby answers.
+    let answer = send(proxy.port, "GET", b"");
+    assert_eq!(answer.status, 200, "log:\n{}", proxy.log());
+    proxy.wait_for_log("Circuit breaker opened");
+
+    let answer = send(proxy.port, "POST", br#"{"n":2}"#);
+    assert_eq!(
+        (answer.status, answer.body().as_str()),
+        (200, "standby"),
+        "log:\n{}",
+        proxy.log()
+    );
+    assert_eq!(
+        answer.header("x-fallback-reason"),
+        Some("no_healthy_target")
+    );
+    assert_eq!((primary.received(), standby.received()), (1, 2));
+    assert_eq!(standby.last_body(), br#"{"n":2}"#);
+    assert_eq!(fallback_attempts(&proxy, "no_healthy_target"), 1);
+    assert_eq!(fallback_exhausted(&proxy), 0);
+}
+
+/// With `on-health-failure #false`, a primary whose breaker is open is not
+/// passed over: the request is refused, as before.
+#[test]
+fn on_health_failure_false_keeps_a_primary_with_its_breaker_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = spawn_backend("primary", Mode::Status(503));
+    let standby = spawn_backend("standby", Mode::Status(200));
+    let proxy = start(
+        dir.path(),
+        &Setup {
+            primary: primary.port,
+            standby: standby.port,
+            triggers: "on-health-failure #false\n on-error-codes 503",
+            breaker_threshold: 1,
+            ..Setup::default()
+        },
+    );
+
+    let answer = send(proxy.port, "GET", b"");
+    assert_eq!(answer.status, 200, "log:\n{}", proxy.log());
+    proxy.wait_for_log("Circuit breaker opened");
+
+    let answer = send(proxy.port, "GET", b"");
+    assert!(answer.status >= 500, "{answer:?}; log:\n{}", proxy.log());
+    assert_eq!(answer.header("x-fallback-used"), None);
+    assert_eq!((primary.received(), standby.received()), (1, 1));
+}
+
+/// A hop after a failed attempt passes over a fallback marked
+/// `skip-if-unhealthy` whose targets fail their health check: the request
+/// goes to the next one, and the skipped one does not use up the fallback's
+/// `max-attempts`.
+#[test]
+fn a_hop_after_a_failed_attempt_skips_an_unhealthy_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = spawn_backend("primary", Mode::Status(503));
+    let spare = spawn_backend("spare", Mode::Status(200));
+    let proxy = start(
+        dir.path(),
+        &Setup {
+            primary: primary.port,
+            // Nothing listens: the TCP health check fails.
+            standby: refused_port(),
+            spare: Some(spare.port),
+            triggers: "on-error-codes 503",
+            fallback_extra: "max-attempts 1",
+            standby_extra: "skip-if-unhealthy #true",
+            standby_upstream_extra: r#"health-check {
+                type "tcp"
+                interval-secs 1
+                timeout-secs 1
+                healthy-threshold 1
+                unhealthy-threshold 1
+            }"#,
+            ..Setup::default()
+        },
+    );
+
+    // Until the standby's first check fails, it is not known unhealthy.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let answer = loop {
+        let answer = send(proxy.port, "GET", b"");
+        if answer.status == 200 || Instant::now() >= deadline {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(
+        (answer.status, answer.body().as_str()),
+        (200, "spare"),
+        "log:\n{}",
+        proxy.log()
+    );
+    assert_eq!(answer.header("x-fallback-upstream"), Some("spare"));
+    assert_eq!(answer.header("x-fallback-reason"), Some("error_code_503"));
+}
+
+/// A trigger that fires with no fallback left counts
+/// `zentinel_fallback_exhausted_total`, once for the request.
+#[test]
+fn the_exhausted_counter_is_counted_once_when_the_last_fallback_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = spawn_backend("primary", Mode::Status(503));
+    let standby = spawn_backend("standby", Mode::Status(503));
+    let proxy = start(
+        dir.path(),
+        &Setup {
+            primary: primary.port,
+            standby: standby.port,
+            triggers: "on-error-codes 503",
+            ..Setup::default()
+        },
+    );
+
+    let answer = send(proxy.port, "GET", b"");
+    assert_eq!(
+        (answer.status, answer.body().as_str()),
+        (503, "standby"),
+        "log:\n{}",
+        proxy.log()
+    );
+    assert_eq!((primary.received(), standby.received()), (1, 1));
+    assert_eq!(fallback_exhausted(&proxy), 1);
+
+    // One hop, from the primary to the standby.
+    assert_eq!(fallback_attempts(&proxy, "error_code"), 1);
 }

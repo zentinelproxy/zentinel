@@ -34,7 +34,7 @@ use crate::routing::RequestInfo;
 use zentinel_agent_protocol::RequestCompleteEvent;
 
 use super::context::{AgentBlock, RequestContext};
-use super::fallback::{FallbackDecision, FallbackEvaluator, PendingFallback};
+use super::fallback::{FallbackDecision, FallbackEvaluator, FallbackOutcome, PendingFallback};
 use super::fallback_metrics::get_fallback_metrics;
 use super::handlers;
 use super::listener_addr::listener_for_addr;
@@ -1210,12 +1210,41 @@ impl ProxyHttp for ZentinelProxy {
         }
 
         // === Fallback routing ===
-        if let Some(pending) = ctx.pending_fallback.take() {
+        // The fallback upstreams `skip-if-unhealthy` passes over, looked up
+        // for the decisions this attempt, and a failure of it, take.
+        ctx.unhealthy_fallbacks = match route_match.config.fallback.as_ref() {
+            Some(config) => self.unhealthy_fallbacks(config).await,
+            None => Vec::new(),
+        };
+        if let Some(mut pending) = ctx.pending_fallback.take() {
             // The attempt before this one failed in a way the route's
             // fallback catches (`fail_to_connect`, `error_while_proxy`,
             // `should_retry_response` decided it): this attempt goes to the
             // next fallback upstream.
             ctx.upstream = Some(pending.from_upstream.clone());
+            // The fallback decided on lost its last healthy target since and
+            // is marked `skip-if-unhealthy`: the next one instead, if any is
+            // left (else it stays, and finds no target to select).
+            if ctx
+                .unhealthy_fallbacks
+                .contains(&pending.decision.next_upstream)
+            {
+                if let Some(config) = route_match.config.fallback.as_ref() {
+                    let model = fallback_model(ctx, &req_header.headers);
+                    let mut tried = ctx.tried_upstreams().to_vec();
+                    if !tried.contains(&pending.from_upstream) {
+                        tried.push(pending.from_upstream.clone());
+                    }
+                    if let Some(decision) =
+                        FallbackEvaluator::new(config, &tried, ctx.fallback_attempt)
+                            .skipping_unhealthy(&ctx.unhealthy_fallbacks)
+                            .decide(pending.decision.reason.clone(), model.as_deref())
+                            .into_decision()
+                    {
+                        pending.decision = decision;
+                    }
+                }
+            }
             // A body rewritten for an earlier fallback is not this one's.
             ctx.fallback_request_body = None;
             // The body as the client sent it: still held when no attempt
@@ -1257,27 +1286,32 @@ impl ProxyHttp for ZentinelProxy {
             ctx.fallback_request_body = None;
 
             // Evaluate pre-request fallback conditions
-            let decision = FallbackEvaluator::new(
+            let outcome = FallbackEvaluator::new(
                 fallback_config,
                 ctx.tried_upstreams(),
                 ctx.fallback_attempt,
             )
+            .skipping_unhealthy(&ctx.unhealthy_fallbacks)
             .should_fallback_before_request(
                 &upstream_name,
                 is_healthy,
                 is_budget_exhausted,
                 current_model.as_deref(),
             );
-            if let Some(decision) = decision {
-                let body = ctx.validated_request_body.clone();
-                apply_fallback(
-                    ctx,
-                    route_match.route_id.as_str(),
-                    &upstream_name,
-                    decision,
-                    &req_header.headers,
-                    body,
-                );
+            match outcome {
+                FallbackOutcome::Fallback(decision) => {
+                    let body = ctx.validated_request_body.clone();
+                    apply_fallback(
+                        ctx,
+                        route_match.route_id.as_str(),
+                        &upstream_name,
+                        decision,
+                        &req_header.headers,
+                        body,
+                    );
+                }
+                FallbackOutcome::Exhausted => record_fallback_exhausted(ctx),
+                FallbackOutcome::NotTriggered => {}
             }
         }
 
@@ -1305,267 +1339,278 @@ impl ProxyHttp for ZentinelProxy {
             ));
         }
 
-        // A copy, not a borrow of `ctx`: the attempt's bookkeeping below takes
-        // `ctx` mutably.
-        let upstream_id = ctx
-            .upstream
-            .clone()
-            .ok_or_else(|| Error::explain(ErrorType::InternalError, "No upstream configured"))?;
-        let upstream_name = &upstream_id;
-
-        trace!(
-            correlation_id = %ctx.trace_id,
-            upstream = %upstream_name,
-            "Looking up upstream pool"
-        );
-
-        let pool = self
-            .upstream_pools
-            .get(upstream_name)
-            .await
-            .ok_or_else(|| {
-                error!(
-                    correlation_id = %ctx.trace_id,
-                    upstream = %upstream_name,
-                    "Upstream pool not found"
-                );
-                self.log_manager.log_request_error(
-                    "error",
-                    "Upstream pool not found",
-                    &ctx.trace_id,
-                    ctx.route_id.as_deref(),
-                    Some(upstream_name),
-                    None,
-                );
-                Error::explain(
-                    ErrorType::InternalError,
-                    format!("Upstream pool '{}' not found", upstream_name),
-                )
+        // Each pass is one attempt: at the upstream chosen above, then at the
+        // fallback an upstream with no target to select sends the request to.
+        loop {
+            // A copy, not a borrow of `ctx`: the attempt's bookkeeping below takes
+            // `ctx` mutably.
+            let upstream_id = ctx.upstream.clone().ok_or_else(|| {
+                Error::explain(ErrorType::InternalError, "No upstream configured")
             })?;
-
-        // Retry *peer selection*, which fails only when the pool has no
-        // healthy member. This is deliberately not `retry-policy.max-attempts`:
-        // that governs retrying the request, and conflating the two meant a
-        // route configured for request resilience got extra tries at picking a
-        // backend instead -- an operation that rarely fails, and where retrying
-        // only delays the error.
-        const PEER_SELECTION_ATTEMPTS: u32 = 2;
-        let max_retries = PEER_SELECTION_ATTEMPTS;
-
-        // A call that finds an earlier attempt's target is a retry: that
-        // attempt is over, and the selection below replaces its target.
-        ctx.end_earlier_attempt().await;
-
-        // Delay before this attempt at the *request*, from the route's policy.
-        // upstream_peer is re-entered by Pingora's retry loop, so this is where
-        // the backoff belongs.
-        // Count first, then decide: this call *is* attempt N, so gating on
-        // the pre-increment value skipped the backoff before the first retry.
-        ctx.request_attempts += 1;
-        request_metrics::record_upstream_attempt(
-            &self.metrics,
-            &self.scoped_metrics,
-            upstream_name,
-            ctx.route_id.as_deref().unwrap_or("unknown"),
-            &ctx.scope(),
-        );
-        if ctx.request_attempts > 1 {
-            if let Some(policy) = route_match.config.retry_policy.as_ref() {
-                let backoff = policy.backoff_for(ctx.request_attempts);
-                if !backoff.is_zero() {
-                    trace!(
-                        correlation_id = %ctx.trace_id,
-                        attempt = ctx.request_attempts,
-                        backoff_ms = backoff.as_millis(),
-                        "Backing off before retrying the request"
-                    );
-                    tokio::time::sleep(backoff).await;
-                }
-            }
-        }
-
-        trace!(
-            correlation_id = %ctx.trace_id,
-            upstream = %upstream_name,
-            max_retries = max_retries,
-            "Starting upstream peer selection"
-        );
-
-        // What client-aware balancers key on. This used to be `None`, so on
-        // the main proxy path `ip-hash` hashed nothing and sent every client
-        // to the same target, consistent/maglev hashing by client IP did the
-        // same, and a sticky-session cookie was never read back.
-        let selection_ctx = selection_context(session.req_header(), ctx);
-
-        let mut last_error = None;
-        let selection_start = std::time::Instant::now();
-
-        // The tokens an earlier attempt queued are off its target's queue
-        // once this attempt starts: they move to the target chosen below.
-        ctx.token_queue = None;
-        let estimated_tokens = if ctx.inference_estimated_tokens > 0 {
-            ctx.inference_estimated_tokens
-        } else {
-            ctx.inference_queue_estimate
-        };
-
-        for attempt in 1..=max_retries {
-            ctx.upstream_attempts = attempt;
+            let upstream_name = &upstream_id;
 
             trace!(
                 correlation_id = %ctx.trace_id,
                 upstream = %upstream_name,
-                attempt = attempt,
-                max_retries = max_retries,
-                "Attempting to select upstream peer"
+                "Looking up upstream pool"
             );
 
-            match pool
-                .select_peer_queuing_tokens(Some(&selection_ctx), estimated_tokens)
+            let pool = self
+                .upstream_pools
+                .get(upstream_name)
                 .await
-            {
-                Ok((mut peer, metadata, trial, target, queued)) => {
-                    // `least_tokens_queued`: the request's tokens are queued
-                    // on the target until the request ends (see `logging`).
-                    ctx.token_queue = queued;
-                    let selection_duration = selection_start.elapsed();
-                    let peer_addr = peer.address().to_string();
-
-                    // Copy sticky session metadata to context for response_filter
-                    if metadata.contains_key("sticky_session_new") {
-                        ctx.sticky_session_new_assignment = true;
-                        ctx.sticky_session_set_cookie =
-                            metadata.get("sticky_set_cookie_header").cloned();
-                        ctx.sticky_target_index = metadata
-                            .get("sticky_target_index")
-                            .and_then(|s| s.parse().ok());
-
-                        trace!(
-                            correlation_id = %ctx.trace_id,
-                            sticky_target_index = ?ctx.sticky_target_index,
-                            "New sticky session assignment, will set cookie"
-                        );
-                    }
-
-                    debug!(
+                .ok_or_else(|| {
+                    error!(
                         correlation_id = %ctx.trace_id,
                         upstream = %upstream_name,
-                        peer_address = %peer_addr,
-                        attempt = attempt,
-                        selection_duration_us = selection_duration.as_micros(),
-                        sticky_session_hit = metadata.contains_key("sticky_session_hit"),
-                        sticky_session_new = ctx.sticky_session_new_assignment,
-                        "Selected upstream peer"
+                        "Upstream pool not found"
                     );
-                    // Track the active request for the drain lifecycle, and
-                    // record the target: this attempt's result is reported
-                    // under it, not under the address a hostname resolved to.
-                    ctx.record_selection(&pool, peer_addr, target.clone(), trial);
-                    // Selecting the target is where an open breaker whose
-                    // timeout has passed turns half-open.
-                    request_metrics::refresh_breaker_state(
-                        &self.metrics,
-                        &self.scoped_metrics,
-                        &pool,
-                        &target,
-                        &ctx.scope(),
+                    self.log_manager.log_request_error(
+                        "error",
+                        "Upstream pool not found",
+                        &ctx.trace_id,
+                        ctx.route_id.as_deref(),
+                        Some(upstream_name),
+                        None,
+                    );
+                    Error::explain(
+                        ErrorType::InternalError,
+                        format!("Upstream pool '{}' not found", upstream_name),
                     )
-                    .await;
-                    // Apply per-route policy timeout (lowest priority)
-                    if let Some(ref rc) = ctx.route_config {
-                        if let Some(timeout_secs) = rc.policies.timeout_secs {
-                            peer.options.read_timeout = Some(Duration::from_secs(timeout_secs));
+                })?;
+
+            // Retry *peer selection*, which fails only when the pool has no
+            // healthy member. This is deliberately not `retry-policy.max-attempts`:
+            // that governs retrying the request, and conflating the two meant a
+            // route configured for request resilience got extra tries at picking a
+            // backend instead -- an operation that rarely fails, and where retrying
+            // only delays the error.
+            const PEER_SELECTION_ATTEMPTS: u32 = 2;
+            let max_retries = PEER_SELECTION_ATTEMPTS;
+
+            // A call that finds an earlier attempt's target is a retry: that
+            // attempt is over, and the selection below replaces its target.
+            ctx.end_earlier_attempt().await;
+
+            // Delay before this attempt at the *request*, from the route's policy.
+            // upstream_peer is re-entered by Pingora's retry loop, so this is where
+            // the backoff belongs.
+            // Count first, then decide: this call *is* attempt N, so gating on
+            // the pre-increment value skipped the backoff before the first retry.
+            ctx.request_attempts += 1;
+            request_metrics::record_upstream_attempt(
+                &self.metrics,
+                &self.scoped_metrics,
+                upstream_name,
+                ctx.route_id.as_deref().unwrap_or("unknown"),
+                &ctx.scope(),
+            );
+            if ctx.request_attempts > 1 {
+                if let Some(policy) = route_match.config.retry_policy.as_ref() {
+                    let backoff = policy.backoff_for(ctx.request_attempts);
+                    if !backoff.is_zero() {
+                        trace!(
+                            correlation_id = %ctx.trace_id,
+                            attempt = ctx.request_attempts,
+                            backoff_ms = backoff.as_millis(),
+                            "Backing off before retrying the request"
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+
+            trace!(
+                correlation_id = %ctx.trace_id,
+                upstream = %upstream_name,
+                max_retries = max_retries,
+                "Starting upstream peer selection"
+            );
+
+            // What client-aware balancers key on. This used to be `None`, so on
+            // the main proxy path `ip-hash` hashed nothing and sent every client
+            // to the same target, consistent/maglev hashing by client IP did the
+            // same, and a sticky-session cookie was never read back.
+            let selection_ctx = selection_context(session.req_header(), ctx);
+
+            let mut last_error = None;
+            let selection_start = std::time::Instant::now();
+
+            // The tokens an earlier attempt queued are off its target's queue
+            // once this attempt starts: they move to the target chosen below.
+            ctx.token_queue = None;
+            let estimated_tokens = if ctx.inference_estimated_tokens > 0 {
+                ctx.inference_estimated_tokens
+            } else {
+                ctx.inference_queue_estimate
+            };
+
+            for attempt in 1..=max_retries {
+                ctx.upstream_attempts = attempt;
+
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    upstream = %upstream_name,
+                    attempt = attempt,
+                    max_retries = max_retries,
+                    "Attempting to select upstream peer"
+                );
+
+                match pool
+                    .select_peer_queuing_tokens(Some(&selection_ctx), estimated_tokens)
+                    .await
+                {
+                    Ok((mut peer, metadata, trial, target, queued)) => {
+                        // `least_tokens_queued`: the request's tokens are queued
+                        // on the target until the request ends (see `logging`).
+                        ctx.token_queue = queued;
+                        let selection_duration = selection_start.elapsed();
+                        let peer_addr = peer.address().to_string();
+
+                        // Copy sticky session metadata to context for response_filter
+                        if metadata.contains_key("sticky_session_new") {
+                            ctx.sticky_session_new_assignment = true;
+                            ctx.sticky_session_set_cookie =
+                                metadata.get("sticky_set_cookie_header").cloned();
+                            ctx.sticky_target_index = metadata
+                                .get("sticky_target_index")
+                                .and_then(|s| s.parse().ok());
+
+                            trace!(
+                                correlation_id = %ctx.trace_id,
+                                sticky_target_index = ?ctx.sticky_target_index,
+                                "New sticky session assignment, will set cookie"
+                            );
+                        }
+
+                        debug!(
+                            correlation_id = %ctx.trace_id,
+                            upstream = %upstream_name,
+                            peer_address = %peer_addr,
+                            attempt = attempt,
+                            selection_duration_us = selection_duration.as_micros(),
+                            sticky_session_hit = metadata.contains_key("sticky_session_hit"),
+                            sticky_session_new = ctx.sticky_session_new_assignment,
+                            "Selected upstream peer"
+                        );
+                        // Track the active request for the drain lifecycle, and
+                        // record the target: this attempt's result is reported
+                        // under it, not under the address a hostname resolved to.
+                        ctx.record_selection(&pool, peer_addr, target.clone(), trial);
+                        // Selecting the target is where an open breaker whose
+                        // timeout has passed turns half-open.
+                        request_metrics::refresh_breaker_state(
+                            &self.metrics,
+                            &self.scoped_metrics,
+                            &pool,
+                            &target,
+                            &ctx.scope(),
+                        )
+                        .await;
+                        // Apply per-route policy timeout (lowest priority)
+                        if let Some(ref rc) = ctx.route_config {
+                            if let Some(timeout_secs) = rc.policies.timeout_secs {
+                                peer.options.read_timeout = Some(Duration::from_secs(timeout_secs));
+                            }
+                        }
+
+                        // Apply filter timeout overrides (higher priority, overwrites policy)
+                        if let Some(connect_secs) = ctx.filter_connect_timeout_secs {
+                            peer.options.connection_timeout =
+                                Some(Duration::from_secs(connect_secs));
+                        }
+                        if let Some(upstream_secs) = ctx.filter_upstream_timeout_secs {
+                            peer.options.read_timeout = Some(Duration::from_secs(upstream_secs));
+                        }
+
+                        // A retry policy's per-attempt timeout caps each try.
+                        // Without it, three attempts against a black-holed
+                        // upstream each wait the full connect timeout, so a policy
+                        // meant to improve availability triples the worst-case
+                        // latency instead.
+                        if let Some(per_attempt) = route_match
+                            .config
+                            .retry_policy
+                            .as_ref()
+                            .and_then(|p| p.per_attempt_timeout)
+                        {
+                            peer.options.connection_timeout = Some(per_attempt);
+                        }
+
+                        return Ok(Box::new(peer));
+                    }
+                    Err(e) => {
+                        warn!(
+                            correlation_id = %ctx.trace_id,
+                            upstream = %upstream_name,
+                            attempt = attempt,
+                            max_retries = max_retries,
+                            error = %e,
+                            "Failed to select upstream peer"
+                        );
+                        last_error = Some(e);
+
+                        if attempt < max_retries {
+                            // Exponential backoff (using pingora-timeout for efficiency)
+                            let backoff = Duration::from_millis(100 * 2_u64.pow(attempt - 1));
+                            trace!(
+                                correlation_id = %ctx.trace_id,
+                                backoff_ms = backoff.as_millis(),
+                                "Backing off before retry"
+                            );
+                            sleep(backoff).await;
                         }
                     }
-
-                    // Apply filter timeout overrides (higher priority, overwrites policy)
-                    if let Some(connect_secs) = ctx.filter_connect_timeout_secs {
-                        peer.options.connection_timeout = Some(Duration::from_secs(connect_secs));
-                    }
-                    if let Some(upstream_secs) = ctx.filter_upstream_timeout_secs {
-                        peer.options.read_timeout = Some(Duration::from_secs(upstream_secs));
-                    }
-
-                    // A retry policy's per-attempt timeout caps each try.
-                    // Without it, three attempts against a black-holed
-                    // upstream each wait the full connect timeout, so a policy
-                    // meant to improve availability triples the worst-case
-                    // latency instead.
-                    if let Some(per_attempt) = route_match
-                        .config
-                        .retry_policy
-                        .as_ref()
-                        .and_then(|p| p.per_attempt_timeout)
-                    {
-                        peer.options.connection_timeout = Some(per_attempt);
-                    }
-
-                    return Ok(Box::new(peer));
-                }
-                Err(e) => {
-                    warn!(
-                        correlation_id = %ctx.trace_id,
-                        upstream = %upstream_name,
-                        attempt = attempt,
-                        max_retries = max_retries,
-                        error = %e,
-                        "Failed to select upstream peer"
-                    );
-                    last_error = Some(e);
-
-                    if attempt < max_retries {
-                        // Exponential backoff (using pingora-timeout for efficiency)
-                        let backoff = Duration::from_millis(100 * 2_u64.pow(attempt - 1));
-                        trace!(
-                            correlation_id = %ctx.trace_id,
-                            backoff_ms = backoff.as_millis(),
-                            "Backing off before retry"
-                        );
-                        sleep(backoff).await;
-                    }
                 }
             }
-        }
 
-        let selection_duration = selection_start.elapsed();
-        error!(
-            correlation_id = %ctx.trace_id,
-            upstream = %upstream_name,
-            attempts = max_retries,
-            selection_duration_ms = selection_duration.as_millis(),
-            last_error = ?last_error,
-            "All upstream selection attempts failed"
-        );
-        self.log_manager.log_request_error(
-            "error",
-            "All upstream selection attempts failed",
-            &ctx.trace_id,
-            ctx.route_id.as_deref(),
-            Some(upstream_name),
-            Some(format!("attempts={} error={:?}", max_retries, last_error)),
-        );
+            let selection_duration = selection_start.elapsed();
+            error!(
+                correlation_id = %ctx.trace_id,
+                upstream = %upstream_name,
+                attempts = max_retries,
+                selection_duration_ms = selection_duration.as_millis(),
+                last_error = ?last_error,
+                "All upstream selection attempts failed"
+            );
+            self.log_manager.log_request_error(
+                "error",
+                "All upstream selection attempts failed",
+                &ctx.trace_id,
+                ctx.route_id.as_deref(),
+                Some(upstream_name),
+                Some(format!("attempts={} error={:?}", max_retries, last_error)),
+            );
 
-        // Record exhausted metric if fallback was used but all upstreams failed
-        if ctx.used_fallback() {
-            if let Some(metrics) = get_fallback_metrics() {
-                metrics.record_fallback_exhausted(ctx.route_id.as_deref().unwrap_or("unknown"));
+            // The upstream has no target to select (each failing its health
+            // check, or held open by its circuit breaker): the route's fallback
+            // (`on-health-failure`) sends the request to its next upstream.
+            // Nothing was sent to this one, so no breaker hears of it.
+            if self.fallback_on_no_target(session, ctx, upstream_name) {
+                continue;
             }
-        }
 
-        // Every target out of rotation (e.g. all failing their health check)
-        // is "no healthy upstream": 503, as documented, not a 500.
-        let error_type = if matches!(
-            last_error,
-            Some(zentinel_common::errors::ZentinelError::NoHealthyUpstream)
-        ) {
-            ErrorType::HTTPStatus(503)
-        } else {
-            ErrorType::InternalError
-        };
-        Err(Error::explain(
-            error_type,
-            format!("All upstream attempts failed: {:?}", last_error),
-        ))
+            // The request fell back and the upstream it is on cannot take it
+            // either: no fallback is left.
+            if ctx.used_fallback() {
+                record_fallback_exhausted(ctx);
+            }
+
+            // Every target out of rotation (e.g. all failing their health check)
+            // is "no healthy upstream": 503, as documented, not a 500.
+            let error_type = if matches!(
+                last_error,
+                Some(zentinel_common::errors::ZentinelError::NoHealthyUpstream)
+            ) {
+                ErrorType::HTTPStatus(503)
+            } else {
+                ErrorType::InternalError
+            };
+            return Err(Error::explain(
+                error_type,
+                format!("All upstream attempts failed: {:?}", last_error),
+            ));
+        }
     }
 
     async fn request_filter(
@@ -2706,13 +2751,15 @@ impl ProxyHttp for ZentinelProxy {
                 .and_then(|ct| ct.to_str().ok());
 
             if is_sse_response(content_type) {
-                // Get provider from route config
-                let provider = ctx
-                    .route_config
-                    .as_ref()
-                    .and_then(|r| r.inference.as_ref())
-                    .map(|i| i.provider)
-                    .unwrap_or_default();
+                // The provider of the upstream that answered: the one model
+                // routing or a fallback chose, else the route's.
+                let provider = ctx.inference_provider_override.unwrap_or_else(|| {
+                    ctx.route_config
+                        .as_ref()
+                        .and_then(|r| r.inference.as_ref())
+                        .map(|i| i.provider)
+                        .unwrap_or_default()
+                });
 
                 ctx.inference_streaming_response = true;
                 ctx.inference_streaming_counter = Some(StreamingTokenCounter::new(
@@ -5032,6 +5079,7 @@ impl ProxyHttp for ZentinelProxy {
                     &response_headers,
                     &response_body,
                     ctx.inference_estimated_tokens,
+                    ctx.inference_provider_override,
                 ) {
                     // Use streaming result if available and header extraction failed
                     let (actual_tokens, source_info) = if let Some(ref streaming) = streaming_result
@@ -5463,6 +5511,10 @@ fn apply_fallback(
     }
 
     ctx.record_fallback(decision.reason, &decision.next_upstream);
+    // The tokens of the fallback's responses are read as its `provider`
+    // speaks them, else as the route's: an override model routing chose for
+    // the upstream the request leaves does not follow it.
+    ctx.inference_provider_override = decision.provider;
 
     if let Some((original, mapped)) = decision.model_mapping {
         if let Some(metrics) = get_fallback_metrics() {
@@ -5495,6 +5547,19 @@ fn apply_fallback(
             mapped_model = ?ctx.model_mapping_applied().map(|m| &m.1),
             "Applied model mapping for fallback"
         );
+    }
+}
+
+/// Count `zentinel_fallback_exhausted_total` for the request: a trigger of
+/// its route's fallback caught a failure and no fallback is left, or may not
+/// be tried. Once per request, wherever it is found.
+fn record_fallback_exhausted(ctx: &mut RequestContext) {
+    if ctx.fallback_exhausted_recorded {
+        return;
+    }
+    ctx.fallback_exhausted_recorded = true;
+    if let Some(metrics) = get_fallback_metrics() {
+        metrics.record_fallback_exhausted(ctx.route_id.as_deref().unwrap_or("unknown"));
     }
 }
 
@@ -8137,7 +8202,7 @@ impl ZentinelProxy {
         &self,
         session: &Session,
         ctx: &mut RequestContext,
-        decide: impl FnOnce(&FallbackEvaluator<'_>, &str, Option<&str>) -> Option<FallbackDecision>,
+        decide: impl FnOnce(&FallbackEvaluator<'_>, &str, Option<&str>) -> FallbackOutcome,
     ) -> bool {
         let Some(route) = ctx.route_config.clone() else {
             return false;
@@ -8160,12 +8225,19 @@ impl ZentinelProxy {
         if !tried.contains(&from_upstream) {
             tried.push(from_upstream.clone());
         }
-        let Some(decision) = decide(
-            &FallbackEvaluator::new(config, &tried, ctx.fallback_attempt),
+        let outcome = decide(
+            &FallbackEvaluator::new(config, &tried, ctx.fallback_attempt)
+                .skipping_unhealthy(&ctx.unhealthy_fallbacks),
             &from_upstream,
             model.as_deref(),
-        ) else {
-            return false;
+        );
+        let decision = match outcome {
+            FallbackOutcome::Fallback(decision) => decision,
+            FallbackOutcome::Exhausted => {
+                record_fallback_exhausted(ctx);
+                return false;
+            }
+            FallbackOutcome::NotTriggered => return false,
         };
 
         let refusal = if session.as_ref().retry_buffer_truncated() {
@@ -8193,6 +8265,7 @@ impl ZentinelProxy {
                 refusal = refusal.as_str(),
                 "Not falling back: the request cannot be sent again"
             );
+            record_fallback_exhausted(ctx);
             return false;
         }
 
@@ -8201,6 +8274,107 @@ impl ZentinelProxy {
             decision,
         });
         true
+    }
+
+    /// Send the request to the route's next fallback upstream when
+    /// `upstream` has no target to select (each failing its health check, or
+    /// held open by its circuit breaker), as `on-health-failure` decides.
+    ///
+    /// Nothing was sent to `upstream`, so nothing is reported to its breaker
+    /// or balancer; it counts as tried. The hop is an attempt the route's
+    /// `retry-policy` `max-attempts` counts, and the fallback's own
+    /// `max-attempts` and list bound it, as for a hop after a failed attempt.
+    ///
+    /// Returns whether the request now goes to a fallback (`ctx.upstream`).
+    fn fallback_on_no_target(
+        &self,
+        session: &Session,
+        ctx: &mut RequestContext,
+        upstream: &str,
+    ) -> bool {
+        let Some(route) = ctx.route_config.clone() else {
+            return false;
+        };
+        let Some(config) = route.fallback.as_ref() else {
+            return false;
+        };
+        // A multiplexed MCP tool call names its own upstream.
+        if ctx.mcp_proxied_call.is_some() {
+            return false;
+        }
+        let model = fallback_model(ctx, &session.req_header().headers);
+        let mut tried = ctx.tried_upstreams().to_vec();
+        if !tried.iter().any(|t| t == upstream) {
+            tried.push(upstream.to_string());
+        }
+        let outcome = FallbackEvaluator::new(config, &tried, ctx.fallback_attempt)
+            .skipping_unhealthy(&ctx.unhealthy_fallbacks)
+            .should_fallback_on_no_target(upstream, model.as_deref());
+        let decision = match outcome {
+            FallbackOutcome::Fallback(decision) => decision,
+            FallbackOutcome::Exhausted => {
+                record_fallback_exhausted(ctx);
+                return false;
+            }
+            FallbackOutcome::NotTriggered => return false,
+        };
+
+        if attempts_used_up(
+            ctx.request_attempts,
+            route
+                .retry_policy
+                .as_ref()
+                .map(|policy| policy.max_attempts),
+        ) {
+            self.metrics
+                .record_retry_refused(ReplayRefusal::MaxAttempts.as_str());
+            info!(
+                correlation_id = %ctx.trace_id,
+                route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                from_upstream = %upstream,
+                to_upstream = %decision.next_upstream,
+                reason = %decision.reason,
+                attempts = ctx.request_attempts,
+                "Not falling back: the request has no attempts left"
+            );
+            record_fallback_exhausted(ctx);
+            return false;
+        }
+
+        // A body rewritten for an earlier fallback is not this one's. The
+        // body as the client sent it: still held when no attempt forwarded
+        // it, else in the retry buffer that replays it.
+        ctx.fallback_request_body = None;
+        let body = ctx
+            .validated_request_body
+            .clone()
+            .or_else(|| session.as_ref().get_retry_buffer());
+        let route_id = ctx.route_id.clone().unwrap_or_default();
+        apply_fallback(
+            ctx,
+            &route_id,
+            upstream,
+            decision,
+            &session.req_header().headers,
+            body,
+        );
+        true
+    }
+
+    /// The fallback upstreams of `config` marked `skip-if-unhealthy` whose
+    /// pool has no healthy target (or is not configured).
+    async fn unhealthy_fallbacks(&self, config: &zentinel_config::FallbackConfig) -> Vec<String> {
+        let mut unhealthy = Vec::new();
+        for fallback in config.upstreams.iter().filter(|fb| fb.skip_if_unhealthy) {
+            let healthy = match self.upstream_pools.get(&fallback.upstream).await {
+                Some(pool) => pool.has_healthy_targets().await,
+                None => false,
+            };
+            if !healthy {
+                unhealthy.push(fallback.upstream.clone());
+            }
+        }
+        unhealthy
     }
 
     /// Read the whole request body in `request_filter`, bounded by the

@@ -435,11 +435,19 @@ and a detection is only logged and counted. See
 | `triggers` | `FallbackTriggers` | `{}` | Conditions that trigger fallback |
 | `max-attempts` | `u32` | `3` | Max fallback hops for one request (each upstream in the list is tried at most once) |
 
+#### FallbackUpstream
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `provider` | `string` | the route's `inference` `provider` | `generic`, `openai` or `anthropic`: how the tokens of this upstream's responses are read (the token rate limit's actual usage, a streamed response's token count) once the request has fallen back to it |
+| `skip-if-unhealthy` | `bool` | `#false` | Passed over while none of its targets passes its health check: the request goes to the next `fallback-upstream`, and the skipped one does not count against `max-attempts` |
+| `model-mapping` | `{ "<model>" "<mapped>" }` | `{}` | The model sent to this upstream; see below |
+
 #### FallbackTriggers
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `on-health-failure` | `bool` | `#true` | Before the request is sent: every target of the primary fails its health check |
+| `on-health-failure` | `bool` | `#true` | Before the request is sent: every target of the primary fails its health check. Also when the upstream a request is about to go to (the primary or a fallback) has no target to select: each one fails its health check or has its circuit breaker open |
 | `on-budget-exhausted` | `bool` | `#false` | Before the request is sent: the route's token budget is used up |
 | `on-connection-error` | `bool` | `#true` | The connection to the upstream cannot be made (refused, connect or TLS handshake timeout or failure), or it fails (closed, read or write error or timeout) before the upstream answers |
 | `on-error-codes` | `[u16]` | `[]` | The upstream answers with one of these statuses |
@@ -452,6 +460,17 @@ answer the client gets comes from that upstream. `X-Fallback-Used`,
 `X-Fallback-Upstream` and `X-Fallback-Reason` (`connection_error_<kind>`,
 `error_code_<status>`) say so, and `zentinel_fallback_attempts_total` counts
 the hop with `reason="connection_error"` or `"error_code"`.
+
+An upstream with no target to select (every target out of rotation for its
+health check, or with its circuit breaker open) is passed over when
+`on-health-failure` is on: instead of the `503` the request goes to the next
+`fallback-upstream`, with `X-Fallback-Reason: no_healthy_target` and
+`reason="no_healthy_target"`. Nothing was sent to the upstream passed over,
+so its circuit breaker is not told of it; it counts as tried. The hop is an
+attempt, bounded as below (apart from the body and the method, as nothing was
+sent). `on-health-failure` governs it, not `on-connection-error`, because no
+connection was attempted: the upstream was out of rotation, which is what a
+failing health check also means.
 
 A failed attempt is sent to the fallback only when all of these hold:
 
@@ -475,6 +494,14 @@ A failed attempt is sent to the fallback only when all of these hold:
   `backoff` applies before it. The fallback's own `max-attempts` bounds the
   hops, and an upstream already tried is never tried again, so the chain
   ends with its last upstream.
+
+On every hop, before the request or after a failed attempt, a
+`fallback-upstream` with `skip-if-unhealthy` that has no target passing its
+health check is passed over, and the upstream's `provider`, when it has one,
+reads the tokens of the responses from then on. When a trigger catches a
+failure and no fallback is left (each one tried or skipped, or a bound above
+refuses the hop), `zentinel_fallback_exhausted_total` counts the request,
+once.
 
 The upstream the attempt failed on has the failure counted once against its
 circuit breaker and balancer, as for a request that ended there (a listed

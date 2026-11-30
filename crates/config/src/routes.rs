@@ -909,9 +909,11 @@ pub struct FallbackUpstream {
     /// Upstream pool ID to fallback to
     pub upstream: String,
 
-    /// Provider type for this upstream (for correct token extraction)
+    /// The provider this upstream speaks, for reading the tokens of its
+    /// responses once the request has fallen back to it. `None` keeps the
+    /// route's `inference` provider.
     #[serde(default)]
-    pub provider: InferenceProvider,
+    pub provider: Option<InferenceProvider>,
 
     /// Model mapping from primary model to this provider's equivalent
     /// Key: original model name (or pattern with * wildcard), Value: replacement model name

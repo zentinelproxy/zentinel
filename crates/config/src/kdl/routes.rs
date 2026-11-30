@@ -2278,13 +2278,16 @@ fn parse_model_mapping(node: &kdl::KdlNode) -> Result<HashMap<String, String>> {
     Ok(mapping)
 }
 
-/// Parse inference provider from node
-fn parse_inference_provider(node: &kdl::KdlNode) -> Result<InferenceProvider> {
-    Ok(match get_string_entry(node, "provider")?.as_deref() {
-        Some("openai") => InferenceProvider::OpenAi,
-        Some("anthropic") => InferenceProvider::Anthropic,
-        _ => InferenceProvider::Generic,
-    })
+/// Parse the `provider` of a `fallback-upstream`: `None` when not written,
+/// so the route's own provider is kept.
+fn parse_inference_provider(node: &kdl::KdlNode) -> Result<Option<InferenceProvider>> {
+    Ok(
+        get_string_entry(node, "provider")?.map(|provider| match provider.as_str() {
+            "openai" => InferenceProvider::OpenAi,
+            "anthropic" => InferenceProvider::Anthropic,
+            _ => InferenceProvider::Generic,
+        }),
+    )
 }
 
 /// Parse optional model routing configuration from an inference block.
