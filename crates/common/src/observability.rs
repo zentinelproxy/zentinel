@@ -687,7 +687,8 @@ impl RequestMetrics {
     /// use [`Self::bounded_mcp_label`] on each. Without that, a client can mint
     /// an unbounded number of series by calling `tools/call` with random names.
     ///
-    /// `decision` is `allowed` or `denied`.
+    /// `decision` is one of a fixed set: `allowed`, `denied`, `rate_limited`,
+    /// `unsupported`, or `insufficient_scope` (outside the caller's grants).
     pub fn record_mcp_call(&self, route: &str, method: &str, target: &str, decision: &str) {
         self.mcp_calls
             .with_label_values(&[route, method, target, decision])
@@ -708,7 +709,9 @@ impl RequestMetrics {
 
     /// Count an authentication decision on an MCP route with
     /// `authorization`. `outcome` is `allowed`, `missing`, `invalid`,
-    /// `expired`, `audience`, `issuer` or `unavailable`.
+    /// `expired`, `audience`, `issuer` or `unavailable`, or
+    /// `insufficient_scope` for an authenticated request (already counted as
+    /// `allowed`) that its grants then do not cover.
     pub fn record_mcp_auth_decision(&self, route: &str, outcome: &str) {
         self.mcp_auth_decisions
             .with_label_values(&[route, outcome])

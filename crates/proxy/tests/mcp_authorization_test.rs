@@ -235,7 +235,9 @@ impl Mcp {
                             .and_then(|v| v.get("id").cloned())
                             .unwrap_or(Value::Null);
                         let result = if body.contains("\"tools/list\"") {
-                            json!({"tools":[{"name":"search","inputSchema":{"type":"object"}}]})
+                            let tool =
+                                |name: &str| json!({"name":name,"inputSchema":{"type":"object"}});
+                            json!({"tools":[tool("search"),tool("fetch"),tool("deploy"),tool("secret")]})
                         } else {
                             json!({"content":[{"type":"text","text":"ok"}]})
                         };
@@ -358,6 +360,12 @@ struct Setup {
 /// A plain MCP route at `/mcp` and a multiplexing one at `/mux`, both with
 /// `authorization` against the key set stub, which starts `jwks_up` or down.
 fn setup(jwks_up: bool) -> Setup {
+    setup_with(jwks_up, "", "")
+}
+
+/// [`setup`], with `plain_extra` and `mux_extra` (policy and `grant`
+/// entries) added to the two routes' `mcp` blocks.
+fn setup_with(jwks_up: bool, plain_extra: &str, mux_extra: &str) -> Setup {
     let key = SigningKey::generate("k1");
     let jwks = Jwks::start(&[&key], jwks_up);
     let plain = Mcp::start();
@@ -374,7 +382,7 @@ fn setup(jwks_up: bool) -> Setup {
                 jwks-uri "{issuer}/jwks.json"
                 algorithms "RS256" "ES256"
                 leeway-secs 60
-                scopes-supported "mcp:read" "mcp:call"
+                scopes-supported "mcp:read" "mcp:call" "ops:deploy"
                 challenge-scope "mcp:read"
             }}"#
             )
@@ -400,6 +408,7 @@ routes {{
         mcp {{
             require-validated-version #false
             {plain_auth}
+            {plain_extra}
         }}
     }}
     route "mux" {{
@@ -413,6 +422,7 @@ routes {{
                 upstream "mux-b" prefix="b" path="/mcp"
             }}
             {mux_auth}
+            {mux_extra}
         }}
     }}
 }}
@@ -543,7 +553,7 @@ impl Setup {
         let token = self.key.sign(&self.claims());
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
-            let r = self.call("/mcp", &tool_call("warmup"), Some(&token));
+            let r = self.call("/mcp", &rpc("ping"), Some(&token));
             if r.status == 200 {
                 return;
             }
@@ -584,7 +594,7 @@ fn metadata_is_served_at_the_path_inserted_url_and_not_at_the_root() {
         json!({
             "resource": s.resource("/mcp"),
             "authorization_servers": [s.jwks.issuer()],
-            "scopes_supported": ["mcp:read", "mcp:call"],
+            "scopes_supported": ["mcp:read", "mcp:call", "ops:deploy"],
             "bearer_methods_supported": ["header"],
         })
     );
@@ -828,4 +838,283 @@ fn the_client_token_never_reaches_an_upstream() {
         );
         assert!(!request.contains(&token) && !request.contains(&mux));
     }
+}
+
+// === Grants (#793, phase 2) ===
+
+/// The client whose grant denies `deploy`.
+const BLOCKED_CLIENT: &str = "https://blocked.example.com/client.json";
+
+/// Both routes with grants: `mcp:read` may list, `mcp:call` may use `search`
+/// and `fetch` (and `secret`, which the route itself denies), `ops:deploy`
+/// adds `deploy`, and one client may never deploy. On the multiplexing route
+/// the same, by the prefixed names.
+fn grants_setup() -> Setup {
+    let grants = |p: &str| {
+        format!(
+            r#"tools {{ deny "{p}secret"; }}
+            grant scope="mcp:read" {{ methods {{ allow "tools/list"; }} }}
+            grant scope="mcp:call" {{ tools {{ allow "{p}search" "{p}fetch" "{p}secret"; }} }}
+            grant scope="ops:deploy" {{ tools {{ allow "{p}deploy"; }} }}
+            grant client="{BLOCKED_CLIENT}" {{ tools {{ deny "{p}deploy"; }} }}"#
+        )
+    };
+    let s = setup_with(true, &grants(""), &grants("a."));
+    s.wait_until_ready();
+    s
+}
+
+impl Setup {
+    /// A token for the route at `path` with `scope` and the claims `extra`.
+    fn token(&self, path: &str, scope: &str, extra: &[(&str, Value)]) -> String {
+        let mut claims = self.claims_with("aud", json!(self.resource(path)));
+        claims["scope"] = json!(scope);
+        for (name, value) in extra {
+            claims[*name] = value.clone();
+        }
+        self.key.sign(&claims)
+    }
+
+    fn metadata_url(&self, path: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/.well-known/oauth-protected-resource{path}",
+            self.port()
+        )
+    }
+}
+
+fn tool_names(r: &Response) -> Vec<String> {
+    assert_eq!(r.status, 200, "{r:?}");
+    let doc: Value = serde_json::from_str(&r.body).expect("JSON");
+    doc["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a tool list: {r:?}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A refusal for a request outside the caller's grants: `403` with the exact
+/// challenge `expected`.
+fn insufficient_scope(r: &Response, expected: &str) {
+    assert_eq!(r.status, 403, "{r:?}");
+    assert_eq!(
+        r.header("www-authenticate").as_deref(),
+        Some(expected),
+        "{r:?}"
+    );
+}
+
+/// `tools/list` shows only what the caller may call, on both routes, and
+/// nothing to a caller that may list but call nothing.
+#[test]
+fn a_scoped_listing_shows_only_granted_tools() {
+    let s = grants_setup();
+    let token = s.token("/mcp", "mcp:read mcp:call", &[]);
+    // `deploy` is not granted, `secret` is denied by the route.
+    assert_eq!(
+        tool_names(&s.call("/mcp", &rpc("tools/list"), Some(&token))),
+        ["search", "fetch"]
+    );
+    let token = s.token("/mcp", "mcp:read mcp:call ops:deploy", &[]);
+    assert_eq!(
+        tool_names(&s.call("/mcp", &rpc("tools/list"), Some(&token))),
+        ["search", "fetch", "deploy"]
+    );
+    let token = s.token("/mcp", "mcp:read", &[]);
+    assert!(tool_names(&s.call("/mcp", &rpc("tools/list"), Some(&token))).is_empty());
+
+    let token = s.token("/mux", "mcp:read mcp:call", &[]);
+    assert_eq!(
+        tool_names(&s.call("/mux", &rpc("tools/list"), Some(&token))),
+        ["a.search", "a.fetch"]
+    );
+    let token = s.token("/mux", "mcp:read", &[]);
+    assert!(tool_names(&s.call("/mux", &rpc("tools/list"), Some(&token))).is_empty());
+}
+
+/// A call to a tool outside the caller's grants gets `403` and the exact
+/// challenge: the caller's scopes, then the one that would allow it. It never
+/// reaches an MCP server. With that scope the call goes through.
+#[test]
+fn a_call_outside_the_grants_gets_the_exact_insufficient_scope_challenge() {
+    let s = grants_setup();
+    let before = s.plain.requests().len();
+    let token = s.token("/mcp", "mcp:read mcp:call", &[]);
+    let r = s.call("/mcp", &tool_call("deploy"), Some(&token));
+    insufficient_scope(
+        &r,
+        &format!(
+            "Bearer error=\"insufficient_scope\", scope=\"mcp:read mcp:call ops:deploy\", resource_metadata=\"{}\"",
+            s.metadata_url("/mcp")
+        ),
+    );
+    assert_eq!(
+        s.plain.requests().len(),
+        before,
+        "refused before the upstream"
+    );
+
+    let r = s.call("/mcp", &tool_call("search"), Some(&token));
+    assert_eq!(r.status, 200, "{r:?}");
+    let token = s.token("/mcp", "mcp:read mcp:call ops:deploy", &[]);
+    let r = s.call("/mcp", &tool_call("deploy"), Some(&token));
+    assert_eq!(r.status, 200, "{r:?}");
+
+    // The multiplexing route: the same status and challenge, with a JSON-RPC
+    // error for the call's id.
+    let token = s.token("/mux", "mcp:read mcp:call", &[]);
+    let r = s.call("/mux", &tool_call("a.deploy"), Some(&token));
+    insufficient_scope(
+        &r,
+        &format!(
+            "Bearer error=\"insufficient_scope\", scope=\"mcp:read mcp:call ops:deploy\", resource_metadata=\"{}\"",
+            s.metadata_url("/mux")
+        ),
+    );
+    let doc: Value = serde_json::from_str(&r.body).expect("a JSON-RPC error");
+    assert_eq!(doc["id"], 7, "{doc}");
+    assert!(doc["error"]["code"].is_i64(), "{doc}");
+    assert!(
+        s.mux_a.requests().iter().all(|r| !r.contains("deploy")),
+        "{:?}",
+        s.mux_a.requests()
+    );
+}
+
+/// A client's deny wins over a scope's allow: no scope would help, so the
+/// challenge names none. Another client with the same scopes may call it.
+#[test]
+fn a_client_deny_overrides_a_scope_allow() {
+    let s = grants_setup();
+    let blocked = [("client_id", json!(BLOCKED_CLIENT))];
+    let token = s.token("/mcp", "mcp:call ops:deploy", &blocked);
+    let r = s.call("/mcp", &tool_call("deploy"), Some(&token));
+    insufficient_scope(
+        &r,
+        &format!(
+            "Bearer error=\"insufficient_scope\", resource_metadata=\"{}\"",
+            s.metadata_url("/mcp")
+        ),
+    );
+    assert_eq!(
+        s.call("/mcp", &tool_call("search"), Some(&token)).status,
+        200
+    );
+    assert_eq!(
+        tool_names(&s.call("/mcp", &rpc("tools/list"), Some(&token))),
+        ["search", "fetch"]
+    );
+    // `azp` names the client when there is no `client_id`.
+    let token = s.token(
+        "/mcp",
+        "mcp:call ops:deploy",
+        &[("client_id", Value::Null), ("azp", json!(BLOCKED_CLIENT))],
+    );
+    assert_eq!(
+        s.call("/mcp", &tool_call("deploy"), Some(&token)).status,
+        403
+    );
+
+    let token = s.token("/mux", "mcp:call ops:deploy", &blocked);
+    assert_eq!(
+        s.call("/mux", &tool_call("a.deploy"), Some(&token)).status,
+        403
+    );
+    let token = s.token("/mux", "mcp:call ops:deploy", &[]);
+    assert_eq!(
+        s.call("/mux", &tool_call("a.deploy"), Some(&token)).status,
+        200
+    );
+}
+
+/// A caller matching no grant may connect -- `initialize`, `ping` and
+/// notifications -- and nothing else.
+#[test]
+fn a_caller_matching_no_grant_gets_nothing_but_can_connect() {
+    let s = grants_setup();
+    let every = format!(
+        "Bearer error=\"insufficient_scope\", scope=\"mcp:read mcp:call ops:deploy\", resource_metadata=\"{}\"",
+        s.metadata_url("/mcp")
+    );
+    let token = s.token("/mcp", "unrelated", &[]);
+    for method in ["initialize", "ping"] {
+        let r = s.call("/mcp", &rpc(method), Some(&token));
+        assert_eq!(r.status, 200, "{method}: {r:?}");
+    }
+    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
+    let r = s.call("/mcp", &note, Some(&token));
+    assert!(r.status < 300, "{r:?}");
+    insufficient_scope(&s.call("/mcp", &rpc("tools/list"), Some(&token)), &every);
+    let r = s.call("/mcp", &tool_call("search"), Some(&token));
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(r
+        .header("www-authenticate")
+        .unwrap()
+        .contains("scope=\"mcp:call\""));
+
+    let token = s.token("/mux", "unrelated", &[]);
+    for method in ["initialize", "ping"] {
+        let r = s.call("/mux", &rpc(method), Some(&token));
+        assert_eq!(r.status, 200, "{method}: {r:?}");
+        assert!(r.body.contains("\"result\""), "{method}: {r:?}");
+    }
+    let r = s.call("/mux", &note, Some(&token));
+    assert_eq!(r.status, 202, "{r:?}");
+    assert_eq!(s.call("/mux", &rpc("tools/list"), Some(&token)).status, 403);
+}
+
+/// A tool the route itself denies is refused as before -- not with a scope
+/// challenge -- even though a grant allows it.
+#[test]
+fn a_route_deny_still_wins_over_a_grant_allow() {
+    let s = grants_setup();
+    let token = s.token("/mcp", "mcp:call", &[]);
+    let r = s.call("/mcp", &tool_call("secret"), Some(&token));
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(r.header("www-authenticate").is_none(), "{r:?}");
+
+    let token = s.token("/mux", "mcp:call", &[]);
+    let r = s.call("/mux", &tool_call("a.secret"), Some(&token));
+    assert!(r.header("www-authenticate").is_none(), "{r:?}");
+    let doc: Value = serde_json::from_str(&r.body).expect("a JSON-RPC error");
+    assert!(doc["error"]["code"].is_i64(), "{doc}");
+    assert!(s.mux_a.requests().iter().all(|r| !r.contains("secret")));
+}
+
+/// A `grant` on a route without `authorization` stops the proxy from
+/// starting.
+#[test]
+fn a_grant_without_authorization_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zentinel.kdl");
+    std::fs::write(
+        &path,
+        r#"
+system { worker-threads 1 }
+listeners { listener "http" { address "127.0.0.1:1"; protocol "http"; } }
+upstreams { upstream "plain" { target "127.0.0.1:2"; } }
+routes {
+    route "plain" {
+        matches { path "/mcp"; }
+        upstream "plain"
+        mcp { grant scope="mcp:call" { tools { allow "search"; } } }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zentinel"))
+        .arg("-c")
+        .arg(&path)
+        .arg("--test")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("needs an 'authorization' block"), "{text}");
 }

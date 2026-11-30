@@ -306,9 +306,18 @@ pub fn filter_merged(
     if allowed.is_empty() && denied.is_empty() {
         return 0;
     }
+    filter_merged_with(entries, &|name| {
+        super::mcp::permitted(name, allowed, denied)
+    })
+}
+
+/// [`filter_merged`] with any rule: remove the entries `keep` refuses.
+///
+/// Used where the caller's grants narrow the route's lists.
+pub fn filter_merged_with(entries: &mut Vec<Value>, keep: &dyn Fn(&str) -> bool) -> usize {
     let before = entries.len();
     entries.retain(|e| match e.get("name").and_then(Value::as_str) {
-        Some(name) => super::mcp::permitted(name, allowed, denied),
+        Some(name) => keep(name),
         // Kept: the enforcer would not refuse a call it cannot name either.
         None => true,
     });

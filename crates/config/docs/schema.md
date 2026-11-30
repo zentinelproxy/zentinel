@@ -453,7 +453,7 @@ the request claims; one that disagrees is refused.
 |----------|------|---------|-------------|
 | `require-validated-version` | `bool` | unset | Which `MCP-Protocol-Version` values are accepted; see [Protocol versions](#mcp-protocol-versions). Unset, `#true` and `#false` are three different settings |
 | `validate-param-headers` | `bool` | `#true` | Check `Mcp-Param-*` headers against the tool arguments they mirror. Only a header whose suffix matches an argument name (case-insensitively) can be checked |
-| `filter-tool-list` | `bool` | `#true` | Remove tools, resources and prompts a call would be refused for from `tools/list`, `resources/list` and `prompts/list` responses. Does nothing unless a tool allow or deny list is set |
+| `filter-tool-list` | `bool` | `#true` | Remove tools, resources and prompts a call would be refused for from `tools/list`, `resources/list` and `prompts/list` responses. Does nothing unless a tool allow or deny list is set. A caller's [grants](#mcp-grants) filter listings whatever this says |
 | `on-uninspectable-body` | `string` | `"deny"` | A body that cannot be parsed: `deny` or `allow` |
 | `methods` | block | - | `allow "<method>" ...` and `deny "<method>" ...`. An empty allow list means all methods; the deny list applies after it |
 | `tools` | block | - | `allow "<name>" ...` and `deny "<name>" ...` for tools and resources, applied the same way |
@@ -461,6 +461,7 @@ the request claims; one that disagrees is refused.
 | `session-key` | `string` | - | Hex-encoded 32-byte key for the session token; required with more than one entry in `upstreams` |
 | `authorization` | block | - | Make the route an OAuth protected resource; see [Authorization](#mcp-authorization) |
 | `audit` | block | - | `arguments "none"` (default), `"size"` or `"hash"`: what the audit record of a call says about its arguments; see [Audit trail](#mcp-audit) |
+| `grant` | block | - | What callers may use, by token scope, client or subject; repeatable; needs `authorization`. See [Grants](#mcp-grants) |
 
 <a id="mcp-protocol-versions"></a>
 #### Protocol versions
@@ -553,14 +554,14 @@ The client's `Authorization` header is never passed on to the upstream (on a
 route with `upstreams`, neither to a proxied tool call nor to a listing the
 proxy asks for itself). It is removed before the route's `policies {
 request-headers }`, so a `set "Authorization"` there still reaches the
-upstream. In this release any valid token gets the route's `methods` and
-`tools` policy. Tokens are never logged; a refusal is logged with the token's
+upstream. Without `grant` entries any valid token gets the route's `methods`
+and `tools` policy; with them, see [Grants](#mcp-grants). Tokens are never logged; a refusal is logged with the token's
 `kid` and claimed `iss`, an accepted request at debug level with `sub`,
 `client_id` (or `azp`) and `iss`.
 
 Metrics: `zentinel_mcp_auth_decisions_total{route,outcome}`, where `outcome`
-is `allowed`, `missing`, `invalid`, `expired`, `audience`, `issuer` or
-`unavailable`; `zentinel_mcp_auth_jwks_refresh_total{route,result}`, with
+is `allowed`, `missing`, `invalid`, `expired`, `audience`, `issuer`,
+`unavailable` or `insufficient_scope` (see [Grants](#mcp-grants)); `zentinel_mcp_auth_jwks_refresh_total{route,result}`, with
 `result` `success` or `failure`; and `zentinel_mcp_auth_jwks_age_seconds{route}`.
 
 ```kdl
@@ -617,7 +618,7 @@ that was retried is one request and one event.
 | `mcp.upstream_name` | The same as the upstream knows it: on a route with `upstreams`, without the prefix. Absent when the name has no upstream's prefix |
 | `mcp.upstream` | The upstream the call went to, or was meant for |
 | `mcp.target` | The upstream target the call was sent to, as configured. Only for an `allowed` call |
-| `mcp.decision` | `allowed`; `denied` by the route's `methods`, `tools` or protocol checks; `rate_limited` by a limit keyed on the tool; `agent_refused` by one of the route's agents after the call was read; on a route with `upstreams`, `unroutable` (a name without an upstream's prefix, a method that route does not serve) or `upstream_unavailable` (the upstream could not be reached to open its session) |
+| `mcp.decision` | `allowed`; `denied` by the route's `methods`, `tools` or protocol checks; `rate_limited` by a limit keyed on the tool; `agent_refused` by one of the route's agents after the call was read; `insufficient_scope` when the route allows it but the caller's [grants](#mcp-grants) do not; on a route with `upstreams`, `unroutable` (a name without an upstream's prefix, a method that route does not serve) or `upstream_unavailable` (the upstream could not be reached to open its session) |
 | `mcp.reason` | Why, for a call that was not allowed |
 | `mcp.upstream_status` | The status of the upstream's response, when it answered |
 | `mcp.duration_ms` | From the request's arrival to its end |
@@ -649,6 +650,102 @@ mcp {
     }
 }
 ```
+
+<a id="mcp-grants"></a>
+#### Grants
+
+`grant` entries narrow the route's policy per caller, by what its access
+token says. Each grant matches by exactly one of:
+
+| Selector | Matches a token whose |
+|---|---|
+| `scope="<scope>"` | `scope` claim contains the scope (when `scopes-supported` is set, the scope must be in it) |
+| `client="<client id>"` | `client_id` is this value, or, without `client_id`, `azp` |
+| `subject="<sub>"` | `sub` is this value |
+
+and holds a `methods` and/or a `tools` block with `allow` and `deny` lists,
+written like the route's own. Names are matched exactly, as the route's lists
+are (on a route with `upstreams`, by the prefixed name the client sees). The
+same selector may not be written twice, and a grant with no list is refused.
+
+Grants are judged one at a time. A request is allowed when **one** grant the
+caller matches allows both its method and what it names:
+
+| The grant has | It allows |
+|---|---|
+| `tools { allow }` and `methods { allow }` | those methods on those tools, resources and prompts, and on requests that name none |
+| `tools { allow }` only | every method on those tools, resources and prompts, and on requests that name none |
+| `methods { allow }` only | those methods on requests that name no tool, resource or prompt (`tools/list`, `resources/list`, ...) |
+| only `deny` lists | nothing |
+
+Then every `deny` list of every grant the caller matches is applied: a
+method or name one of them denies is refused, whatever another grant allows.
+Grants are never pooled, so a caller holding two scopes cannot use one
+grant's method with another grant's tool. All of this applies within the
+route's own `methods` and `tools`, which still bound everything. A caller
+that matches no grant gets nothing, except `initialize`, `ping`,
+`server/discover` and notifications (`notifications/...`), which every
+authenticated caller may send so that a client can connect and keep its
+session.
+
+A request the route's own lists refuse gets the same answer as before. One
+they allow but the caller's grants do not gets `403` with
+
+```
+WWW-Authenticate: Bearer error="insufficient_scope", scope="<scopes>", resource_metadata="<metadata URL>"
+```
+
+(RFC 6750 §3.1, the MCP specification's "Scope Challenge Handling"). As that
+section recommends, `scope` names the caller's own scopes that a grant on the
+route names, followed by each scope whose grant, on its own, would let the
+request through, so that a client asking for a new token with it keeps what
+it had. When no scope would (a `deny` refuses it, or no grant allows it),
+`scope` is left out. On a route
+with `upstreams` the body is a JSON-RPC error. Such a refusal is counted as
+`insufficient_scope` in `zentinel_mcp_auth_decisions_total` (the request
+was already counted as `allowed` when its token was accepted) and in the
+`decision` of `zentinel_mcp_calls_total`.
+
+`tools/list`, `resources/list` and `prompts/list` responses show only the
+entries one of the caller's grants would let it use with `tools/call`,
+`resources/read` and `prompts/get`, and that no deny removes. This is done
+whatever `filter-tool-list` says, which governs only the route's own `tools`
+lists: listing names a caller may not use would hand it an inventory it was
+not granted. As with the route's lists, a listing that cannot be rewritten
+(compressed, oversized, not JSON) is refused with `502` rather than
+forwarded.
+
+```kdl
+route "tools" {
+    matches { path-prefix "/mcp" }
+    upstream "mcp-tools"
+    mcp {
+        authorization {
+            resource "https://gw.example.com/mcp"
+            authorization-server "https://auth.example.com"
+            jwks-uri "https://auth.example.com/.well-known/jwks.json"
+            scopes-supported "mcp:read" "mcp:call" "ops:deploy"
+        }
+        tools { allow "search" "fetch" "deploy" }
+        grant scope="mcp:read" { methods { allow "tools/list"; } }
+        grant scope="mcp:call" { tools { allow "search" "fetch"; } }
+        grant scope="ops:deploy" { tools { allow "deploy"; } }
+        grant client="https://app.example.com/client.json" { tools { deny "deploy"; } }
+    }
+}
+```
+
+Here a token with `mcp:read` alone may list but sees no tool; `mcp:call` may
+list and call `search` and `fetch`; `ops:deploy` adds `deploy`, except for
+the one client, which may never call it. Had `mcp:read` been written as
+`methods { allow "tools/list" "tools/call" }`, it would still not let a
+caller holding `mcp:read` and `ops:deploy` call `deploy` through `mcp:read`'s
+`tools/call`: `ops:deploy` alone allows that, and grants are not pooled. A call to `deploy` with only
+`mcp:read mcp:call` gets `scope="mcp:read mcp:call ops:deploy"`.
+
+The same checks apply to JSON and TOML (`mcp.grants`, a list of objects with
+`scope`, `client` or `subject` and `allowed_methods`, `denied_methods`,
+`allowed_tools`, `denied_tools`).
 
 ### A2aConfig
 

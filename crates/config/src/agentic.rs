@@ -79,6 +79,9 @@ pub struct McpConfig {
     /// parseable -- is refused rather than forwarded, on the grounds that
     /// forwarding it would advertise what the route forbids. Set this to false
     /// on a route where that trade is the wrong way round.
+    ///
+    /// Only the route's own tool lists are governed by this: a route's
+    /// `grants` filter listings whether it is set or not.
     #[serde(default = "default_true")]
     pub filter_tool_list: bool,
     /// Upstream MCP servers presented to the client as one endpoint.
@@ -106,7 +109,8 @@ pub struct McpConfig {
     /// Unset, the route authenticates nobody, as before. Set, every request
     /// must carry a bearer access token (a JWT, RFC 9068) issued for
     /// `resource` by the configured issuer; the route's other policy applies
-    /// to every caller with a valid token.
+    /// to every caller with a valid token, narrowed by `grants` when there
+    /// are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<McpAuthorization>,
     /// What the audit record of a call says about its arguments.
@@ -117,6 +121,156 @@ pub struct McpConfig {
     /// arguments; the arguments themselves are never written.
     #[serde(default, skip_serializing_if = "McpAudit::is_default")]
     pub audit: McpAudit,
+    /// What each caller may use, by the scopes, client or subject of its
+    /// access token. See [`McpGrant`].
+    ///
+    /// Empty (the default), every caller with a valid token gets the route's
+    /// policy. With entries, a caller may make a request only if one grant it
+    /// matches allows it (and no grant it matches denies it), within the
+    /// route's policy; a caller matching none gets only
+    /// [`ALWAYS_GRANTED_METHODS`]. Needs `authorization`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<McpGrant>,
+}
+
+/// Methods every authenticated caller of a route with `grants` may use,
+/// whatever it was granted: what a client needs to connect, negotiate and
+/// keep its session. Notifications (`notifications/...`) are not refused by
+/// grants either. The route's own `methods` still apply to all of them.
+pub const ALWAYS_GRANTED_METHODS: &[&str] = &["initialize", "ping", "server/discover"];
+
+/// One `grant` of an `mcp` block: the methods and tools a caller is given
+/// because its access token carries a scope, or was issued to a client or for
+/// a subject.
+///
+/// Exactly one of `scope`, `client` and `subject` is set. Each grant is
+/// judged on its own: it allows a request whose method its `allowed_methods`
+/// names (or any method, when it has `allowed_tools` but no
+/// `allowed_methods`) and which names one of its `allowed_tools`, or no
+/// target at all. A caller's request is allowed when one grant it matches
+/// allows it and no grant it matches denies its method or target; two
+/// grants are never combined into a third.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpGrant {
+    /// Matches a token whose `scope` contains this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Matches a token whose `client_id` (or, without one, `azp`) is this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// Matches a token whose `sub` is this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Methods this grant allows. Empty allows every method when
+    /// `allowed_tools` is set, and none otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_methods: Vec<String>,
+    /// Methods refused to whoever matches, whatever another grant allows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_methods: Vec<String>,
+    /// Tools, resources and prompts this grant allows, by the name (or URI)
+    /// a call names. Empty allows only requests that name none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    /// Tools, resources and prompts refused to whoever matches, whatever
+    /// another grant allows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_tools: Vec<String>,
+}
+
+impl McpGrant {
+    /// How the grant is written in KDL, for messages: `scope="mcp:call"`.
+    pub fn selector(&self) -> String {
+        match (&self.scope, &self.client, &self.subject) {
+            (Some(s), _, _) => format!("scope=\"{s}\""),
+            (_, Some(c), _) => format!("client=\"{c}\""),
+            (_, _, Some(s)) => format!("subject=\"{s}\""),
+            _ => "without a selector".to_string(),
+        }
+    }
+
+    /// Whether this grant, on its own, allows a request for `method` naming
+    /// `target`. Deny lists are not consulted here: a deny applies across
+    /// every grant a caller matches.
+    pub fn allows(&self, method: &str, target: Option<&str>) -> bool {
+        let method_ok = if self.allowed_methods.is_empty() {
+            !self.allowed_tools.is_empty()
+        } else {
+            self.allowed_methods.iter().any(|m| m == method)
+        };
+        method_ok && target.is_none_or(|t| self.allowed_tools.iter().any(|a| a == t))
+    }
+}
+
+impl McpConfig {
+    /// Check the `grant` entries, whatever format the configuration was read
+    /// from.
+    pub fn validate_grants(&self) -> Result<(), String> {
+        if self.grants.is_empty() {
+            return Ok(());
+        }
+        let Some(auth) = &self.authorization else {
+            return Err(
+                "mcp 'grant' needs an 'authorization' block on the same route: a grant is \
+                 given by what a caller's access token says, and without authorization no \
+                 token is read"
+                    .to_string(),
+            );
+        };
+        for (i, grant) in self.grants.iter().enumerate() {
+            let selectors = [&grant.scope, &grant.client, &grant.subject]
+                .iter()
+                .filter(|s| s.is_some())
+                .count();
+            if selectors != 1 {
+                return Err(
+                    "each mcp grant matches by exactly one of scope=, client= or subject="
+                        .to_string(),
+                );
+            }
+            let selector = grant.selector();
+            if [&grant.scope, &grant.client, &grant.subject]
+                .iter()
+                .any(|s| s.as_deref() == Some(""))
+            {
+                return Err(format!(
+                    "mcp grant {selector} matches nothing: the value is empty"
+                ));
+            }
+            if let Some(scope) = &grant.scope {
+                if !is_scope_token(scope) {
+                    return Err(format!(
+                        "mcp grant scope '{scope}' is not a valid scope: one word of visible \
+                         ASCII without '\"' or '\\'"
+                    ));
+                }
+                if !auth.scopes_supported.is_empty() && !auth.scopes_supported.contains(scope) {
+                    return Err(format!(
+                        "mcp grant {selector} names a scope that is not in the authorization's \
+                         scopes-supported, so no client would know to ask for it"
+                    ));
+                }
+            }
+            if self.grants[..i].iter().any(|g| {
+                g.scope == grant.scope && g.client == grant.client && g.subject == grant.subject
+            }) {
+                return Err(format!(
+                    "mcp grant {selector} is written twice; put its lists in one grant"
+                ));
+            }
+            if grant.allowed_methods.is_empty()
+                && grant.denied_methods.is_empty()
+                && grant.allowed_tools.is_empty()
+                && grant.denied_tools.is_empty()
+            {
+                return Err(format!(
+                    "mcp grant {selector} gives and refuses nothing; give it a 'tools' or \
+                     'methods' list, or remove it"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The `audit` block of an `mcp` route.
@@ -505,6 +659,7 @@ impl Default for McpConfig {
             session_key: None,
             authorization: None,
             audit: McpAudit::default(),
+            grants: Vec::new(),
         }
     }
 }

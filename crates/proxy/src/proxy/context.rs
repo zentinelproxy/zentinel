@@ -490,6 +490,9 @@ pub struct RequestContext {
     /// for the `mcp_call` audit event `logging` writes when the request ends.
     /// Only set when that event is written at all.
     pub(crate) mcp_audit: Option<crate::agentic::audit::PendingCall>,
+    /// The `WWW-Authenticate` challenge to send with a refusal of a request
+    /// the caller's grants do not cover, paired with the status it goes with.
+    pub(crate) mcp_scope_challenge: Option<(u16, String)>,
     /// The route's agent filters have decided on the request headers.
     ///
     /// Set by `serve_mcp_multiplex`, which runs them before it answers a
@@ -803,6 +806,7 @@ impl RequestContext {
             mcp_proxied_call: None,
             mcp_identity: None,
             mcp_audit: None,
+            mcp_scope_challenge: None,
             request_agents_processed: false,
             validated_request_body: None,
             error_page_body: None,

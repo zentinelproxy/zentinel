@@ -557,7 +557,8 @@ pub(crate) fn mcp_audit_warnings(config: &Config) -> Vec<String> {
     warnings
 }
 
-/// Check the `authorization` block of every MCP route, in every scope.
+/// Check the `authorization` block and the `grant` entries of every MCP
+/// route, in every scope.
 ///
 /// The KDL parser runs the same checks on the block it reads; a JSON or TOML
 /// configuration is only checked here. Also refuses two routes with the same
@@ -569,7 +570,13 @@ fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
 
     let mut seen: HashMap<String, String> = HashMap::new();
     for (place, route) in routes {
-        let Some(auth) = route.mcp.as_ref().and_then(|m| m.authorization.as_ref()) else {
+        let Some(mcp) = route.mcp.as_ref() else {
+            continue;
+        };
+        if let Err(e) = mcp.validate_grants() {
+            errors.push(format!("{place}: {e}"));
+        }
+        let Some(auth) = mcp.authorization.as_ref() else {
             continue;
         };
         if let Err(e) = auth.validate() {
@@ -1878,6 +1885,50 @@ mod tests {
 
         let config = Config::from_kdl(&mcp_auth_config(&mcp_audit_route("none"))).unwrap();
         assert!(mcp_audit_warnings(&config).is_empty());
+    }
+
+    /// A `grant` is checked on the shared path too: a JSON configuration with
+    /// a grant on a route without `authorization`, or with a grant matching by
+    /// no selector, is refused when it is validated.
+    #[test]
+    fn a_json_config_gets_the_mcp_grant_checks() {
+        let kdl = mcp_auth_config(&mcp_auth_route(
+            "tools",
+            "/mcp",
+            "https://gw.example.com/mcp",
+        ));
+        let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+        value["routes"][0]["mcp"]["grants"] =
+            serde_json::json!([{"scope": "mcp:call", "allowed_tools": ["search"]}]);
+        let config = Config::from_json(&value.to_string()).expect("loads");
+        config
+            .validate()
+            .expect("a grant on a route with authorization");
+        assert_eq!(
+            config.routes[0].mcp.as_ref().unwrap().grants[0].allowed_tools,
+            ["search"]
+        );
+
+        let mut bad = value.clone();
+        bad["routes"][0]["mcp"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorization");
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("a grant without authorization must be refused")
+            .to_string();
+        assert!(err.contains("needs an 'authorization' block"), "{err}");
+
+        let mut bad = value;
+        bad["routes"][0]["mcp"]["grants"] = serde_json::json!([{"allowed_tools": ["search"]}]);
+        let err = Config::from_json(&bad.to_string())
+            .expect("loads")
+            .validate()
+            .expect_err("a grant without a selector must be refused")
+            .to_string();
+        assert!(err.contains("exactly one of"), "{err}");
     }
 
     /// One resource identifier names one route, compared canonically.

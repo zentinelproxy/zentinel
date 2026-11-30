@@ -27,6 +27,7 @@
 pub mod a2a;
 pub mod audit;
 pub mod gateway;
+pub mod grants;
 pub mod jsonrpc;
 pub mod listing;
 pub mod mcp;
@@ -200,6 +201,8 @@ mod conversion_tests {
             authorization: None,
             // Read when a call's audit record is made, from the route's config.
             audit: Default::default(),
+            // Applied after `Policy`, by `grants`, from the route's config.
+            grants: Vec::new(),
         };
         let p = mcp::Policy::from(&cfg);
 

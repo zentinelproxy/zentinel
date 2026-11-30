@@ -4262,7 +4262,7 @@ impl ProxyHttp for ZentinelProxy {
             Some((status, body)) if status == error_code => body,
             _ => Bytes::from(proxy_error_body(error_code, &ctx.trace_id)),
         };
-        let refusal = handlers::ProxyError {
+        let mut refusal = handlers::ProxyError {
             status: error_code,
             message: None,
             default_body,
@@ -4270,6 +4270,15 @@ impl ProxyHttp for ZentinelProxy {
             headers: Vec::new(),
         }
         .with_header("Connection", "close");
+        // A request the caller's MCP grants do not cover says which scopes
+        // would cover it.
+        if let Some((_, challenge)) = ctx
+            .mcp_scope_challenge
+            .take()
+            .filter(|(status, _)| *status == error_code)
+        {
+            refusal = refusal.with_header("WWW-Authenticate", challenge);
+        }
         let built = match &agent_block {
             Some(block) => self.agent_block_response(ctx, block, refusal).await,
             None => self.proxy_error_response(ctx, refusal).await,
@@ -5161,6 +5170,13 @@ fn is_agent_card_fetch(session: &Session) -> bool {
 
 /// Answer this request's refusal with a JSON-RPC error rather than an error
 /// page, echoing the request's `id` as JSON-RPC requires (type included).
+/// A request the caller's MCP grants do not cover: the `WWW-Authenticate`
+/// challenge to answer it with, and why, for the client.
+struct McpGrantRefusal {
+    challenge: String,
+    reason: String,
+}
+
 fn set_jsonrpc_refusal(ctx: &mut RequestContext, status: u16, code: i64, message: &str) {
     let id = serde_json::from_slice::<serde_json::Value>(&ctx.agentic_body)
         .ok()
@@ -5674,6 +5690,32 @@ impl ZentinelProxy {
             return self.write_mcp_reply(session, ctx, &doc, None).await;
         }
 
+        // Within the route's policy; now within the caller's grants. Refused
+        // with the 403 and challenge a plain route sends, and a JSON-RPC
+        // error body, as the authentication refusals on this route are.
+        if let Some(route) = route_config.as_deref() {
+            if let Some(refusal) =
+                self.mcp_grant_refusal(route, ctx, &envelope.method, &envelope.target)
+            {
+                ctx.mcp_audit = audit_call(
+                    self,
+                    ctx,
+                    crate::agentic::audit::Decision::InsufficientScope,
+                    Some(&refusal.reason),
+                );
+                let doc = gateway::error_response(&id, -32001, &refusal.reason);
+                let error = handlers::ProxyError {
+                    status: 403,
+                    message: None,
+                    default_body: Bytes::from(doc.to_string()),
+                    default_content_type: "application/json",
+                    headers: vec![("WWW-Authenticate", refusal.challenge)],
+                };
+                self.write_proxy_error(session, ctx, error).await?;
+                return Ok(true);
+            }
+        }
+
         let mut sessions = mux.sessions(client_sid.as_deref());
 
         match crate::agentic::multiplex::ClientMessage::of(&envelope) {
@@ -5746,6 +5788,14 @@ impl ZentinelProxy {
                 mcp.allowed_tools.iter().cloned().collect();
             let denied: std::collections::HashSet<String> =
                 mcp.denied_tools.iter().cloned().collect();
+            // On a route with grants, cut down further to what the caller may
+            // use.
+            let granted = (!mcp.grants.is_empty()).then(|| {
+                crate::agentic::grants::Granted::for_caller(
+                    &mcp.grants,
+                    ctx.mcp_identity.as_deref(),
+                )
+            });
             self.mcp_merged_listing(
                 &mux,
                 &method,
@@ -5754,6 +5804,7 @@ impl ZentinelProxy {
                 &mut sessions,
                 &allowed,
                 &denied,
+                granted.as_ref(),
                 ctx,
             )
             .await
@@ -5980,6 +6031,7 @@ impl ZentinelProxy {
         sessions: &mut std::collections::BTreeMap<String, crate::agentic::gateway::UpstreamState>,
         allowed: &std::collections::HashSet<String>,
         denied: &std::collections::HashSet<String>,
+        granted: Option<&crate::agentic::grants::Granted>,
         ctx: &RequestContext,
     ) -> serde_json::Value {
         use crate::agentic::{gateway, multiplex};
@@ -6046,7 +6098,13 @@ impl ZentinelProxy {
         // the names the client actually sees. Advertising a tool this route
         // would refuse a call to is the defect #457 fixed for a single
         // upstream; it must not come back on the multiplexed path.
-        let hidden = multiplex::filter_merged(&mut merged, allowed, denied);
+        let mut hidden = multiplex::filter_merged(&mut merged, allowed, denied);
+        if let Some(granted) = granted {
+            let call = crate::agentic::grants::call_method(method);
+            hidden += multiplex::filter_merged_with(&mut merged, &|name| {
+                granted.permits(call, Some(name))
+            });
+        }
         if hidden > 0 {
             debug!(
                 correlation_id = %ctx.trace_id,
@@ -6264,7 +6322,8 @@ impl ZentinelProxy {
             _ => return Ok(()),
         };
 
-        let Some(plan) = listing::Plan::for_method(mcp, &method, framing) else {
+        let caller = ctx.mcp_identity.as_deref();
+        let Some(plan) = listing::Plan::for_method(mcp, caller, &method, framing) else {
             return Ok(());
         };
 
@@ -6356,13 +6415,7 @@ impl ZentinelProxy {
         // Safe: the plan is present, checked at the top.
         let plan = ctx.mcp_listing.as_ref().expect("plan present").clone();
 
-        match listing::filter(
-            &ready,
-            plan.framing,
-            plan.field,
-            &plan.allowed,
-            &plan.denied,
-        ) {
+        match plan.filter(&ready) {
             Filtered::Unchanged => *body = Some(Bytes::from(ready)),
             Filtered::Rewritten {
                 body: filtered,
@@ -6657,6 +6710,24 @@ impl ZentinelProxy {
                     a2a_method = ?a2a_method,
                     "Agentic request permitted"
                 );
+
+                // Within the route's policy; now within the caller's grants.
+                if let Some(refusal) = self.mcp_grant_refusal(&route, ctx, &mcp_method, &mcp_target)
+                {
+                    let body = (!ctx.agentic_body_oversize).then_some(&ctx.agentic_body[..]);
+                    ctx.mcp_audit = self.mcp_call_audit(
+                        ctx,
+                        client_session(session).as_deref(),
+                        mcp_method.as_deref(),
+                        mcp_target.as_deref(),
+                        body,
+                        crate::agentic::audit::Decision::InsufficientScope,
+                        Some(&refusal.reason),
+                    );
+                    ctx.mcp_scope_challenge = Some((403, refusal.challenge));
+                    return Err(Error::explain(ErrorType::HTTPStatus(403), refusal.reason));
+                }
+
                 self.record_mcp_call(&route, ctx, &mcp_method, &mcp_target, "allowed");
                 if mcp_method.is_some() {
                     let body = (!ctx.agentic_body_oversize).then_some(&ctx.agentic_body[..]);
@@ -6782,6 +6853,62 @@ impl ZentinelProxy {
         }
 
         Ok(())
+    }
+
+    /// Check an MCP request the route's policy allowed against the caller's
+    /// grants, on a route with `grant` entries.
+    ///
+    /// Returns `None` when the grants cover it (or the route has none). A
+    /// refusal is logged and counted here: `insufficient_scope` in
+    /// `zentinel_mcp_auth_decisions_total` and `zentinel_mcp_calls_total`.
+    fn mcp_grant_refusal(
+        &self,
+        route: &zentinel_config::RouteConfig,
+        ctx: &RequestContext,
+        method: &Option<String>,
+        target: &Option<String>,
+    ) -> Option<McpGrantRefusal> {
+        use crate::agentic::grants;
+
+        let mcp = route.mcp.as_ref()?;
+        if mcp.grants.is_empty() {
+            return None;
+        }
+        let auth = mcp.authorization.as_ref()?;
+        let caller = ctx.mcp_identity.as_deref();
+        if grants::Granted::for_caller(&mcp.grants, caller)
+            .permits(method.as_deref(), target.as_deref())
+        {
+            return None;
+        }
+        // `permits` lets every request without a method through.
+        let method_name = method.as_deref().unwrap_or_default();
+        let scopes = grants::challenge_scopes(&mcp.grants, caller, method_name, target.as_deref());
+        let route_id = ctx.route_id.as_deref().unwrap_or("unknown");
+        warn!(
+            correlation_id = %ctx.trace_id,
+            route_id = route_id,
+            mcp_method = method_name,
+            mcp_target = target.as_deref().unwrap_or(""),
+            sub = caller.and_then(|c| c.subject.as_deref()).unwrap_or(""),
+            client_id = caller.and_then(|c| c.client_id.as_deref()).unwrap_or(""),
+            scopes_that_would_allow = %scopes.join(" "),
+            "MCP request outside the caller's grants"
+        );
+        self.metrics
+            .record_mcp_auth_decision(route_id, "insufficient_scope");
+        self.metrics.record_blocked_request("mcp_scope");
+        self.record_mcp_call(route, ctx, method, target, "insufficient_scope");
+        let reason = match target.as_deref() {
+            Some(target) => {
+                format!("insufficient scope: {target:?} is not granted for {method_name}")
+            }
+            None => format!("insufficient scope: method {method_name:?} is not granted"),
+        };
+        Some(McpGrantRefusal {
+            challenge: crate::agentic::oauth::insufficient_scope_challenge(auth, &scopes),
+            reason,
+        })
     }
 
     /// Count one A2A call, bounding the client-supplied method first.
