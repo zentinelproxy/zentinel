@@ -19,10 +19,7 @@ const DEFAULT_MAX_AGE_SECS: u64 = 3600;
 pub struct FileCache {
     entries: DashMap<PathBuf, CachedFile>,
     max_size: usize,
-    // TODO(#883): never read. Eviction uses `CachedFile::is_fresh`, which checks
-    // the hard-coded `DEFAULT_MAX_AGE_SECS`, so `new(_, max_age_secs)` ignores
-    // its argument (only `with_defaults()` is used today).
-    #[allow(dead_code)]
+    /// How long an entry stays fresh after it was cached
     max_age: Duration,
 }
 
@@ -117,10 +114,15 @@ impl FileCache {
         );
     }
 
+    /// Check whether a cached entry is still fresh under this cache's max age
+    pub fn is_fresh(&self, file: &CachedFile) -> bool {
+        file.is_fresh(self.max_age)
+    }
+
     /// Remove stale entries from the cache
     fn evict_stale(&self) {
         let before = self.entries.len();
-        self.entries.retain(|_, v| v.is_fresh());
+        self.entries.retain(|_, v| v.is_fresh(self.max_age));
         let evicted = before - self.entries.len();
         if evicted > 0 {
             trace!(
@@ -193,9 +195,9 @@ impl FileCache {
 }
 
 impl CachedFile {
-    /// Check if the cached entry is still fresh
-    pub fn is_fresh(&self) -> bool {
-        self.cached_at.elapsed() < Duration::from_secs(DEFAULT_MAX_AGE_SECS)
+    /// Check if the cached entry is younger than `max_age`
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        self.cached_at.elapsed() < max_age
     }
 }
 
@@ -255,6 +257,42 @@ mod tests {
             retrieved.unwrap().content,
             Bytes::from_static(b"Hello, World!")
         );
+    }
+
+    fn cached_at(cached_at: Instant) -> CachedFile {
+        CachedFile {
+            content: Bytes::from_static(b"test"),
+            gzip_content: None,
+            brotli_content: None,
+            content_type: "text/plain".to_string(),
+            etag: "etag".to_string(),
+            last_modified: SystemTime::now(),
+            cached_at,
+            size: 4,
+        }
+    }
+
+    #[test]
+    fn freshness_uses_the_cache_max_age() {
+        let cache = FileCache::new(1024 * 1024, 2);
+        let now = Instant::now();
+        let aged = |secs| {
+            cached_at(
+                now.checked_sub(Duration::from_secs(secs))
+                    .expect("monotonic clock too close to its origin"),
+            )
+        };
+
+        // Fresh under a 2s max age, although the default is an hour
+        assert!(cache.is_fresh(&aged(0)));
+        // Stale under a 2s max age, although it would be fresh by the default
+        assert!(!cache.is_fresh(&aged(5)));
+
+        // Eviction on insert applies the same max age
+        cache.insert(PathBuf::from("/stale.txt"), aged(5));
+        cache.insert(PathBuf::from("/fresh.txt"), aged(0));
+        assert!(cache.get(std::path::Path::new("/stale.txt")).is_none());
+        assert!(cache.get(std::path::Path::new("/fresh.txt")).is_some());
     }
 
     #[test]

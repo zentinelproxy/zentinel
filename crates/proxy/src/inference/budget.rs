@@ -143,16 +143,9 @@ impl TokenBudgetTracker {
     ///
     /// This does NOT consume tokens - call `record()` after the request completes.
     pub fn check(&self, tenant: &str, estimated_tokens: u64) -> BudgetCheckResult {
-        let state = self.get_or_create_tenant(tenant);
+        let state = self.current_period_state(tenant);
         let period_secs = self.config.period.as_secs();
-
-        // Check if period has expired
         let elapsed = state.elapsed();
-        if elapsed.as_secs() >= period_secs {
-            drop(state);
-            self.reset_period(tenant);
-            return self.check(tenant, estimated_tokens);
-        }
 
         let current_used = state.tokens_used();
         let would_use = current_used + estimated_tokens;
@@ -219,16 +212,7 @@ impl TokenBudgetTracker {
     ///
     /// Returns any budget alerts that should be fired.
     pub fn record(&self, tenant: &str, actual_tokens: u64) -> Vec<BudgetAlert> {
-        let state = self.get_or_create_tenant(tenant);
-        let period_secs = self.config.period.as_secs();
-
-        // Check if period has expired
-        let elapsed = state.elapsed();
-        if elapsed.as_secs() >= period_secs {
-            drop(state);
-            self.reset_period(tenant);
-            return self.record(tenant, actual_tokens);
-        }
+        let state = self.current_period_state(tenant);
 
         // Add tokens
         state.add_tokens(actual_tokens);
@@ -277,13 +261,8 @@ impl TokenBudgetTracker {
 
     /// Get the current budget status for a tenant.
     pub fn status(&self, tenant: &str) -> TenantBudgetStatus {
-        let state = self.get_or_create_tenant(tenant);
+        let state = self.current_period_state(tenant);
         let period_secs = self.config.period.as_secs();
-        // TODO(#883): `elapsed` is never used. Unlike `check()`, `status()` does not
-        // roll the period over, so a tenant whose period has expired still reports
-        // the old usage (and `exhausted`) until the next `check()`.
-        #[allow(unused_variables)]
-        let elapsed = state.elapsed();
 
         let tokens_used = state.tokens_used();
         let tokens_remaining = self.config.limit.saturating_sub(tokens_used);
@@ -349,6 +328,26 @@ impl TokenBudgetTracker {
     /// Check if enforcement is enabled.
     pub fn is_enforced(&self) -> bool {
         self.config.enforce
+    }
+
+    /// Get the tenant's state, first starting a new period if the current one
+    /// has ended.
+    ///
+    /// `check()`, `record()` and `status()` all read the state through this,
+    /// so none of them sees the usage of a period that is already over.
+    fn current_period_state(
+        &self,
+        tenant: &str,
+    ) -> dashmap::mapref::one::Ref<'_, String, TenantBudgetState> {
+        let state = self.get_or_create_tenant(tenant);
+        if state.elapsed().as_secs() < self.config.period.as_secs() {
+            return state;
+        }
+
+        // `reset_period` takes the entry mutably, so release the shared guard.
+        drop(state);
+        self.reset_period(tenant);
+        self.get_or_create_tenant(tenant)
     }
 
     fn get_or_create_tenant(
@@ -525,6 +524,36 @@ mod tests {
         assert_eq!(status.tokens_remaining, 600);
         assert!((status.usage_percent - 40.0).abs() < 0.001);
         assert!(!status.exhausted);
+    }
+
+    /// Move the tenant's period start back by `secs`, as if that much time
+    /// had passed.
+    fn age_period(tracker: &TokenBudgetTracker, tenant: &str, secs: u64) {
+        let mut state = tracker.tenants.get_mut(tenant).unwrap();
+        state.period_start = state
+            .period_start
+            .checked_sub(Duration::from_secs(secs))
+            .expect("monotonic clock too close to its origin");
+        state.period_start_unix -= secs;
+    }
+
+    #[test]
+    fn status_after_period_end_shows_new_period() {
+        let tracker = TokenBudgetTracker::new(test_config(), "test-route");
+
+        tracker.record("tenant-1", 1000);
+        let before = tracker.status("tenant-1");
+        assert!(before.exhausted);
+
+        // The 60s period ends without any further check() or record().
+        age_period(&tracker, "tenant-1", 61);
+
+        let after = tracker.status("tenant-1");
+        assert_eq!(after.tokens_used, 0);
+        assert_eq!(after.tokens_remaining, 1000);
+        assert!(!after.exhausted);
+        assert!(after.period_start >= before.period_start);
+        assert_eq!(after.period_end, after.period_start + 60);
     }
 
     #[test]

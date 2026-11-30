@@ -42,6 +42,7 @@ use super::model_routing_metrics::get_model_routing_metrics;
 use super::ZentinelProxy;
 use zentinel_common::observability::RequestMetrics;
 use zentinel_common::types::is_idempotent_method;
+use zentinel_common::ScopedMetrics;
 
 /// How much of an inference response that is not streamed is kept to read
 /// the provider's `usage` from. A larger body is not read for it.
@@ -217,15 +218,10 @@ impl ZentinelProxy {
     /// routes of a namespace without a listener of its own are served on the
     /// global listeners, and a namespace listener serves its services' routes.
     fn set_route_scope(&self, ctx: &mut RequestContext) {
-        let Some(route_id) = ctx.route_id.as_deref() else {
-            return;
-        };
-        let config = ctx
-            .config
-            .get_or_insert_with(|| self.config_manager.current());
-        let scope = config.route_scope(route_id);
-        ctx.namespace = scope.namespace().map(str::to_string);
-        ctx.service = scope.service().map(str::to_string);
+        if ctx.route_id.is_some() && ctx.config.is_none() {
+            ctx.config = Some(self.config_manager.current());
+        }
+        apply_route_scope(ctx);
     }
 
     /// Route matcher for the listener a request arrived on.
@@ -2835,6 +2831,7 @@ impl ProxyHttp for ZentinelProxy {
             status,
             duration,
         );
+        record_scoped_request(&self.scoped_metrics, ctx, status, duration);
 
         // Record OpenTelemetry span status
         if let Some(ref mut span) = ctx.otel_span {
@@ -9126,6 +9123,160 @@ impl ZentinelProxy {
 /// proxy logs the request with.
 fn set_correlation_header(req_header: &mut pingora::http::RequestHeader, trace_id: &str) {
     req_header.insert_header("X-Correlation-Id", trace_id).ok();
+}
+
+/// Set `ctx.namespace` and `ctx.service` to the scope of the route the
+/// request matched, from `ctx.config` (the lowered configuration). A global
+/// route, or a request without a route or a configuration, leaves both unset.
+fn apply_route_scope(ctx: &mut RequestContext) {
+    let (Some(route_id), Some(config)) = (ctx.route_id.as_deref(), ctx.config.as_ref()) else {
+        return;
+    };
+    let scope = config.route_scope(route_id);
+    ctx.namespace = scope.namespace().map(str::to_string);
+    ctx.service = scope.service().map(str::to_string);
+}
+
+/// Record a completed request in the namespace- and service-labelled request
+/// metrics, next to its [`RequestMetrics::record_request`] counterpart.
+///
+/// The `namespace` and `service` labels come from the route's scope in the
+/// configuration (see [`apply_route_scope`]), never from the request, so they
+/// add no more series than the configuration has scopes. A global route is
+/// recorded with both labels empty.
+fn record_scoped_request(
+    scoped: &ScopedMetrics,
+    ctx: &RequestContext,
+    status: u16,
+    duration: Duration,
+) {
+    scoped.record_request(
+        ctx.route_id.as_deref().unwrap_or("unknown"),
+        &ctx.method,
+        status,
+        duration,
+        &ctx.scope(),
+    );
+}
+
+#[cfg(test)]
+mod scoped_request_metrics_tests {
+    use super::{apply_route_scope, record_scoped_request, RequestContext};
+    use prometheus::proto::MetricFamily;
+    use prometheus::Registry;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use zentinel_common::ScopedMetrics;
+
+    const KDL: &str = r#"
+        schema-version "1.0"
+        system { worker-threads 1 }
+        listeners {
+            listener "public" { address "127.0.0.1:19490"; }
+        }
+        upstreams {
+            upstream "shared" { target "127.0.0.1:3000"; }
+        }
+        routes {
+            route "global" {
+                matches { path-prefix "/global"; }
+                upstream "shared"
+            }
+        }
+        namespace "api" {
+            routes {
+                route "main" {
+                    matches { path-prefix "/api/"; }
+                    upstream "shared"
+                }
+            }
+            service "users" {
+                routes {
+                    route "list" {
+                        matches { path-prefix "/users/"; }
+                        upstream "shared"
+                    }
+                }
+            }
+        }
+    "#;
+
+    /// A context for a request matched to `route_id`, with the scope resolved
+    /// as `set_route_scope` resolves it.
+    fn ctx_for(route_id: &str) -> RequestContext {
+        let config = zentinel_config::Config::from_kdl(KDL)
+            .expect("config parses")
+            .lower_scopes();
+        let mut ctx = RequestContext::new();
+        ctx.route_id = Some(route_id.to_string());
+        ctx.method = "GET".to_string();
+        ctx.config = Some(Arc::new(config));
+        apply_route_scope(&mut ctx);
+        ctx
+    }
+
+    /// The `(namespace, service)` labels and sample count of each series in
+    /// `family` for `route`.
+    fn samples(families: &[MetricFamily], family: &str, route: &str) -> Vec<(String, String, u64)> {
+        let family = families
+            .iter()
+            .find(|f| f.name() == family)
+            .unwrap_or_else(|| panic!("{family} has no samples"));
+        family
+            .get_metric()
+            .iter()
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "route" && l.value() == route)
+            })
+            .map(|m| {
+                let label = |name: &str| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value().to_string())
+                        .unwrap_or_default()
+                };
+                let count = if family.name().ends_with("_seconds") {
+                    m.get_histogram().get_sample_count()
+                } else {
+                    m.get_counter().value() as u64
+                };
+                (label("namespace"), label("service"), count)
+            })
+            .collect()
+    }
+
+    /// #891: the scoped families were registered and exported but never
+    /// recorded to, so they stayed empty.
+    #[test]
+    fn a_request_on_a_namespaced_route_is_recorded_with_its_scope() {
+        let registry = Registry::new();
+        let scoped = ScopedMetrics::new_with_registry(&registry).expect("scoped metrics register");
+
+        for (route, namespace, service) in [
+            ("api:main", "api", ""),
+            ("api:users:list", "api", "users"),
+            ("global", "", ""),
+        ] {
+            let ctx = ctx_for(route);
+            record_scoped_request(&scoped, &ctx, 200, Duration::from_millis(5));
+
+            let families = registry.gather();
+            let expected = vec![(namespace.to_string(), service.to_string(), 1)];
+            for family in [
+                "zentinel_scoped_requests_total",
+                "zentinel_scoped_request_duration_seconds",
+            ] {
+                assert_eq!(
+                    samples(&families, family, route),
+                    expected,
+                    "{family}, route {route}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

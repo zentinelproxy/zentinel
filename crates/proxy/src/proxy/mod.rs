@@ -93,9 +93,6 @@ pub struct ZentinelProxy {
     /// Metrics collector
     pub(super) metrics: Arc<zentinel_common::observability::RequestMetrics>,
     /// Scoped metrics collector (with namespace/service labels)
-    // TODO(#883): created (which registers its metric families) but never
-    // recorded to, so the namespace/service-labelled request metrics stay empty.
-    #[allow(dead_code)]
     pub(super) scoped_metrics: Arc<ScopedMetrics>,
     /// Application state
     pub(super) app_state: Arc<AppState>,
