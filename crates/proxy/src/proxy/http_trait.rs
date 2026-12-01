@@ -897,7 +897,7 @@ impl ProxyHttp for ZentinelProxy {
                             "No healthy target for a multiplexed MCP upstream"
                         );
                         return Err(Error::explain(
-                            ErrorType::HTTPStatus(502),
+                            selection_error_type(Some(&e), ErrorType::HTTPStatus(502)),
                             "MCP upstream has no healthy target",
                         ));
                     }
@@ -1596,18 +1596,8 @@ impl ProxyHttp for ZentinelProxy {
                 record_fallback_exhausted(ctx);
             }
 
-            // Every target out of rotation (e.g. all failing their health check)
-            // is "no healthy upstream": 503, as documented, not a 500.
-            let error_type = if matches!(
-                last_error,
-                Some(zentinel_common::errors::ZentinelError::NoHealthyUpstream)
-            ) {
-                ErrorType::HTTPStatus(503)
-            } else {
-                ErrorType::InternalError
-            };
             return Err(Error::explain(
-                error_type,
+                selection_error_type(last_error.as_ref(), ErrorType::InternalError),
                 format!("All upstream attempts failed: {:?}", last_error),
             ));
         }
@@ -5667,6 +5657,25 @@ fn body_too_large() -> Box<Error> {
         "Request body exceeds the configured limit",
     )
     .into_down()
+}
+
+/// The error type for a request whose upstream target could not be selected.
+///
+/// No target to select (each out of rotation, e.g. failing its health check,
+/// or held open by its circuit breaker) is "no healthy upstream": 503 Service
+/// Unavailable, as documented, so the client knows to try again later. It
+/// used to reach the client as a 500 when the last target tried had its
+/// breaker open. Any other selection failure is `otherwise`.
+fn selection_error_type(
+    error: Option<&zentinel_common::errors::ZentinelError>,
+    otherwise: ErrorType,
+) -> ErrorType {
+    match error {
+        Some(zentinel_common::errors::ZentinelError::NoHealthyUpstream) => {
+            ErrorType::HTTPStatus(503)
+        }
+        _ => otherwise,
+    }
 }
 
 /// The error for a request over `max-header-count` or `max-header-size`: 431
@@ -10343,6 +10352,42 @@ mod proxy_error_body_tests {
     #[test]
     fn a_status_without_a_canonical_reason_is_not_called_a_server_error() {
         assert_eq!(error_field(599), "599 Error");
+    }
+}
+
+#[cfg(test)]
+mod selection_error_type_tests {
+    use super::*;
+    use zentinel_common::errors::ZentinelError;
+
+    #[test]
+    fn no_selectable_target_is_503() {
+        let error = ZentinelError::NoHealthyUpstream;
+        assert_eq!(
+            selection_error_type(Some(&error), ErrorType::InternalError),
+            ErrorType::HTTPStatus(503)
+        );
+        assert_eq!(
+            selection_error_type(Some(&error), ErrorType::HTTPStatus(502)),
+            ErrorType::HTTPStatus(503)
+        );
+    }
+
+    #[test]
+    fn any_other_selection_failure_keeps_its_status() {
+        let error = ZentinelError::upstream("u", "Failed to select upstream after max attempts");
+        assert_eq!(
+            selection_error_type(Some(&error), ErrorType::InternalError),
+            ErrorType::InternalError
+        );
+        assert_eq!(
+            selection_error_type(Some(&error), ErrorType::HTTPStatus(502)),
+            ErrorType::HTTPStatus(502)
+        );
+        assert_eq!(
+            selection_error_type(None, ErrorType::InternalError),
+            ErrorType::InternalError
+        );
     }
 }
 

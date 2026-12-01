@@ -130,6 +130,15 @@ for details.
   numeric form. A flow control action other than pause or resume (a capacity
   update) no longer counts as a resume, and an agent's resume does not undo a
   drain the proxy asked for.
+- **An upstream whose targets all have their circuit breaker open answers
+  503, not 500.** When no target could be selected because the last one tried
+  was held open by its breaker, peer selection ended with a generic upstream
+  error and a route without a fallback answered `500 Internal Server Error`.
+  It is now "no healthy upstream", answered `503 Service Unavailable` in the
+  proxy's usual error format (or the route's error page for 503), like an
+  upstream whose targets all fail their health check. A multiplexed MCP tool
+  call whose upstream has no target to select also answers 503 instead of
+  502. Fallback on `on-health-failure` is unchanged.
 
 ### Changed
 - An MCP route's `session-key` is shown as `***` in the configuration's `Debug` and serialized output (for example the simulator's effective configuration).
