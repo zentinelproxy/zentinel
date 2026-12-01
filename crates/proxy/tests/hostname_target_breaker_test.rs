@@ -265,9 +265,10 @@ fn assert_breaker_opens(failure: Failure, method: &str, target: impl Fn(u16) -> 
     let received = backend.received();
     for n in 1..=REQUESTS_AFTER_OPEN {
         let (status, body) = proxy.request(method);
-        // What reached the backend is checked below; `0` is a reset.
+        // What reached the backend is checked below. No target is left to
+        // select: 503.
         assert!(
-            (status == 0 || status >= 500) && body != BACKEND_FAILURE_BODY,
+            status == 503 && body != BACKEND_FAILURE_BODY,
             "request {n} after the breaker opened was not refused by the proxy: \
              {status} {body:?}"
         );
