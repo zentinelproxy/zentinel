@@ -843,8 +843,9 @@ fn on_health_failure_false_keeps_a_primary_with_its_breaker_open() {
     assert_eq!(answer.status, 200, "log:\n{}", proxy.log());
     proxy.wait_for_log("Circuit breaker opened");
 
+    // No target to select and no fallback to take: 503.
     let answer = send(proxy.port, "GET", b"");
-    assert!(answer.status >= 500, "{answer:?}; log:\n{}", proxy.log());
+    assert_eq!(answer.status, 503, "{answer:?}; log:\n{}", proxy.log());
     assert_eq!(answer.header("x-fallback-used"), None);
     assert_eq!((primary.received(), standby.received()), (1, 1));
 }

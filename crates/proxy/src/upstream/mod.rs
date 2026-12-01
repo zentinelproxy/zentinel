@@ -1701,7 +1701,10 @@ impl UpstreamPool {
 
         let mut attempts = 0;
         let max_attempts = self.targets.len() * 2;
-        let mut no_healthy_target = false;
+        // Whether the last attempt found no target it could send the request
+        // to: none in rotation, or the one selected held open by its circuit
+        // breaker. Any other failure stays a generic upstream error.
+        let mut no_selectable_target = false;
 
         while attempts < max_attempts {
             attempts += 1;
@@ -1716,7 +1719,7 @@ impl UpstreamPool {
             let selection = match self.load_balancer.select(context).await {
                 Ok(s) => s,
                 Err(e) => {
-                    no_healthy_target = matches!(e, ZentinelError::NoHealthyUpstream);
+                    no_selectable_target = matches!(e, ZentinelError::NoHealthyUpstream);
                     warn!(
                         upstream_id = %self.id,
                         attempt = attempts,
@@ -1726,8 +1729,6 @@ impl UpstreamPool {
                     continue;
                 }
             };
-            no_healthy_target = false;
-
             trace!(
                 upstream_id = %self.id,
                 target = %selection.address,
@@ -1761,6 +1762,7 @@ impl UpstreamPool {
                         self.stats
                             .circuit_breaker_trips
                             .fetch_add(1, Ordering::Relaxed);
+                        no_selectable_target = true;
                         continue;
                     }
                     Some(Admission::Trial(slot)) => Some(TrialTicket {
@@ -1807,9 +1809,10 @@ impl UpstreamPool {
             max_attempts = max_attempts,
             "Failed to select upstream after max attempts"
         );
-        if no_healthy_target {
+        if no_selectable_target {
             // Every target is out of rotation (e.g. all failing their health
-            // check): 503, as documented, rather than a generic upstream error.
+            // check) or held open by its circuit breaker: 503, as documented,
+            // rather than a generic upstream error (a 500).
             return Err(ZentinelError::NoHealthyUpstream);
         }
         Err(ZentinelError::upstream(
@@ -2693,6 +2696,28 @@ mod reported_target_tests {
 
         assert_eq!(pool.load_balancer.healthy_targets().await, vec![name]);
         assert!(pool.has_healthy_targets().await);
+    }
+
+    /// Every target held open by its circuit breaker leaves nothing to select:
+    /// that is "no healthy upstream" (answered 503), not a generic upstream
+    /// error (answered 500).
+    #[tokio::test]
+    async fn every_breaker_open_is_no_healthy_upstream() {
+        let targets = ["127.0.0.1:19545", "127.0.0.1:19546"];
+        let pool = pool(&targets, 1).await;
+        for target in targets {
+            pool.report_result(target, false).await;
+            assert_eq!(
+                pool.circuit_breaker_state(target).await,
+                Some(CircuitBreakerState::Open)
+            );
+        }
+
+        match pool.select_peer_with_metadata(None).await {
+            Err(ZentinelError::NoHealthyUpstream) => {}
+            Err(other) => panic!("expected NoHealthyUpstream, got {other:?}"),
+            Ok((peer, ..)) => panic!("selected {} past an open breaker", peer.address()),
+        }
     }
 
     /// One name, several addresses, one breaker: the failures of the name's
