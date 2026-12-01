@@ -479,6 +479,14 @@ struct PooledConnection {
     concurrency_limiter: Semaphore,
     /// Cached health state - updated by background maintenance, read in hot path
     healthy_cached: AtomicBool,
+    /// Whether the connection itself still works: it is connected and has
+    /// not failed repeatedly. Updated by maintenance with `healthy_cached`.
+    ///
+    /// A connection can work and still not be selected, because its agent
+    /// asked for a pause or reported itself unhealthy. Such a connection is
+    /// kept, not replaced, so that the agent's resume or recovery on it
+    /// brings it back (#904).
+    live_cached: AtomicBool,
 }
 
 impl PooledConnection {
@@ -493,6 +501,7 @@ impl PooledConnection {
             consecutive_errors: AtomicU64::new(0),
             concurrency_limiter: Semaphore::new(max_concurrent),
             healthy_cached: AtomicBool::new(true), // Assume healthy until proven otherwise
+            live_cached: AtomicBool::new(true),
         }
     }
 
@@ -517,13 +526,25 @@ impl PooledConnection {
         self.healthy_cached.load(Ordering::Acquire)
     }
 
+    /// Whether the connection itself still works, as maintenance last found.
+    #[inline]
+    fn is_live_cached(&self) -> bool {
+        self.live_cached.load(Ordering::Acquire)
+    }
+
     /// Full health check with I/O - only called by maintenance task.
+    ///
+    /// Updates both cached states: `live` (the connection works) and
+    /// `healthy` (it works and the agent takes requests on it). Returns the
+    /// latter.
     async fn check_and_update_health(&self) -> bool {
         let connected = self.client.is_connected().await;
         let low_errors = self.consecutive_errors.load(Ordering::Relaxed) < 3;
         let can_accept = self.client.can_accept_requests().await;
 
-        let healthy = connected && low_errors && can_accept;
+        let live = connected && low_errors;
+        let healthy = live && can_accept;
+        self.live_cached.store(live, Ordering::Release);
         self.healthy_cached.store(healthy, Ordering::Release);
         healthy
     }
@@ -2122,11 +2143,15 @@ impl AgentPool {
                 // Check connection health (this does I/O)
                 let connections = entry.connections.read().await;
                 let mut healthy_count = 0;
+                let mut live_count = 0;
 
                 for conn in connections.iter() {
                     // Full health check with I/O, updates cached state
                     if conn.check_and_update_health().await {
                         healthy_count += 1;
+                    }
+                    if conn.is_live_cached() {
+                        live_count += 1;
                     }
                 }
 
@@ -2141,8 +2166,12 @@ impl AgentPool {
                     info!(agent_id = %agent_id, "Agent recovered");
                 }
 
-                // Try to reconnect failed connections
-                if healthy_count < self.config.connections_per_agent
+                // Try to reconnect failed connections. A connection whose
+                // agent paused it or reported itself unhealthy still works,
+                // and is not failed: replacing it would open a fresh
+                // connection the agent has said nothing about, and route
+                // requests around the agent's own signal (#904).
+                if live_count < self.config.connections_per_agent
                     && entry.should_reconnect(self.config.reconnect_interval)
                 {
                     drop(connections); // Release read lock before reconnect
@@ -2354,11 +2383,12 @@ impl AgentPool {
                 }
 
                 let mut connections = entry.connections.write().await;
-                // Replace connections that maintenance found unhealthy rather
+                // Replace connections that maintenance found broken rather
                 // than keep them next to the new one: a connection whose agent
                 // went away stays dead, and keeping it would grow the list on
-                // every restart of the agent.
-                connections.retain(|c| c.is_healthy_cached());
+                // every restart of the agent. A paused or unhealthy-reported
+                // connection still works and is kept for its agent to resume.
+                connections.retain(|c| c.is_live_cached());
                 connections.push(Arc::new(conn));
                 entry.reconnect_attempts.store(0, Ordering::Relaxed);
                 entry.healthy.store(true, Ordering::Release);
@@ -2770,5 +2800,163 @@ mod tests {
             fresh.should_reconnect(Duration::from_secs(1)),
             "an agent that has never been tried is tried"
         );
+    }
+
+    /// #904: the pool follows what the agent reports about itself. A paused
+    /// or unhealthy agent is not sent requests -- the call fails, or skips
+    /// the agent, as the flow control mode says -- its connection is kept
+    /// rather than replaced, and the agent's resume or recovery on that
+    /// connection brings it back.
+    mod agent_reported_state {
+        use super::*;
+        use crate::v2::uds::test_agent::{eventually, ControlAgent};
+        use crate::v2::uds::MessageType;
+        use crate::v2::{FlowControlSignal, HealthStatus};
+        use crate::{RequestHeadersEvent, RequestMetadata};
+        use std::collections::HashMap;
+
+        fn request_headers(correlation_id: &str) -> RequestHeadersEvent {
+            RequestHeadersEvent {
+                metadata: RequestMetadata {
+                    correlation_id: correlation_id.to_string(),
+                    request_id: "req-1".to_string(),
+                    client_ip: "127.0.0.1".to_string(),
+                    client_port: 40000,
+                    server_name: None,
+                    protocol: "HTTP/1.1".to_string(),
+                    tls_version: None,
+                    tls_cipher: None,
+                    route_id: None,
+                    upstream_id: None,
+                    timestamp: "2026-01-01T00:00:00Z".to_string(),
+                    traceparent: None,
+                },
+                method: "GET".to_string(),
+                uri: "/".to_string(),
+                headers: HashMap::new(),
+            }
+        }
+
+        async fn pool_with_agent(
+            agent: &ControlAgent,
+            flow_control_mode: FlowControlMode,
+        ) -> Arc<AgentPool> {
+            let pool = Arc::new(AgentPool::with_config(AgentPoolConfig {
+                connections_per_agent: 1,
+                health_check_interval: Duration::from_millis(20),
+                reconnect_interval: Duration::from_millis(1),
+                flow_control_mode,
+                ..Default::default()
+            }));
+            pool.add_agent("control-agent", format!("unix:{}", agent.socket_path))
+                .await
+                .unwrap();
+            let maintenance = Arc::clone(&pool);
+            tokio::spawn(async move { maintenance.run_maintenance().await });
+            pool
+        }
+
+        async fn the_connection(pool: &AgentPool) -> Arc<PooledConnection> {
+            let entry = pool.agents.get("control-agent").unwrap().clone();
+            let connections = entry.connections.read().await;
+            assert_eq!(connections.len(), 1, "one connection, not replaced");
+            Arc::clone(&connections[0])
+        }
+
+        #[tokio::test]
+        async fn a_paused_agent_is_skipped_kept_and_restored_by_its_resume() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, FlowControlMode::FailClosed).await;
+            let connection = the_connection(&pool).await;
+            pool.send_request_headers("control-agent", "cid-1", &request_headers("cid-1"))
+                .await
+                .expect("an agent that has not paused is called");
+
+            agent.send(MessageType::FlowControl, &FlowControlSignal::pause_all());
+            eventually("the pool takes the agent out of selection", || async {
+                !pool.is_agent_healthy("control-agent")
+            })
+            .await;
+            assert!(matches!(
+                pool.send_request_headers("control-agent", "cid-2", &request_headers("cid-2"))
+                    .await,
+                Err(AgentProtocolError::ConnectionFailed(_))
+                    | Err(AgentProtocolError::FlowControlPaused { .. })
+            ));
+            // Several maintenance rounds, each of which may reconnect.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                Arc::ptr_eq(&connection, &the_connection(&pool).await),
+                "the paused connection is kept, so its resume can reach the pool"
+            );
+
+            agent.send(MessageType::FlowControl, &FlowControlSignal::resume_all());
+            eventually("the pool takes the agent back", || async {
+                pool.is_agent_healthy("control-agent")
+            })
+            .await;
+            pool.send_request_headers("control-agent", "cid-3", &request_headers("cid-3"))
+                .await
+                .expect("a resumed agent is called again");
+            assert!(Arc::ptr_eq(&connection, &the_connection(&pool).await));
+        }
+
+        #[tokio::test]
+        async fn a_paused_connection_fails_closed_before_maintenance_notices() {
+            let agent = ControlAgent::start().await;
+            let pool = Arc::new(AgentPool::with_config(AgentPoolConfig {
+                connections_per_agent: 1,
+                health_check_interval: Duration::from_secs(3600),
+                ..Default::default()
+            }));
+            pool.add_agent("control-agent", format!("unix:{}", agent.socket_path))
+                .await
+                .unwrap();
+            let connection = the_connection(&pool).await;
+
+            agent.send(MessageType::FlowControl, &FlowControlSignal::pause_all());
+            eventually("the connection sees the pause", || async {
+                !connection.client.can_accept_requests().await
+            })
+            .await;
+            assert!(matches!(
+                pool.send_request_headers("control-agent", "cid-1", &request_headers("cid-1"))
+                    .await,
+                Err(AgentProtocolError::FlowControlPaused { .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn an_unhealthy_agent_is_skipped_and_restored_by_a_healthy_report() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, FlowControlMode::FailClosed).await;
+            let connection = the_connection(&pool).await;
+
+            agent.send(
+                MessageType::HealthStatus,
+                &HealthStatus::unhealthy("control-agent", "out of memory", true),
+            );
+            eventually("the pool takes the agent out of selection", || async {
+                !pool.is_agent_healthy("control-agent")
+            })
+            .await;
+            assert!(pool
+                .send_request_headers("control-agent", "cid-1", &request_headers("cid-1"))
+                .await
+                .is_err());
+
+            agent.send(
+                MessageType::HealthStatus,
+                &HealthStatus::healthy("control-agent"),
+            );
+            eventually("the pool takes the agent back", || async {
+                pool.is_agent_healthy("control-agent")
+            })
+            .await;
+            pool.send_request_headers("control-agent", "cid-2", &request_headers("cid-2"))
+                .await
+                .expect("a recovered agent is called again");
+            assert!(Arc::ptr_eq(&connection, &the_connection(&pool).await));
+        }
     }
 }

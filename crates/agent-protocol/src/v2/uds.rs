@@ -48,7 +48,11 @@ use crate::v2::pool::CHANNEL_BUFFER_SIZE;
 use crate::v2::{AgentCapabilities, AgentFeatures, AgentLimits, HealthConfig, PROTOCOL_VERSION_2};
 use crate::{AgentProtocolError, AgentResponse, EventType};
 
-use super::client::{ConfigUpdateCallback, FlowState, MetricsCallback};
+use super::client::{
+    apply_flow_action, health_accepts_requests, ConfigUpdateCallback, FlowState, MetricsCallback,
+    FLOW_ACTION_PAUSE, FLOW_ACTION_RESUME, FLOW_ACTION_UPDATE_CAPACITY, HEALTH_STATE_DEGRADED,
+    HEALTH_STATE_DRAINING, HEALTH_STATE_HEALTHY, HEALTH_STATE_UNHEALTHY,
+};
 use super::pending::{InFlight, PendingCalls, WaitError};
 
 /// Maximum message size for UDS transport (16 MB).
@@ -366,13 +370,15 @@ pub struct AgentClientV2Uds {
     /// saw anything to repair, and a restarted agent was never reconnected
     /// (#528).
     connected: Arc<RwLock<bool>>,
-    /// Flow control state
-    flow_state: RwLock<FlowState>,
-    /// Last known health state
-    // TODO: never read, and never updated either: the reader task writes the
-    // agent's HealthStatus into a local copy made in `connect`.
-    #[allow(dead_code)]
-    health_state: RwLock<i32>,
+    /// Flow control state.
+    ///
+    /// Shared with the reader task, which applies the agent's `FlowControl`
+    /// messages to it. The task used to write them into a copy of its own, so
+    /// a pause never reached the pool (#904).
+    flow_state: Arc<RwLock<FlowState>>,
+    /// Last health state the agent reported, shared with the reader task
+    /// like `flow_state` (#904).
+    health_state: Arc<RwLock<i32>>,
     /// In-flight request count
     in_flight: AtomicU64,
     /// Callback for metrics reports
@@ -441,8 +447,8 @@ impl AgentClientV2Uds {
             outbound_tx: Mutex::new(None),
             ping_sequence: AtomicU64::new(0),
             connected: Arc::new(RwLock::new(false)),
-            flow_state: RwLock::new(FlowState::Normal),
-            health_state: RwLock::new(1), // HEALTHY
+            flow_state: Arc::new(RwLock::new(FlowState::Normal)),
+            health_state: Arc::new(RwLock::new(HEALTH_STATE_HEALTHY)),
             in_flight: AtomicU64::new(0),
             metrics_callback: None,
             config_update_callback: None,
@@ -633,10 +639,10 @@ impl AgentClientV2Uds {
         // Spawn reader task with the negotiated encoding
         let pending = Arc::clone(&self.pending);
         let agent_id = self.agent_id.clone();
-        let flow_state = Arc::new(RwLock::new(FlowState::Normal));
-        let health_state = Arc::new(RwLock::new(1i32));
-        let flow_state_clone = Arc::clone(&flow_state);
-        let health_state_clone = Arc::clone(&health_state);
+        // This client's own state, so that what the agent reports reaches
+        // `can_accept_requests` and the pool (#904).
+        let flow_state = Arc::clone(&self.flow_state);
+        let health_state = Arc::clone(&self.health_state);
         let metrics_callback = self.metrics_callback.clone();
         let config_update_callback = self.config_update_callback.clone();
         // Encoding is fixed after handshake, so we can copy it
@@ -675,16 +681,21 @@ impl AgentClientV2Uds {
                                 }
                             }
                             MessageType::HealthStatus => {
-                                // Health status uses a simple struct, try both encodings for robustness
-                                #[derive(serde::Deserialize)]
-                                struct HealthStatusMsg {
-                                    state: Option<i64>,
-                                }
-                                if let Ok(health) =
-                                    reader_encoding.deserialize::<HealthStatusMsg>(&payload)
-                                {
-                                    if let Some(state) = health.state {
-                                        *health_state_clone.write().await = state as i32;
+                                match parse_health_state(reader_encoding, &payload) {
+                                    Some(state) => {
+                                        trace!(
+                                            agent_id = %agent_id,
+                                            state = state,
+                                            "Received health status"
+                                        );
+                                        *health_state.write().await = state;
+                                    }
+                                    None => {
+                                        warn!(
+                                            agent_id = %agent_id,
+                                            encoding = ?reader_encoding,
+                                            "Ignored a health status without a readable state"
+                                        );
                                     }
                                 }
                             }
@@ -696,20 +707,23 @@ impl AgentClientV2Uds {
                                 }
                             }
                             MessageType::FlowControl => {
-                                #[derive(serde::Deserialize)]
-                                struct FlowControlMsg {
-                                    action: Option<i64>,
-                                }
-                                if let Ok(fc) =
-                                    reader_encoding.deserialize::<FlowControlMsg>(&payload)
-                                {
-                                    let action = fc.action.unwrap_or(0);
-                                    let new_state = match action {
-                                        1 => FlowState::Paused,
-                                        2 => FlowState::Normal,
-                                        _ => FlowState::Normal,
-                                    };
-                                    *flow_state_clone.write().await = new_state;
+                                match parse_flow_action(reader_encoding, &payload) {
+                                    Some(action) => {
+                                        debug!(
+                                            agent_id = %agent_id,
+                                            action = action,
+                                            "Received flow control signal"
+                                        );
+                                        let mut state = flow_state.write().await;
+                                        *state = apply_flow_action(*state, action);
+                                    }
+                                    None => {
+                                        warn!(
+                                            agent_id = %agent_id,
+                                            encoding = ?reader_encoding,
+                                            "Ignored a flow control signal without a readable action"
+                                        );
+                                    }
                                 }
                             }
                             MessageType::ConfigUpdateRequest => {
@@ -1242,12 +1256,79 @@ impl AgentClientV2Uds {
         matches!(*self.flow_state.read().await, FlowState::Paused)
     }
 
+    /// Last health state the agent reported, as the protocol's numeric
+    /// `HealthState`: 1 healthy, 2 degraded, 3 draining, 4 unhealthy.
+    pub async fn health_state(&self) -> i32 {
+        *self.health_state.read().await
+    }
+
+    /// Check if the agent last reported itself healthy.
+    pub async fn is_healthy(&self) -> bool {
+        *self.health_state.read().await == HEALTH_STATE_HEALTHY
+    }
+
     /// Check if the transport can accept new requests.
     ///
-    /// Returns false if the agent has requested a flow control pause.
+    /// Returns false if the agent has requested a flow control pause, or
+    /// last reported itself draining or unhealthy.
     pub async fn can_accept_requests(&self) -> bool {
-        !self.is_paused().await
+        !self.is_paused().await && health_accepts_requests(*self.health_state.read().await)
     }
+}
+
+/// The health state in a `HealthStatus` message, as the protocol's numeric
+/// `HealthState`.
+///
+/// The state may be the number the gRPC protocol uses, or a
+/// [`HealthState`](super::HealthState) as this crate serializes it
+/// (`{"status": "unhealthy", ...}`). Only the number used to be read, so
+/// a [`HealthStatus`](super::HealthStatus) sent as is was ignored.
+fn parse_health_state(encoding: UdsEncoding, payload: &[u8]) -> Option<i32> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum WireState {
+        Code(i64),
+        State(super::HealthState),
+    }
+    #[derive(serde::Deserialize)]
+    struct HealthStatusMsg {
+        state: Option<WireState>,
+    }
+    let message = encoding.deserialize::<HealthStatusMsg>(payload).ok()?;
+    Some(match message.state? {
+        WireState::Code(code) => i32::try_from(code).ok()?,
+        WireState::State(super::HealthState::Healthy) => HEALTH_STATE_HEALTHY,
+        WireState::State(super::HealthState::Degraded { .. }) => HEALTH_STATE_DEGRADED,
+        WireState::State(super::HealthState::Draining { .. }) => HEALTH_STATE_DRAINING,
+        WireState::State(super::HealthState::Unhealthy { .. }) => HEALTH_STATE_UNHEALTHY,
+    })
+}
+
+/// The action in a `FlowControl` message, as the protocol's numeric
+/// `FlowAction`.
+///
+/// Like the health state, the action may be a number or a
+/// [`FlowAction`](super::FlowAction) as this crate serializes it
+/// (`{"type": "pause"}`).
+fn parse_flow_action(encoding: UdsEncoding, payload: &[u8]) -> Option<i32> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum WireAction {
+        Code(i64),
+        Action(super::FlowAction),
+    }
+    #[derive(serde::Deserialize)]
+    struct FlowControlMsg {
+        action: Option<WireAction>,
+    }
+    let message = encoding.deserialize::<FlowControlMsg>(payload).ok()?;
+    Some(match message.action? {
+        WireAction::Code(code) => i32::try_from(code).ok()?,
+        WireAction::Action(super::FlowAction::Pause) => FLOW_ACTION_PAUSE,
+        WireAction::Action(super::FlowAction::Resume) => FLOW_ACTION_RESUME,
+        // A capacity update is not a pause or a resume.
+        WireAction::Action(super::FlowAction::UpdateCapacity { .. }) => FLOW_ACTION_UPDATE_CAPACITY,
+    })
 }
 
 /// The error for a call that ended without a response.
@@ -1579,5 +1660,311 @@ mod messagepack_partial_deserialize {
             .unwrap();
         let partial: CorrelationIdOnly = UdsEncoding::Json.deserialize(&encoded).unwrap();
         assert_eq!(partial.correlation_id, "cid-7");
+    }
+}
+
+/// An in-process agent on a Unix socket, for tests that need the agent to
+/// send control messages of its own.
+#[cfg(test)]
+pub(crate) mod test_agent {
+    use super::*;
+    use tokio::net::UnixListener;
+    use tokio::sync::broadcast;
+
+    /// Accepts any number of connections, completes each handshake (JSON),
+    /// answers every request headers event with an allow, and sends every
+    /// message given to [`Self::send`] on every open connection.
+    pub(crate) struct ControlAgent {
+        _dir: tempfile::TempDir,
+        pub(crate) socket_path: String,
+        outbound: broadcast::Sender<(MessageType, Vec<u8>)>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ControlAgent {
+        pub(crate) async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket_path = dir.path().join("agent.sock");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let (outbound, _) = broadcast::channel::<(MessageType, Vec<u8>)>(64);
+            let to_connections = outbound.clone();
+
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut control = to_connections.subscribe();
+                    tokio::spawn(async move {
+                        let (read_half, write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        let mut writer = BufWriter::new(write_half);
+
+                        let Ok((MessageType::HandshakeRequest, _)) =
+                            read_message(&mut reader).await
+                        else {
+                            return;
+                        };
+                        let handshake = UdsHandshakeResponse {
+                            protocol_version: PROTOCOL_VERSION_2,
+                            capabilities: UdsCapabilities {
+                                agent_id: "control-agent".to_string(),
+                                name: "Control Agent".to_string(),
+                                version: "1.0.0".to_string(),
+                                supported_events: vec![1],
+                                features: UdsFeatures::default(),
+                                limits: UdsLimits::default(),
+                            },
+                            success: true,
+                            error: None,
+                            encoding: UdsEncoding::Json,
+                        };
+                        if write_message(
+                            &mut writer,
+                            MessageType::HandshakeResponse,
+                            &serde_json::to_vec(&handshake).unwrap(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+
+                        loop {
+                            tokio::select! {
+                                message = control.recv() => {
+                                    let Ok((msg_type, payload)) = message else { return };
+                                    if write_message(&mut writer, msg_type, &payload).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                event = read_message(&mut reader) => {
+                                    let Ok((msg_type, payload)) = event else { return };
+                                    if msg_type != MessageType::RequestHeaders {
+                                        continue;
+                                    }
+                                    let event: serde_json::Value =
+                                        serde_json::from_slice(&payload).unwrap();
+                                    let correlation_id = event["correlation_id"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let mut response = AgentResponse::default_allow();
+                                    response.audit.custom.insert(
+                                        "correlation_id".to_string(),
+                                        serde_json::Value::String(correlation_id),
+                                    );
+                                    if write_message(
+                                        &mut writer,
+                                        MessageType::AgentResponse,
+                                        &serde_json::to_vec(&response).unwrap(),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                socket_path: socket_path.display().to_string(),
+                _dir: dir,
+                outbound,
+                server,
+            }
+        }
+
+        /// Send a message, JSON-encoded, on every open connection.
+        pub(crate) fn send(&self, msg_type: MessageType, message: &impl serde::Serialize) {
+            let _ = self
+                .outbound
+                .send((msg_type, serde_json::to_vec(message).unwrap()));
+        }
+    }
+
+    impl Drop for ControlAgent {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Wait, up to two seconds, until `condition` holds.
+    pub(crate) async fn eventually<F, Fut>(what: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !condition().await {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// #904: what the agent reports about itself reaches the client's own state.
+#[cfg(test)]
+mod agent_reported_state {
+    use super::test_agent::{eventually, ControlAgent};
+    use super::*;
+    use crate::v2::{FlowControlSignal, HealthStatus};
+
+    async fn connected_client(agent: &ControlAgent) -> AgentClientV2Uds {
+        let client = AgentClientV2Uds::new(
+            "control-agent",
+            agent.socket_path.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        client.connect().await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn a_pause_stops_requests_and_a_resume_lets_them_through_again() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+        assert!(client.can_accept_requests().await);
+
+        agent.send(MessageType::FlowControl, &FlowControlSignal::pause_all());
+        eventually("the client sees the pause", || client.is_paused()).await;
+        assert!(!client.can_accept_requests().await);
+
+        agent.send(MessageType::FlowControl, &FlowControlSignal::resume_all());
+        eventually("the client sees the resume", || {
+            client.can_accept_requests()
+        })
+        .await;
+        assert!(!client.is_paused().await);
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_report_stops_requests_and_a_healthy_one_restores_them() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+        assert!(client.is_healthy().await);
+
+        agent.send(
+            MessageType::HealthStatus,
+            &HealthStatus::unhealthy("control-agent", "out of memory", true),
+        );
+        eventually("the client sees the agent unhealthy", || async {
+            !client.is_healthy().await
+        })
+        .await;
+        assert_eq!(client.health_state().await, 4);
+        assert!(!client.can_accept_requests().await);
+
+        agent.send(
+            MessageType::HealthStatus,
+            &HealthStatus::healthy("control-agent"),
+        );
+        eventually("the client sees the agent healthy", || client.is_healthy()).await;
+        assert!(client.can_accept_requests().await);
+    }
+
+    #[tokio::test]
+    async fn numeric_states_as_in_the_grpc_protocol_are_understood_too() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        agent.send(
+            MessageType::HealthStatus,
+            &serde_json::json!({"agent_id": "control-agent", "state": 4}),
+        );
+        eventually("the client sees the agent unhealthy", || async {
+            client.health_state().await == 4
+        })
+        .await;
+        agent.send(
+            MessageType::HealthStatus,
+            &serde_json::json!({"agent_id": "control-agent", "state": 1}),
+        );
+        eventually("the client sees the agent healthy", || client.is_healthy()).await;
+
+        agent.send(MessageType::FlowControl, &serde_json::json!({"action": 1}));
+        eventually("the client sees the pause", || client.is_paused()).await;
+        agent.send(MessageType::FlowControl, &serde_json::json!({"action": 2}));
+        eventually("the client sees the resume", || {
+            client.can_accept_requests()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_degraded_agent_still_takes_requests() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        agent.send(
+            MessageType::HealthStatus,
+            &HealthStatus::degraded("control-agent", vec!["ml".to_string()], 2.0),
+        );
+        eventually("the client sees the agent degraded", || async {
+            client.health_state().await == 2
+        })
+        .await;
+        assert!(client.can_accept_requests().await);
+    }
+
+    #[test]
+    fn health_and_flow_messages_are_read_in_both_shapes() {
+        let json = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        let enc = UdsEncoding::Json;
+
+        let unhealthy = serde_json::to_vec(&HealthStatus::unhealthy("a", "x", false)).unwrap();
+        assert_eq!(parse_health_state(enc, &unhealthy), Some(4));
+        let draining = json(serde_json::json!({"state": {"status": "draining", "eta_ms": null}}));
+        assert_eq!(parse_health_state(enc, &draining), Some(3));
+        assert_eq!(
+            parse_health_state(enc, &json(serde_json::json!({"state": 2}))),
+            Some(2)
+        );
+        assert_eq!(parse_health_state(enc, &json(serde_json::json!({}))), None);
+        assert_eq!(parse_health_state(enc, b"not json"), None);
+
+        let pause = serde_json::to_vec(&FlowControlSignal::pause_all()).unwrap();
+        assert_eq!(parse_flow_action(enc, &pause), Some(FLOW_ACTION_PAUSE));
+        let resume = serde_json::to_vec(&FlowControlSignal::resume_all()).unwrap();
+        assert_eq!(parse_flow_action(enc, &resume), Some(FLOW_ACTION_RESUME));
+        let capacity = json(serde_json::json!({
+            "action": {"type": "update_capacity", "buffer_available": 10}
+        }));
+        assert_eq!(
+            parse_flow_action(enc, &capacity),
+            Some(FLOW_ACTION_UPDATE_CAPACITY)
+        );
+        assert_eq!(
+            parse_flow_action(enc, &json(serde_json::json!({"action": 1}))),
+            Some(1)
+        );
+    }
+
+    #[cfg(feature = "binary-uds")]
+    #[test]
+    fn health_and_flow_messages_are_read_from_messagepack() {
+        let enc = UdsEncoding::MessagePack;
+        let unhealthy = enc
+            .serialize(&HealthStatus::unhealthy("a", "x", false))
+            .unwrap();
+        assert_eq!(parse_health_state(enc, &unhealthy), Some(4));
+        let pause = enc.serialize(&FlowControlSignal::pause_all()).unwrap();
+        assert_eq!(parse_flow_action(enc, &pause), Some(FLOW_ACTION_PAUSE));
+    }
+
+    #[test]
+    fn flow_actions_move_between_normal_and_paused_only() {
+        use FlowState::*;
+        assert_eq!(apply_flow_action(Normal, FLOW_ACTION_PAUSE), Paused);
+        assert_eq!(apply_flow_action(Paused, FLOW_ACTION_RESUME), Normal);
+        assert_eq!(
+            apply_flow_action(Paused, FLOW_ACTION_UPDATE_CAPACITY),
+            Paused
+        );
+        assert_eq!(apply_flow_action(Paused, 99), Paused);
+        assert_eq!(apply_flow_action(Draining, FLOW_ACTION_RESUME), Draining);
     }
 }
