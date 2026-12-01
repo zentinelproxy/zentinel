@@ -94,9 +94,9 @@ pub fn blocks(config: &Config) -> Vec<Block> {
         block(
             "routes",
             Reconciled(
-                "route matchers, rate limiters, each route's cache settings, and each \
-                 route's error pages, API schema validator and static file server are \
-                 rebuilt",
+                "route matchers, rate limiters, each route's cache settings, each \
+                 inference route's token limits, and each route's error pages, API \
+                 schema validator and static file server are rebuilt",
             ),
             routes,
         ),

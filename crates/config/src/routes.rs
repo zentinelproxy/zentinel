@@ -762,7 +762,7 @@ impl InferenceProvider {
 }
 
 /// Token-based rate limiting configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenRateLimit {
     /// Maximum tokens per minute
     pub tokens_per_minute: u64,

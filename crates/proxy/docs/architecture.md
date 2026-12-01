@@ -219,7 +219,7 @@ one:
 
 | Block | On reload |
 |-------|-----------|
-| `routes`, `upstreams`, `filters`, `agents`, `rate-limits`, `namespaces` | Reconciled: route matchers, route components (error pages, API schema validators, static file servers), each route's `cache` settings, pools, health checks, rate limiters, geo filters and agents are rebuilt |
+| `routes`, `upstreams`, `filters`, `agents`, `rate-limits`, `namespaces` | Reconciled: route matchers, route components (error pages, API schema validators, static file servers), each route's `cache` settings, each inference route's token limits (`rate-limit`, `budget`, `cost-attribution`), pools, health checks, rate limiters, geo filters and agents are rebuilt |
 | `waf`, `limits` | Reconciled: read from the current configuration per request / connection |
 | `listeners`, `system`, `observability`, `cache` | **Restart required.** A reload that changes one logs a warning naming the block. For `cache` this is the top-level block (the storage); the `cache` block of a route is reconciled with the route |
 
@@ -228,23 +228,26 @@ of the route matchers:
 
 1. What the new routes refer to goes in first: agents are loaded and replaced,
    route components are rebuilt, the `cache` settings of every route are
-   registered (replacing the ones a route had), geo filters are added or
-   replaced, and rate limiters, active health checks and upstream pools are
-   added or replaced.
+   registered (replacing the ones a route had), the token limits of inference
+   routes are registered or replaced (and those of an inference route that no
+   longer has any are removed), geo filters are added or replaced, and rate
+   limiters, active health checks and upstream pools are added or replaced.
    Limiters, health checks and geo filters whose configuration did not change
-   keep their state. The databases of the geo filters that are added or changed
-   are opened before anything is changed; if one does not open, nothing is
-   swapped and the reload is rolled back, as it is when the routes do not
-   compile.
+   keep their state, and so does the `rate-limit` or `budget` of an inference
+   route that the new configuration leaves as it is. The databases of the geo
+   filters that are added or changed are opened before anything is changed; if
+   one does not open, nothing is swapped and the reload is rolled back, as it is
+   when the routes do not compile.
 2. The route matchers are swapped.
 3. What the new configuration no longer lists comes out last: agents, route
-   components, route cache settings, geo filters, rate limiters, health checks
-   and upstream pools.
+   components, route cache settings, inference token limits, geo filters, rate
+   limiters, health checks and upstream pools.
 
-A route added by a reload, or whose rate limit, cache settings, upstream, error
-pages, API schema or static files it changed, is therefore never served without
-its new limiter, cache settings, pool or components, and the routes of the
-previous configuration keep theirs until the swap. The upstream pools are built
+A route added by a reload, or whose rate limit, cache settings, token limits,
+upstream, error pages, API schema or static files it changed, is therefore never
+served without its new limiter, cache settings, token limits, pool or
+components, and the routes of the previous configuration keep theirs until the
+swap. The upstream pools are built
 before the swap, bounded by 10 seconds (the time service discovery lookups may
 take). If that runs out, no new pool is installed: the new routes still go live,
 the previous pools stay, and a route that names a new upstream fails with
@@ -276,6 +279,19 @@ stored. What the settings decide about such a response differs by side:
   `default-ttl-secs` and the stale periods apply to the responses stored after
   the reload. A response stored earlier is served until the lifetime it was
   stored with ends or it is evicted.
+
+A route's token limits (the `rate-limit`, `budget` and `cost-attribution` of an
+inference route, and the `provider` that decides how tokens are counted) are
+read again from every reloaded configuration, and the reload logs one
+`Inference rate limiters reloaded` line with the number of routes added,
+replaced, removed and left as they were. A `rate-limit` or `budget` that the new
+configuration leaves as it is keeps its state, whatever else of the route
+changes: the buckets of the rate limit, the usage of the budget's period. One
+that changed starts new, with full buckets or a new period with nothing used, as
+it does after a restart. An inference route that no longer has a `rate-limit`, a
+`budget` or `cost-attribution` (or is no longer an inference route) has its
+token limits removed before the swap, and one the new configuration no longer
+lists after it. See [Inference: Reload](inference.md#reload).
 
 #### Requests that arrive during a reload
 

@@ -362,6 +362,11 @@ impl TokenBudgetTracker {
             .min(limit)
     }
 
+    /// The configuration this tracker was built from.
+    pub fn config(&self) -> &TokenBudgetConfig {
+        &self.config
+    }
+
     /// Get the number of tracked tenants.
     pub fn tenant_count(&self) -> usize {
         self.tenants.len()

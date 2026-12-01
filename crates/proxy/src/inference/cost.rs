@@ -35,6 +35,11 @@ impl CostCalculator {
         Self { config, route_id }
     }
 
+    /// The configuration this calculator was built from.
+    pub fn config(&self) -> &CostAttributionConfig {
+        &self.config
+    }
+
     /// Check if cost attribution is enabled.
     pub fn is_enabled(&self) -> bool {
         self.config.enabled

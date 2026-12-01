@@ -365,6 +365,14 @@ above it), and then forwarded unchanged. The token estimate of the request
 budget count the prompt. See
 [Request body](../../proxy/docs/inference.md#request-body).
 
+A reload applies the `provider`, `rate-limit`, `budget` and `cost-attribution`
+of the inference routes, as it applies the rest of the route: adding, changing
+or removing one, and adding or removing an inference route, take effect without
+a restart. A `rate-limit` or `budget` that the new configuration leaves as it is
+keeps its buckets or the usage of its period; one that changed starts new, as it
+does after a restart. See
+[Reload](../../proxy/docs/inference.md#reload).
+
 ### TokenRateLimit
 
 | Property | Type | Default | Description |

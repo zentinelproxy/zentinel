@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Budgets track cumulative token usage over a configurable period,
 /// with optional alerts and enforcement.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenBudgetConfig {
     /// Budget period (when the budget resets)
     #[serde(default)]
@@ -167,7 +167,7 @@ impl BudgetPeriod {
 /// Cost attribution configuration for tracking inference costs.
 ///
 /// Allows per-model pricing with separate input/output token rates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CostAttributionConfig {
     /// Whether cost attribution is enabled
     #[serde(default)]
@@ -219,7 +219,7 @@ impl Default for CostAttributionConfig {
 /// The `model_pattern` supports glob-style matching:
 /// - `gpt-4*` matches `gpt-4`, `gpt-4-turbo`, `gpt-4o`, etc.
 /// - `claude-3-*` matches all Claude 3 variants
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     /// Model name or pattern (glob-style matching with `*`)
     pub model_pattern: String,
