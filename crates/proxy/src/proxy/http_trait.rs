@@ -1250,8 +1250,9 @@ impl ProxyHttp for ZentinelProxy {
             // The body as the client sent it: still held when no attempt
             // forwarded it, else in the retry buffer that replays it.
             let body = ctx
-                .validated_request_body
+                .request_body_replacement
                 .clone()
+                .or_else(|| ctx.validated_request_body.clone())
                 .or_else(|| session.as_ref().get_retry_buffer());
             apply_fallback(
                 ctx,
@@ -1300,7 +1301,10 @@ impl ProxyHttp for ZentinelProxy {
             );
             match outcome {
                 FallbackOutcome::Fallback(decision) => {
-                    let body = ctx.validated_request_body.clone();
+                    let body = ctx
+                        .request_body_replacement
+                        .clone()
+                        .or_else(|| ctx.validated_request_body.clone());
                     apply_fallback(
                         ctx,
                         route_match.route_id.as_str(),
@@ -2194,12 +2198,26 @@ impl ProxyHttp for ZentinelProxy {
         // A fallback with a model mapping is sent the body with the mapped
         // model instead. The body as read is kept then, so that a retry
         // through `upstream_peer` can rewrite it again for its upstream.
+        //
+        // A body a body agent replaced or dropped, once decided on as a
+        // whole, is sent in place of the client's on every attempt: a retry
+        // replays the body as the client sent it, and the agents have
+        // decided on that already, so it is not sent to them again.
+        let mut replayed_replacement = false;
         if let Some(mapped) = ctx.fallback_request_body.as_ref() {
             *body = if end_of_stream {
                 Some(mapped.clone())
             } else {
                 None
             };
+        } else if let Some(replacement) = ctx.request_body_replacement.as_ref() {
+            *body = if end_of_stream {
+                Some(replacement.clone())
+            } else {
+                None
+            };
+            ctx.validated_request_body = None;
+            replayed_replacement = true;
         } else if ctx.validated_request_body.is_some() {
             *body = if end_of_stream {
                 ctx.validated_request_body.take()
@@ -2325,7 +2343,10 @@ impl ProxyHttp for ZentinelProxy {
         }
 
         // Body inspection for agents (WAF, etc.)
-        if ctx.body_inspection_enabled && !ctx.body_inspection_agents.is_empty() {
+        if ctx.body_inspection_enabled
+            && !ctx.body_inspection_agents.is_empty()
+            && !replayed_replacement
+        {
             let config = ctx
                 .config
                 .get_or_insert_with(|| self.config_manager.current());
@@ -2366,13 +2387,20 @@ impl ProxyHttp for ZentinelProxy {
                             // If we've reached threshold or end of stream, switch to streaming
                             if ctx.body_bytes_inspected >= buffer_threshold as u64 || end_of_stream
                             {
-                                // Send buffered content first
-                                self.send_buffered_body_to_agents(
-                                    end_of_stream && chunk.len() == bytes_to_buffer,
-                                    ctx,
-                                )
-                                .await?;
+                                // Send buffered content first. An agent's
+                                // replacement takes its place; the upstream
+                                // has been sent the request's headers.
+                                let replaced = self
+                                    .send_buffered_body_to_agents(
+                                        end_of_stream && chunk.len() == bytes_to_buffer,
+                                        false,
+                                        ctx,
+                                    )
+                                    .await?;
                                 let mut forward = std::mem::take(&mut ctx.body_buffer);
+                                if let Some(replaced) = replaced {
+                                    forward = replaced.to_vec();
+                                }
 
                                 // If there's remaining data in this chunk, stream it
                                 if bytes_to_buffer < chunk.len() {
@@ -2394,8 +2422,10 @@ impl ProxyHttp for ZentinelProxy {
                             }
                         } else if end_of_stream && !ctx.body_buffer.is_empty() {
                             // The end arrived on its own, under the threshold.
-                            self.send_buffered_body_to_agents(true, ctx).await?;
-                            *body = Some(Bytes::from(std::mem::take(&mut ctx.body_buffer)));
+                            let replaced =
+                                self.send_buffered_body_to_agents(true, false, ctx).await?;
+                            let held = Bytes::from(std::mem::take(&mut ctx.body_buffer));
+                            *body = Some(replaced.unwrap_or(held));
                         }
                     } else {
                         // Past threshold, stream directly
@@ -2455,9 +2485,18 @@ impl ProxyHttp for ZentinelProxy {
                         self.request_body_over_inspection_limit(ctx, max_inspection_bytes)
                             .await?;
                     } else if should_send && !ctx.body_buffer.is_empty() {
-                        self.send_buffered_body_to_agents(end_of_stream, ctx)
+                        // The agents were sent the whole body (it is not
+                        // over the limit), which is what is held. The
+                        // upstream has been sent the request's headers.
+                        let replaced = self
+                            .send_buffered_body_to_agents(end_of_stream, false, ctx)
                             .await?;
                         ctx.body_buffer.clear();
+                        if let Some(replaced) = replaced {
+                            ctx.request_body_held = replaced.to_vec();
+                            // Every later attempt sends it too.
+                            ctx.request_body_replacement = Some(replaced);
+                        }
                     }
                     if undecided && should_send {
                         // Allowed (a refusal returned above): pass on what
@@ -3559,49 +3598,65 @@ impl ProxyHttp for ZentinelProxy {
                             ));
                         }
 
-                        // Apply response body mutation if present
-                        if let Some(mutation) = decision.response_body_mutation {
-                            if let Some(ref data) = mutation.data {
-                                if !data.is_empty() {
-                                    // Decode base64 body from agent
-                                    if let Ok(decoded) = base64::Engine::decode(
-                                        &base64::engine::general_purpose::STANDARD,
-                                        data,
-                                    ) {
-                                        debug!(
-                                            correlation_id = %ctx.trace_id,
-                                            agent_correlation_id = %agent_correlation_id,
-                                            original_size = total,
-                                            new_size = decoded.len(),
-                                            "Agent replaced response body"
-                                        );
-                                        buffer = Some(Bytes::from(decoded));
-                                        ctx.response_agent_body_complete = true;
-                                    } else {
-                                        warn!(
-                                            correlation_id = %ctx.trace_id,
-                                            agent_correlation_id = %agent_correlation_id,
-                                            "Failed to decode agent response body mutation (invalid base64)"
-                                        );
-                                    }
-                                }
-                                // Empty data means drop the chunk — leave body as-is
+                        // The agent's mutation of the body, by the rules of
+                        // the streaming path: empty data drops it (the client
+                        // gets none of it), other data replaces it, and a
+                        // replacement that is not valid base64 cannot be
+                        // applied. An agent that replaces a body may be
+                        // redacting it, so that is answered as a failed call:
+                        // the filters' failure mode decides below, and the
+                        // body is not passed on as it was unless they fail
+                        // open.
+                        //
+                        // Note: response headers cannot be changed here (sync
+                        // context, headers already sent); header changes are
+                        // made in `response_filter` via the ResponseHeaders
+                        // event.
+                        match decision.response_body_mutation {
+                            Some(mutation) if mutation.is_drop() => {
+                                debug!(
+                                    correlation_id = %ctx.trace_id,
+                                    agent_correlation_id = %agent_correlation_id,
+                                    original_size = total,
+                                    "Agent dropped response body"
+                                );
+                                buffer = Some(Bytes::new());
+                                ctx.response_agent_body_complete = true;
+                                None
                             }
-                            // None data means pass through unchanged
+                            Some(zentinel_agent_protocol::BodyMutation {
+                                data: Some(data),
+                                ..
+                            }) => match base64::Engine::decode(
+                                &base64::engine::general_purpose::STANDARD,
+                                &data,
+                            ) {
+                                Ok(decoded) => {
+                                    debug!(
+                                        correlation_id = %ctx.trace_id,
+                                        agent_correlation_id = %agent_correlation_id,
+                                        original_size = total,
+                                        new_size = decoded.len(),
+                                        "Agent replaced response body"
+                                    );
+                                    buffer = Some(Bytes::from(decoded));
+                                    ctx.response_agent_body_complete = true;
+                                    None
+                                }
+                                Err(e) => Some(format!("replacement is not valid base64: {e}")),
+                            },
+                            // No mutation, or pass through.
+                            _ => None,
                         }
-
-                        // Apply any additional response header modifications
-                        // Note: Cannot modify response headers here (sync context, headers already sent)
-                        // Header mods should be done in response_filter via ResponseHeaders event
-                        None
                     }
                     Ok(Err(e)) => Some(e.to_string()),
                     Err(skipped) => Some(skipped.to_string()),
                 };
 
                 if let Some(error) = failed {
-                    // The call could not be made. Its filters' failure mode
-                    // decides, as for any failed agent call (#584).
+                    // The call could not be made, or the agent's replacement
+                    // cannot be applied. Its filters' failure mode decides,
+                    // as for any failed agent call (#584).
                     let fail_closed = ctx
                         .route_agents
                         .iter()
@@ -8355,8 +8410,9 @@ impl ZentinelProxy {
         // it, else in the retry buffer that replays it.
         ctx.fallback_request_body = None;
         let body = ctx
-            .validated_request_body
+            .request_body_replacement
             .clone()
+            .or_else(|| ctx.validated_request_body.clone())
             .or_else(|| session.as_ref().get_retry_buffer());
         let route_id = ctx.route_id.clone().unwrap_or_default();
         apply_fallback(
@@ -9260,9 +9316,22 @@ impl ZentinelProxy {
         ctx.request_body_inspected_first = true;
         ctx.body_buffer = body.to_vec();
         ctx.body_bytes_inspected = body.len() as u64;
-        let result = self.send_buffered_body_to_agents(true, ctx).await;
+        // Nothing has gone upstream yet: a replacement of another length
+        // is sent with its own Content-Length.
+        let result = self.send_buffered_body_to_agents(true, true, ctx).await;
         ctx.body_buffer.clear();
-        result?;
+        if let Some(replaced) = result? {
+            if ctx.request_declared_length.is_some() {
+                session
+                    .req_header_mut()
+                    .insert_header(http::header::CONTENT_LENGTH, replaced.len().to_string())
+                    .ok();
+                ctx.request_declared_length = Some(replaced.len() as u64);
+            }
+            ctx.validated_request_body = Some(replaced.clone());
+            // Every attempt sends it, a retry too.
+            ctx.request_body_replacement = Some(replaced);
+        }
 
         // Allowed: the request-header changes the agents asked for on the
         // body go to the upstream request, whose headers are not sent yet.
@@ -9365,11 +9434,20 @@ impl ZentinelProxy {
         }
     }
 
+    /// Send the buffered request body (`ctx.body_buffer`) to the body
+    /// agents and apply their decision.
+    ///
+    /// Returns what the caller forwards in place of the buffered body when an
+    /// agent dropped or replaced it (`Some`), or `None` to forward it as it
+    /// is. See [`Self::buffered_request_body_replacement`] for when a
+    /// mutation can be applied; `length_can_change` says whether the
+    /// upstream can still be told a new length.
     async fn send_buffered_body_to_agents(
         &self,
         end_of_stream: bool,
+        length_can_change: bool,
         ctx: &mut RequestContext,
-    ) -> Result<(), Box<Error>> {
+    ) -> Result<Option<Bytes>, Box<Error>> {
         // Only a body that is whole can be decoded. `hybrid` mode sends
         // what it has buffered when it reaches its threshold, with more to
         // come: a start that is cut short is not decoded.
@@ -9379,7 +9457,7 @@ impl ZentinelProxy {
         if ctx.body_not_decoded.is_some() && !ctx.body_buffer.is_empty() {
             self.apply_body_not_decoded(ctx)?;
             // Allowed (`open`): the agents are sent none of it.
-            return Ok(());
+            return Ok(None);
         }
 
         debug!(
@@ -9444,7 +9522,10 @@ impl ZentinelProxy {
                             crate::decompression::DecompressionError::SizeExceeded { .. }
                         ) {
                             let limit = ctx.max_decompression_bytes as u64;
-                            return self.request_body_over_inspection_limit(ctx, limit).await;
+                            return self
+                                .request_body_over_inspection_limit(ctx, limit)
+                                .await
+                                .map(|()| None);
                         }
 
                         // The body cannot be inspected as sent. Decided by
@@ -9473,7 +9554,7 @@ impl ZentinelProxy {
                                 encoding = %encoding,
                                 "Decompression failed, not sending the body to the agents (fail-open)"
                             );
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
@@ -9528,6 +9609,14 @@ impl ZentinelProxy {
                     correlation_id = %ctx.trace_id,
                     "Agent allowed request body"
                 );
+
+                if let Some(mutation) = decision.request_body_mutation.take() {
+                    return self.buffered_request_body_replacement(
+                        ctx,
+                        mutation,
+                        length_can_change,
+                    );
+                }
             }
             Err(e) => {
                 // Only a call that could not be dispatched; see the
@@ -9572,7 +9661,99 @@ impl ZentinelProxy {
             }
         }
 
-        Ok(())
+        Ok(None)
+    }
+
+    /// The body to forward in place of a buffered request body that a body
+    /// agent dropped or replaced, by the rules of the streaming path
+    /// (`process_body_chunk_streaming`): a drop is an empty body, a
+    /// replacement is base64 decoded.
+    ///
+    /// A mutation that cannot be applied follows the body agents' failure
+    /// mode, as a failed call does: `closed` refuses the request (503),
+    /// `open` forwards the body as the client sent it (`None`), with a
+    /// warning. An agent that replaces a body may be redacting it, so the
+    /// original is never forwarded otherwise. It cannot be applied when:
+    ///
+    /// - the replacement is not valid base64;
+    /// - the request declared its `Content-Length`, the upstream may already
+    ///   have been sent it (`length_can_change` is false), and the new body
+    ///   is of another length (#842). A drop is a body of length 0. A body
+    ///   that declared no length is chunked, and any length goes;
+    /// - the agents were sent the body decoded (`Content-Encoding`) and the
+    ///   agent replaced it: the replacement cannot be encoded again;
+    /// - the request is a proxied MCP tool call, whose upstream body is
+    ///   rewritten from the client's.
+    fn buffered_request_body_replacement(
+        &self,
+        ctx: &mut RequestContext,
+        mutation: zentinel_agent_protocol::BodyMutation,
+        length_can_change: bool,
+    ) -> Result<Option<Bytes>, Box<Error>> {
+        let original_len = ctx.body_buffer.len();
+        let replacement = match mutation.data {
+            // Pass through.
+            None => return Ok(None),
+            Some(data) if data.is_empty() => Ok(Bytes::new()),
+            Some(data) => base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &data)
+                .map(Bytes::from)
+                .map_err(|e| format!("is not valid base64: {e}"))
+                .and_then(|decoded| {
+                    if ctx.body_was_decompressed {
+                        Err(
+                            "replaces a body the agents were sent decoded, which cannot be \
+                             encoded again"
+                                .to_string(),
+                        )
+                    } else {
+                        Ok(decoded)
+                    }
+                }),
+        }
+        .and_then(|new_body| {
+            if ctx.mcp_proxied_call.is_some() {
+                return Err("applies to a proxied MCP tool call, whose body is rewritten".into());
+            }
+            match ctx.request_declared_length {
+                Some(_) if !length_can_change && new_body.len() != original_len => Err(format!(
+                    "is {} bytes for a body of {}, and the request declared its Content-Length",
+                    new_body.len(),
+                    original_len
+                )),
+                _ => Ok(new_body),
+            }
+        });
+        match replacement {
+            Ok(new_body) => {
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
+                    original_size = original_len,
+                    new_size = new_body.len(),
+                    "Agent replaced request body"
+                );
+                Ok(Some(new_body))
+            }
+            Err(reason) if ctx.request_body_agents_fail_closed() => {
+                error!(
+                    correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
+                    "Agent request body replacement {reason}, blocking (fail-closed)"
+                );
+                Err(Error::explain(
+                    ErrorType::HTTPStatus(503),
+                    "Service unavailable",
+                ))
+            }
+            Err(reason) => {
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    agent_correlation_id = %ctx.agent_correlation_id(),
+                    "Agent request body replacement {reason}, forwarding the original body (fail-open)"
+                );
+                Ok(None)
+            }
+        }
     }
 }
 

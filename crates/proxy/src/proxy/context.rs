@@ -680,6 +680,11 @@ pub struct RequestContext {
     /// `fallback::rewrite_body_model`). Forwarded by `request_body_filter`
     /// in place of `validated_request_body`, with its own Content-Length.
     pub(crate) fallback_request_body: Option<bytes::Bytes>,
+    /// The request body as a body agent replaced or dropped it, when the
+    /// agents decided on the whole body (buffer mode, `inspect-first`).
+    /// Forwarded by `request_body_filter` in place of the body the client
+    /// sent on every attempt, and what a fallback's model mapping rewrites.
+    pub(crate) request_body_replacement: Option<bytes::Bytes>,
     /// The estimated tokens of a request on an inference route whose limits
     /// do not estimate them (`inference_estimated_tokens` is then 0), for a
     /// `least_tokens_queued` upstream.
@@ -891,6 +896,7 @@ impl RequestContext {
             original_upstream: None,
             model_mapping_applied: None,
             fallback_request_body: None,
+            request_body_replacement: None,
             inference_queue_estimate: 0,
             token_queue: None,
             pending_fallback: None,
