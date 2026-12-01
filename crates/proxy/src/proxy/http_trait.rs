@@ -779,7 +779,13 @@ impl ProxyHttp for ZentinelProxy {
 
             match matched {
                 Some(m) => m,
-                None => return Ok(()), // No matching route, let upstream_peer handle it
+                None => {
+                    // No matching route: `upstream_peer` answers 404. It does
+                    // not match again, which after a reload could find a
+                    // route whose request-phase filters never ran.
+                    ctx.route_unmatched = true;
+                    return Ok(());
+                }
             }
         };
 
@@ -964,7 +970,12 @@ impl ProxyHttp for ZentinelProxy {
                 let mut request_info = RequestInfo::new(&ctx.method, &ctx.path, host);
 
                 let route_start = std::time::Instant::now();
-                let matched = if let Some(ref matcher) = listener_matcher {
+                let matched = if ctx.route_unmatched {
+                    // Matched in `early_request_filter`, and found nothing.
+                    // The request phase has run without a route, so a route
+                    // a reload has added since is not used.
+                    None
+                } else if let Some(ref matcher) = listener_matcher {
                     if matcher.needs_headers() {
                         request_info = request_info
                             .with_headers(RequestInfo::build_headers(req_header.headers.iter()));

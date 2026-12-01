@@ -294,6 +294,11 @@ pub struct RequestContext {
     pub(crate) route_id: Option<String>,
     /// Cached route configuration (avoids duplicate route matching)
     pub(crate) route_config: Option<Arc<RouteConfig>>,
+    /// `early_request_filter` matched the request against the routes and
+    /// found none. The request is answered 404 then, as such, even when a
+    /// reload has since added a route it would match: the request phase ran
+    /// without a route, so none of a route's filters were applied to it.
+    pub(crate) route_unmatched: bool,
     /// Selected upstream pool ID
     pub(crate) upstream: Option<String>,
     /// Selected upstream peer address (IP:port), as the peer connects to it.
@@ -788,6 +793,7 @@ impl RequestContext {
             config: None,
             route_id: None,
             route_config: None,
+            route_unmatched: false,
             upstream: None,
             selected_upstream_address: None,
             selected_upstream_target: None,
