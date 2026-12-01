@@ -270,6 +270,14 @@ impl Default for CacheConfig {
     }
 }
 
+impl CacheConfig {
+    /// `default_ttl_secs` as [`CacheManager::calculate_ttl`] applies it: at
+    /// most [`MAX_FRESHNESS_LIFETIME_SECS`].
+    pub(crate) fn applied_default_ttl_secs(&self) -> u64 {
+        self.default_ttl_secs.min(MAX_FRESHNESS_LIFETIME_SECS)
+    }
+}
+
 /// A stale grace period, in seconds, as the `u32` that Pingora's `CacheMeta`
 /// takes.
 ///
@@ -430,6 +438,35 @@ impl CacheManager {
             .insert(route_id.to_string(), config);
     }
 
+    /// Register the cache configuration of every route in `new`, replacing
+    /// the one a route already has.
+    ///
+    /// All of them go in under one write lock. A route `new` does not list
+    /// keeps its configuration: the routes of the previous configuration may
+    /// still be serving, and their requests are still decided by it. Drop
+    /// those with [`Self::remove_unlisted`] once the new routes are live.
+    ///
+    /// Only the per-route settings change. Responses already in the cache
+    /// storage, the purge state and the statistics are left as they are.
+    pub fn add_listed(&self, new: &HashMap<String, CacheConfig>) {
+        let mut configs = self.route_configs.write();
+        for (route_id, config) in new {
+            configs.insert(route_id.clone(), config.clone());
+        }
+    }
+
+    /// Remove the cache configuration of every route `new` does not list.
+    /// Returns how many were removed.
+    ///
+    /// Call this once the route matcher no longer selects the routes it drops,
+    /// so no request is still decided by their settings.
+    pub fn remove_unlisted(&self, new: &HashMap<String, CacheConfig>) -> usize {
+        let mut configs = self.route_configs.write();
+        let before = configs.len();
+        configs.retain(|route_id, _| new.contains_key(route_id));
+        before - configs.len()
+    }
+
     /// Get cache configuration for a route
     pub fn get_route_config(&self, route_id: &str) -> Option<CacheConfig> {
         self.route_configs.read().get(route_id).cloned()
@@ -574,7 +611,7 @@ impl CacheManager {
         }
 
         // Fall back to default TTL
-        Duration::from_secs(config.default_ttl_secs.min(MAX_FRESHNESS_LIFETIME_SECS))
+        Duration::from_secs(config.applied_default_ttl_secs())
     }
 
     /// Determine if response should be served stale
@@ -1133,6 +1170,79 @@ mod tests {
 
         assert!(manager.is_enabled("api"));
         assert!(!manager.is_enabled("unknown"));
+    }
+
+    fn listed(routes: &[(&str, bool, u64)]) -> HashMap<String, CacheConfig> {
+        routes
+            .iter()
+            .map(|&(id, enabled, default_ttl_secs)| {
+                (
+                    id.to_string(),
+                    CacheConfig {
+                        enabled,
+                        default_ttl_secs,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// A reload registers what the new configuration lists, replacing the
+    /// settings of a route it changes, and removes what it no longer lists
+    /// only when asked to, so the previous routes keep theirs until then.
+    #[test]
+    fn add_listed_adds_and_replaces_and_remove_unlisted_removes_the_rest() {
+        let manager = CacheManager::new();
+        manager.add_listed(&listed(&[
+            ("kept", true, 60),
+            ("changed", true, 60),
+            ("dropped", true, 60),
+        ]));
+        assert_eq!(manager.route_count(), 3);
+
+        let new = listed(&[
+            ("kept", true, 60),
+            ("changed", false, 5),
+            ("added", true, 10),
+        ]);
+        manager.add_listed(&new);
+        // Added and replaced, and the one the new configuration drops stays.
+        assert!(manager.is_enabled("added"));
+        assert!(!manager.is_enabled("changed"));
+        assert_eq!(
+            manager
+                .get_route_config("changed")
+                .unwrap()
+                .default_ttl_secs,
+            5
+        );
+        assert!(manager.is_enabled("kept"));
+        assert!(manager.is_enabled("dropped"));
+
+        assert_eq!(manager.remove_unlisted(&new), 1);
+        assert!(!manager.is_enabled("dropped"));
+        assert!(manager.get_route_config("dropped").is_none());
+        assert_eq!(manager.route_count(), 3);
+        assert_eq!(manager.remove_unlisted(&new), 0);
+    }
+
+    /// Only the per-route settings change: the statistics and the purges stay.
+    #[test]
+    fn add_listed_and_remove_unlisted_keep_statistics_and_purges() {
+        let manager = CacheManager::new();
+        manager.add_listed(&listed(&[("a", true, 60), ("b", true, 60)]));
+        manager.stats().record_hit();
+        manager.stats().record_store();
+        manager.purge("/x");
+
+        let new = listed(&[("a", false, 60)]);
+        manager.add_listed(&new);
+        assert_eq!(manager.remove_unlisted(&new), 1);
+
+        assert_eq!(manager.stats().hits(), 1);
+        assert_eq!(manager.stats().stores(), 1);
+        assert!(manager.should_invalidate("/x"));
     }
 
     #[test]
