@@ -137,10 +137,17 @@ pub fn headers_to_wit(headers: &std::collections::HashMap<String, Vec<String>>) 
         .collect()
 }
 
-/// Convert WIT AgentInfo to internal WasmAgentInfo
-pub fn agent_info_from_wit(info: AgentInfo) -> super::host::WasmAgentInfo {
+/// Convert WIT AgentInfo to internal WasmAgentInfo.
+///
+/// `agent_id` is the id the agent is loaded under; the id the guest reports
+/// for itself is kept as `guest_agent_id`.
+pub fn agent_info_from_wit(
+    agent_id: impl Into<String>,
+    info: AgentInfo,
+) -> super::host::WasmAgentInfo {
     super::host::WasmAgentInfo {
-        agent_id: info.agent_id,
+        agent_id: agent_id.into(),
+        guest_agent_id: info.agent_id,
         name: info.name,
         version: info.version,
         supported_events: info.supported_events,
@@ -153,6 +160,26 @@ pub fn agent_info_from_wit(info: AgentInfo) -> super::host::WasmAgentInfo {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// #906: the agent is known by the id the operator loaded it under, not
+    /// the one the guest reports for itself.
+    #[test]
+    fn test_agent_info_uses_the_operator_agent_id() {
+        let guest_info = AgentInfo {
+            agent_id: "guest-says-this".to_string(),
+            name: "Guest".to_string(),
+            version: "1.0.0".to_string(),
+            supported_events: vec!["request_headers".to_string()],
+            max_body_size: 1024,
+            supports_streaming: true,
+        };
+
+        let info = agent_info_from_wit("waf-edge", guest_info);
+        assert_eq!(info.agent_id, "waf-edge");
+        assert_eq!(info.guest_agent_id, "guest-says-this");
+        assert_eq!(info.name, "Guest");
+        assert!(info.supports_streaming);
+    }
 
     #[test]
     fn test_headers_to_wit() {

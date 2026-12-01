@@ -43,6 +43,9 @@ record agent-info {
 }
 ```
 
+The host knows the agent by the id it is loaded under (`WasmAgentInstance::agent_id()`),
+not by `agent-id`. The id the agent reports for itself is kept as `guest_agent_id`.
+
 **Supported events:**
 - `request_headers` - Inspect/modify request headers
 - `request_body` - Inspect request body chunks

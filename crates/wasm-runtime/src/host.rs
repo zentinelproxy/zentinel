@@ -20,8 +20,11 @@ use zentinel_agent_protocol::{AgentResponse, RequestMetadata};
 /// Information about a loaded WASM agent.
 #[derive(Debug, Clone)]
 pub struct WasmAgentInfo {
-    /// Agent identifier
+    /// The id the agent is loaded and registered under
     pub agent_id: String,
+    /// The id the agent reports for itself in `get_info`, which may differ
+    /// from `agent_id`
+    pub guest_agent_id: String,
     /// Human-readable name
     pub name: String,
     /// Version string
@@ -76,6 +79,7 @@ impl WasmAgentInstance {
     pub(crate) fn new(
         engine: &Engine,
         component: &Component,
+        agent_id: &str,
         limits: WasmResourceLimits,
         config_json: &str,
     ) -> Result<Self, WasmRuntimeError> {
@@ -108,7 +112,14 @@ impl WasmAgentInstance {
             .map_err(|e| WasmRuntimeError::Instantiation(e.to_string()))?;
 
         // Get agent info
-        let info = Self::call_get_info(&mut store, &agent)?;
+        let info = Self::call_get_info(&mut store, &agent, agent_id)?;
+        if info.guest_agent_id != info.agent_id {
+            debug!(
+                agent_id = %info.agent_id,
+                guest_agent_id = %info.guest_agent_id,
+                "WASM agent reports a different id than it is loaded under"
+            );
+        }
 
         // Configure agent
         Self::call_configure(&mut store, &agent, config_json)?;
@@ -126,13 +137,14 @@ impl WasmAgentInstance {
     fn call_get_info(
         store: &mut Store<AgentState>,
         agent: &Agent,
+        agent_id: &str,
     ) -> Result<WasmAgentInfo, WasmRuntimeError> {
         let handler = agent.zentinel_agent_handler();
         let wit_info = handler
             .call_get_info(store)
             .map_err(|e| WasmRuntimeError::FunctionCall(format!("get_info failed: {}", e)))?;
 
-        Ok(agent_info_from_wit(wit_info))
+        Ok(agent_info_from_wit(agent_id, wit_info))
     }
 
     /// Call configure to initialize the agent.
@@ -157,9 +169,15 @@ impl WasmAgentInstance {
         &self.info
     }
 
-    /// Get agent ID.
+    /// The id the agent is loaded and registered under.
     pub fn agent_id(&self) -> &str {
         &self.info.agent_id
+    }
+
+    /// The id the agent reports for itself, which may differ from
+    /// [`Self::agent_id`].
+    pub fn guest_agent_id(&self) -> &str {
+        &self.info.guest_agent_id
     }
 
     /// Process request headers.
@@ -349,9 +367,8 @@ impl WasmAgentInstance {
 
 /// Builder for creating WASM agent instances.
 pub struct WasmAgentBuilder {
-    // TODO: the id the agent is loaded under is never passed to the instance,
-    // whose `agent_id()` reports what the guest's `get_info` returns instead.
-    #[allow(dead_code)]
+    /// The id the agent is loaded under, reported by the instance's
+    /// `agent_id()`.
     agent_id: String,
     config_json: String,
     limits: WasmResourceLimits,
@@ -385,7 +402,13 @@ impl WasmAgentBuilder {
         engine: &Engine,
         component: &Component,
     ) -> Result<WasmAgentInstance, WasmRuntimeError> {
-        WasmAgentInstance::new(engine, component, self.limits, &self.config_json)
+        WasmAgentInstance::new(
+            engine,
+            component,
+            &self.agent_id,
+            self.limits,
+            &self.config_json,
+        )
     }
 }
 
@@ -412,6 +435,7 @@ mod tests {
     fn test_agent_info() {
         let info = WasmAgentInfo {
             agent_id: "test".to_string(),
+            guest_agent_id: "test".to_string(),
             name: "Test Agent".to_string(),
             version: "1.0.0".to_string(),
             supported_events: vec!["request_headers".to_string()],

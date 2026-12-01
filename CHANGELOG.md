@@ -119,6 +119,15 @@ for details.
   report, on the same connection brings it back; the pool keeps such a
   connection open instead of replacing it. Agents that never send these
   messages are not affected.
+- **An agent's request for a config reload is refused (#905).** A v2 agent's
+  `ConfigUpdateRequest` of type `RequestReload` was answered as accepted, but
+  no reload ever happened. It is now answered with `accepted: false` and an
+  error saying agent-requested reloads are not supported: reloading the
+  proxy's configuration is the operator's (SIGHUP or `auto-reload`). An agent
+  that took the acknowledgement as a reload, or retries until it is accepted,
+  has to stop relying on it. In `zentinel-agent-protocol`,
+  `ConfigUpdateHandler::pending_count()` and `clear_old_pending()` are
+  removed, as the handler no longer keeps such requests.
 
 ### Fixed
 - **Agent health and flow control reach the proxy (#904).** The UDS and gRPC
@@ -139,6 +148,24 @@ for details.
   upstream whose targets all fail their health check. A multiplexed MCP tool
   call whose upstream has no target to select also answers 503 instead of
   502. Fallback on `on-health-failure` is unchanged.
+- **A WASM agent is known by the id it is loaded under (#906).** In
+  `zentinel-wasm-runtime`, `WasmAgentInstance::agent_id()` and
+  `WasmAgentInfo::agent_id` returned the id the guest reported in `get-info`,
+  which could differ from the id the runtime registered it under, so logs and
+  metrics named an agent `get_agent()` did not know. They now return the
+  registered id; the guest's own id is `guest_agent_id`.
+
+### Added
+- **Idle cleanup for the agent connection pool (#906).** In
+  `zentinel-agent-protocol`, `AgentPoolConfig` has `idle_timeout` and
+  `min_connections_per_agent`. With `idle_timeout` set, maintenance closes
+  connections unused for that long, oldest first, down to
+  `min_connections_per_agent` (default 1, at least one). A connection with a
+  request in flight, or with a sticky session or correlation affinity pinned
+  to it, is not closed. The pool opens connections again, up to
+  `connections_per_agent`, when every remaining one is busy. `idle_timeout`
+  defaults to `None`, which keeps every connection open as before; the proxy
+  does not set it.
 
 ### Changed
 - An MCP route's `session-key` is shown as `***` in the configuration's `Debug` and serialized output (for example the simulator's effective configuration).
