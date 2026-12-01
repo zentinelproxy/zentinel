@@ -856,7 +856,8 @@ fn pingora_options(upgrade: bool) -> Opt {
 }
 
 /// How long an h2c listener waits for a connection's HTTP/2 preface (24
-/// bytes, the first thing a prior-knowledge client sends) before refusing it.
+/// bytes, the first thing a prior-knowledge client sends) before refusing it,
+/// unless a listener's `header-timeout-secs` is shorter.
 const H2C_PREFACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A TLS listener that has been built and is ready to be added to the service.
@@ -1377,6 +1378,21 @@ fn run_server(
     // Create proxy service with server options
     let mut server_options = pingora_core::apps::HttpServerOptions::default();
     server_options.keepalive_request_limit = keepalive_request_limit;
+    // Pingora takes these per service, not per listener: the smallest non-zero
+    // value across the listeners applies to all of them (0 = no limit).
+    let smallest_secs = |value: fn(&zentinel_config::ListenerConfig) -> u64| {
+        config
+            .listeners
+            .iter()
+            .map(value)
+            .filter(|secs| *secs > 0)
+            .min()
+            .map(std::time::Duration::from_secs)
+    };
+    let header_timeout = smallest_secs(|l| l.header_timeout_secs);
+    server_options.h1_header_read_timeout = header_timeout;
+    server_options.h2_handshake_timeout = header_timeout;
+    server_options.h2_idle_timeout = smallest_secs(|l| l.h2_idle_timeout_secs);
     //
     // Built by hand rather than with `ProxyServiceBuilder`, which does the
     // same three steps, so the app can be wrapped: `ConnectionLimitedApp`
@@ -1414,6 +1430,10 @@ fn run_server(
     // `http` listeners would start accepting HTTP/2, and h2c ones HTTP/1.1.
     // Apart, `http` listeners are unchanged and h2c ones refuse HTTP/1.1. The
     // sibling app counts connections against the same limits.
+    // The preface is the start of the request: a shorter header timeout
+    // applies to it as well.
+    let h2c_preface_timeout =
+        header_timeout.map_or(H2C_PREFACE_TIMEOUT, |t| t.min(H2C_PREFACE_TIMEOUT));
     let mut h2c_service = h2c_parts.map(|(proxy, mut options)| {
         options.h2c = true;
         let mut http_proxy = pingora_proxy::HttpProxy::new(proxy, server.configuration.clone());
@@ -1423,7 +1443,7 @@ fn run_server(
             "Zentinel Proxy (h2c)".to_string(),
             connection_app
                 .sibling(http_proxy)
-                .requiring_h2_preface(H2C_PREFACE_TIMEOUT),
+                .requiring_h2_preface(h2c_preface_timeout),
         )
     });
     {

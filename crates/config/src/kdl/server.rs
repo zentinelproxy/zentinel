@@ -8,12 +8,12 @@ use zentinel_common::limits::Ipv6PrefixLen;
 use zentinel_common::types::{TlsVersion, TraceIdFormat};
 
 use crate::server::{
-    default_acme_storage, default_graceful_shutdown_timeout, default_keepalive_timeout,
-    default_max_concurrent_streams, default_max_connections, default_renewal_days,
-    default_request_timeout, default_worker_threads, AcmeChallengeType, AcmeConfig, AcmeKeyType,
-    CertFolderReloadMode, DnsProviderConfig, DnsProviderType, ExternalAccountBinding,
-    ListenerConfig, ListenerProtocol, PropagationCheckConfig, ServerConfig, SniCertFolder,
-    SniCertificate, TlsConfig,
+    default_acme_storage, default_graceful_shutdown_timeout, default_h2_idle_timeout,
+    default_header_timeout, default_keepalive_timeout, default_max_concurrent_streams,
+    default_max_connections, default_renewal_days, default_request_timeout, default_worker_threads,
+    AcmeChallengeType, AcmeConfig, AcmeKeyType, CertFolderReloadMode, DnsProviderConfig,
+    DnsProviderType, ExternalAccountBinding, ListenerConfig, ListenerProtocol,
+    PropagationCheckConfig, ServerConfig, SniCertFolder, SniCertificate, TlsConfig,
 };
 use std::time::Duration;
 
@@ -62,6 +62,8 @@ pub(crate) const RECOGNIZED_LISTENER_KEYS: &[&str] = &[
     "keepalive-timeout-secs",
     "max-concurrent-streams",
     "keepalive-max-requests",
+    "header-timeout-secs",
+    "h2-idle-timeout-secs",
     "trusted-proxies",
 ];
 
@@ -310,6 +312,10 @@ pub fn parse_listeners(node: &kdl::KdlNode) -> Result<Vec<ListenerConfig>> {
                     max_concurrent_streams: get_u32_entry(child, "max-concurrent-streams")?
                         .unwrap_or_else(default_max_concurrent_streams),
                     keepalive_max_requests: get_u32_entry(child, "keepalive-max-requests")?,
+                    header_timeout_secs: get_u64_entry(child, "header-timeout-secs")?
+                        .unwrap_or_else(default_header_timeout),
+                    h2_idle_timeout_secs: get_u64_entry(child, "h2-idle-timeout-secs")?
+                        .unwrap_or_else(default_h2_idle_timeout),
                     trusted_proxies,
                 });
             }

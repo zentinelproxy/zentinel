@@ -61,7 +61,27 @@ Port binding configuration.
 | `default-route` | `string` | - | Default route if no match |
 | `request-timeout-secs` | `u64` | `60` | Request timeout |
 | `keepalive-timeout-secs` | `u64` | `75` | Keep-alive timeout |
+| `header-timeout-secs` | `u64` | `30` | Time allowed to receive a request header. See [Connection timeouts](#connection-timeouts) |
+| `h2-idle-timeout-secs` | `u64` | `120` | Idle HTTP/2 connections are closed after this many seconds. See [Connection timeouts](#connection-timeouts) |
 | `max-concurrent-streams` | `u32` | `100` | Not applied ([details](#accepted-but-not-applied)). The listener's HTTP/2 stream limit is not set from it |
+
+#### Connection timeouts
+
+- `header-timeout-secs` is the time allowed to receive a request header. For
+  the first request on a connection it counts from the start of the
+  connection; for later requests on a kept-alive connection it counts from the
+  first byte of the request, so the idle time between requests stays governed
+  by `keepalive-timeout-secs`. A client that has not sent a complete header in
+  time is disconnected. It also bounds the HTTP/2 handshake, and on an `h2c`
+  listener the wait for the HTTP/2 connection preface (which is otherwise 10
+  seconds).
+- `h2-idle-timeout-secs`: idle HTTP/2 connections (no open streams) are
+  closed after this many seconds.
+- `0` disables either limit. The maximum is `86400` (one day).
+- Both are applied to the proxy as a whole rather than per listener: the
+  smallest non-zero value across all listeners is used for every listener.
+- `request-timeout-secs` is separate: it is set once the header has been
+  received, as the read timeout for the rest of the request.
 
 ### TlsConfig
 

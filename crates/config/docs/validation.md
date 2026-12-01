@@ -53,6 +53,8 @@ expected, and so on, is an error and not the setting's default. See
 | `tls` | Required when protocol is `https` or `h2`; an error on `http` (including no `protocol`) and `h2c`. Its certificate and key files must be loadable (see below) |
 | `tls.min-version`, `tls.max-version` | `1.2`, `tls1.2`, `tlsv1.2`, `1.3`, `tls1.3` or `tlsv1.3` (any letter case); any other value is an error. `min-version` must not be above `max-version`; this holds for a listener in a namespace or a service too |
 | `request-timeout-secs` | `> 0` |
+| `header-timeout-secs` | `0` to `86400` (`0` = no limit) |
+| `h2-idle-timeout-secs` | `0` to `86400` (`0` = no limit) |
 
 **At least one listener is required.**
 
@@ -273,6 +275,8 @@ Configuration validation failed:
 |----------|---------|-----------|
 | `request-timeout-secs` | `60` | Standard HTTP timeout |
 | `keepalive-timeout-secs` | `75` | Slightly longer than typical client |
+| `header-timeout-secs` | `30` | Time allowed to receive a request header |
+| `h2-idle-timeout-secs` | `120` | Idle HTTP/2 connections are closed after this |
 | `max-concurrent-streams` | `100` | Not applied ([details](schema.md#accepted-but-not-applied)) |
 
 ### TLS Defaults

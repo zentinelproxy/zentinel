@@ -144,6 +144,25 @@ pub struct ListenerConfig {
     #[serde(default)]
     pub keepalive_max_requests: Option<u32>,
 
+    /// Time allowed to receive a request header, in seconds, counted from the
+    /// start of the connection for its first request and from the first byte
+    /// for later requests on a kept-alive connection. A client that has not
+    /// sent a complete header by then is disconnected. Also bounds the HTTP/2
+    /// connection preface and handshake. `0` disables the limit.
+    ///
+    /// Pingora applies this per proxy service rather than per listener, so the
+    /// smallest non-zero value across the listeners is used for all of them.
+    #[serde(default = "default_header_timeout")]
+    pub header_timeout_secs: u64,
+
+    /// Idle HTTP/2 connections (no open streams) are closed after this many
+    /// seconds. `0` keeps them open until the client closes them.
+    ///
+    /// Like `header_timeout_secs`, the smallest non-zero value across the
+    /// listeners is used for all of them.
+    #[serde(default = "default_h2_idle_timeout")]
+    pub h2_idle_timeout_secs: u64,
+
     /// Peers whose `X-Forwarded-*` headers this listener believes.
     ///
     /// KDL: `trusted-proxies "10.0.0.0/8" "2001:db8::/32" "192.0.2.7"`.
@@ -670,6 +689,14 @@ pub(crate) fn default_graceful_shutdown_timeout() -> u64 {
 
 pub(crate) fn default_request_timeout() -> u64 {
     60
+}
+
+pub(crate) fn default_header_timeout() -> u64 {
+    30
+}
+
+pub(crate) fn default_h2_idle_timeout() -> u64 {
+    120
 }
 
 pub(crate) fn default_keepalive_timeout() -> u64 {

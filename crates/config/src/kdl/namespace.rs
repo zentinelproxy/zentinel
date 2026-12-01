@@ -199,6 +199,8 @@ pub(crate) const RECOGNIZED_SERVICE_LISTENER_KEYS: &[&str] = &[
     "keepalive-timeout-secs",
     "max-concurrent-streams",
     "keepalive-max-requests",
+    "header-timeout-secs",
+    "h2-idle-timeout-secs",
     "trusted-proxies",
 ];
 
@@ -272,6 +274,10 @@ fn parse_single_listener(node: &kdl::KdlNode) -> Result<ListenerConfig> {
         keepalive_timeout_secs: get_u64_entry(node, "keepalive-timeout-secs")?.unwrap_or(75),
         max_concurrent_streams: get_u32_entry(node, "max-concurrent-streams")?.unwrap_or(100),
         keepalive_max_requests: get_u32_entry(node, "keepalive-max-requests")?,
+        header_timeout_secs: get_u64_entry(node, "header-timeout-secs")?
+            .unwrap_or_else(crate::server::default_header_timeout),
+        h2_idle_timeout_secs: get_u64_entry(node, "h2-idle-timeout-secs")?
+            .unwrap_or_else(crate::server::default_h2_idle_timeout),
         trusted_proxies,
     })
 }

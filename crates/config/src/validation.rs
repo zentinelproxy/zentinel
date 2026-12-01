@@ -879,6 +879,9 @@ pub(crate) fn addresses_collide(a: &str, b: &str) -> bool {
     a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
 }
 
+/// Upper bound for a listener's `header-timeout-secs` and `h2-idle-timeout-secs`.
+const MAX_LISTENER_CONNECTION_TIMEOUT_SECS: u64 = 86_400;
+
 fn validate_listeners(config: &Config, route_ids: &HashSet<&str>, errors: &mut Vec<String>) {
     trace!(
         listener_count = config.listeners.len(),
@@ -887,6 +890,18 @@ fn validate_listeners(config: &Config, route_ids: &HashSet<&str>, errors: &mut V
 
     for listener in &config.listeners {
         trace!(listener_id = %listener.id, "Validating listener");
+        for (key, value) in [
+            ("header-timeout-secs", listener.header_timeout_secs),
+            ("h2-idle-timeout-secs", listener.h2_idle_timeout_secs),
+        ] {
+            if value > MAX_LISTENER_CONNECTION_TIMEOUT_SECS {
+                errors.push(format!(
+                    "Listener '{}' sets {} to {}, above the maximum of {} (one day). \
+                     Use 0 to disable the limit.",
+                    listener.id, key, value, MAX_LISTENER_CONNECTION_TIMEOUT_SECS
+                ));
+            }
+        }
         if let Some(ref default_route) = listener.default_route {
             if !route_ids.contains(default_route.as_str()) {
                 warn!(
@@ -1794,6 +1809,84 @@ fn build_validation_result(errors: Vec<String>) -> Result<(), validator::Validat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod listener_connection_timeouts {
+        use super::*;
+
+        fn kdl_listener(settings: &str) -> String {
+            format!(
+                "system {{\n  worker-threads 1\n}}\n\
+                 listeners {{\n  listener \"http\" {{\n    address \"127.0.0.1:8080\"\n\
+                 \x20   protocol \"http\"\n{settings}\n  }}\n}}\n\
+                 upstreams {{\n  upstream \"b\" {{\n    target \"127.0.0.1:9000\"\n  }}\n}}\n\
+                 routes {{\n  route \"r\" {{\n    matches {{\n      path-prefix \"/\"\n    }}\n\
+                 \x20   upstream \"b\"\n  }}\n}}\n"
+            )
+        }
+
+        #[test]
+        fn kdl_defaults() {
+            let config = Config::from_kdl(&kdl_listener("")).expect("should parse");
+            assert_eq!(config.listeners[0].header_timeout_secs, 30);
+            assert_eq!(config.listeners[0].h2_idle_timeout_secs, 120);
+            config.validate().expect("defaults validate");
+        }
+
+        #[test]
+        fn kdl_values_are_read_and_zero_disables() {
+            let config = Config::from_kdl(&kdl_listener(
+                "    header-timeout-secs 5\n    h2-idle-timeout-secs 0",
+            ))
+            .expect("should parse");
+            assert_eq!(config.listeners[0].header_timeout_secs, 5);
+            assert_eq!(config.listeners[0].h2_idle_timeout_secs, 0);
+            config.validate().expect("valid values");
+        }
+
+        #[test]
+        fn kdl_value_above_maximum_is_rejected() {
+            for key in ["header-timeout-secs", "h2-idle-timeout-secs"] {
+                let config = Config::from_kdl(&kdl_listener(&format!("    {key} 86401")))
+                    .expect("should parse");
+                let message = config.validate().expect_err("too large").to_string();
+                assert!(message.contains(key), "{message}");
+            }
+            let config = Config::from_kdl(&kdl_listener("    header-timeout-secs 86400"))
+                .expect("should parse");
+            config.validate().expect("the maximum itself is allowed");
+        }
+
+        #[test]
+        fn kdl_negative_value_is_rejected() {
+            assert!(Config::from_kdl(&kdl_listener("    header-timeout-secs -1")).is_err());
+        }
+
+        #[test]
+        fn json_and_toml_defaults_and_values() {
+            let mut value = serde_json::to_value(Config::default_for_testing()).unwrap();
+            let listener = value["listeners"][0].as_object_mut().unwrap();
+            listener.remove("header_timeout_secs");
+            listener.remove("h2_idle_timeout_secs");
+            let config = Config::from_json(&value.to_string()).expect("json loads");
+            assert_eq!(config.listeners[0].header_timeout_secs, 30);
+            assert_eq!(config.listeners[0].h2_idle_timeout_secs, 120);
+
+            value["listeners"][0]["header_timeout_secs"] = 7.into();
+            value["listeners"][0]["h2_idle_timeout_secs"] = 90_000.into();
+            let config = Config::from_json(&value.to_string()).expect("json loads");
+            assert_eq!(config.listeners[0].header_timeout_secs, 7);
+            let message = config.validate().expect_err("too large").to_string();
+            assert!(message.contains("h2-idle-timeout-secs"), "{message}");
+
+            let mut config = Config::default_for_testing();
+            config.listeners[0].header_timeout_secs = 9;
+            config.listeners[0].h2_idle_timeout_secs = 60;
+            let toml = toml::to_string(&config).expect("serializes to toml");
+            let config = Config::from_toml(&toml).expect("toml loads");
+            assert_eq!(config.listeners[0].header_timeout_secs, 9);
+            assert_eq!(config.listeners[0].h2_idle_timeout_secs, 60);
+        }
+    }
 
     /// A listener's `max-concurrent-streams` and the `logging` level and format
     /// are reported from the source of a KDL file. A configuration read from
@@ -4777,6 +4870,8 @@ mod tests {
             keepalive_timeout_secs: 75,
             max_concurrent_streams: 100,
             keepalive_max_requests: None,
+            header_timeout_secs: 30,
+            h2_idle_timeout_secs: 120,
             trusted_proxies: Vec::new(),
         };
 

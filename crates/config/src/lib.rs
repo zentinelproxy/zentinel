@@ -1052,6 +1052,8 @@ impl Config {
                 keepalive_timeout_secs: 75,
                 max_concurrent_streams: 100,
                 keepalive_max_requests: None,
+                header_timeout_secs: 30,
+                h2_idle_timeout_secs: 120,
                 trusted_proxies: Vec::new(),
             }],
             routes: vec![RouteConfig {
