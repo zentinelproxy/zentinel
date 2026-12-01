@@ -204,6 +204,8 @@ fn test_config(config_path: Option<&str>, strict: bool) -> Result<()> {
     // loaded, so this is an error here too, with or without `--strict`.
     check_tls_listeners(&config).context("Configuration validation failed")?;
 
+    check_api_schemas(&config)?;
+
     let geo_databases = open_geo_databases(&config)?;
     if geo_databases > 0 {
         info!("  - {} geo filter database(s) open", geo_databases);
@@ -270,6 +272,20 @@ fn open_geo_databases(config: &Config) -> Result<usize> {
     let manager = zentinel_proxy::geo_filter::GeoFilterManager::from_config(&lowered)
         .context("Geo filter database check failed")?;
     Ok(manager.filter_ids().len())
+}
+
+/// Build the API schema validator of every route, as the proxy does at
+/// startup.
+///
+/// A configuration that passes `test` or `validate` then does not stop
+/// startup on a `schema-file` that cannot be read or a schema that does not
+/// compile. The routes of namespaces and services are included, under the ids
+/// the proxy gives them.
+fn check_api_schemas(config: &Config) -> Result<()> {
+    let (lowered, _) = config.lower_scopes_reporting();
+    zentinel_proxy::validation::build_route_validators(&lowered)
+        .map(|_| ())
+        .context("API schema check failed")
 }
 
 /// Settings in the configuration file that no parser applies.
@@ -357,6 +373,8 @@ fn validate_config(
         .context("Configuration schema validation failed")?;
 
     println!("✓ Configuration schema valid");
+
+    check_api_schemas(&config)?;
 
     let geo_databases = open_geo_databases(&config)?;
     if geo_databases > 0 {

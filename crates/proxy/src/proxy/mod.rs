@@ -52,8 +52,8 @@ use crate::inference::{InferenceRateLimitManager, InferenceRoute};
 use crate::logging::{LogManager, SharedLogManager};
 use crate::rate_limit::{RateLimitConfig, RateLimitManager};
 use crate::reload::{
-    ConfigManager, GeoDatabaseValidator, GracefulReloadCoordinator, McpCredentialsValidator,
-    ReloadEvent, RouteMatcherValidator, RouteValidator, UpstreamValidator,
+    ApiSchemaValidator, ConfigManager, GeoDatabaseValidator, GracefulReloadCoordinator,
+    McpCredentialsValidator, ReloadEvent, RouteMatcherValidator, RouteValidator, UpstreamValidator,
 };
 use crate::routing::RouteMatcher;
 
@@ -278,7 +278,9 @@ impl ZentinelProxy {
 
         // Initialize service type components. Built before the reload
         // handler, which rebuilds them from every reloaded config (#572).
-        let route_components = RouteComponents::from_config(&config);
+        // An API schema that cannot be read or compiled stops startup; its
+        // route is not served without validation.
+        let route_components = RouteComponents::from_config(&config)?;
         let error_handlers = route_components.error_handlers.clone();
         let validators = route_components.validators.clone();
         let static_servers = route_components.static_servers.clone();
@@ -483,6 +485,12 @@ impl ZentinelProxy {
         // so a configuration with one is rejected and the current one kept.
         config_manager
             .add_validator(Box::new(McpCredentialsValidator))
+            .await;
+        // An API schema that cannot be read or compiled would leave its route
+        // without validation, so a configuration with one is rejected and the
+        // current one kept.
+        config_manager
+            .add_validator(Box::new(ApiSchemaValidator))
             .await;
     }
 
@@ -733,6 +741,56 @@ impl ZentinelProxy {
                         }
                     };
 
+                    // Build each route's error pages, API schema validator and
+                    // static file server, and change nothing unless all of
+                    // them build, as for the geo databases. A schema that
+                    // could not be built when the configuration was validated
+                    // is rejected there (`ApiSchemaValidator`); this covers one
+                    // that has changed since.
+                    let built_components = {
+                        let config = Arc::clone(&new_config);
+                        match tokio::task::spawn_blocking(move || RouteComponents::build(&config))
+                            .await
+                        {
+                            Ok(built) => built,
+                            Err(e) => {
+                                Err(anyhow::anyhow!("the route components were not built: {e}"))
+                            }
+                        }
+                    };
+                    let built_components = match built_components {
+                        Ok(built) => built,
+                        // Already the previous configuration: rolling back
+                        // again would loop.
+                        Err(e) if rolled_back => {
+                            error!(
+                                error = %e,
+                                "Route components of the rolled-back configuration cannot be \
+                                 built; the ones in use, routes, rate limiters, health checks \
+                                 and upstream pools left unchanged"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            error!(
+                                error = %format!("{e:#}"),
+                                "Route components of the reloaded configuration cannot be \
+                                 built; rolling back"
+                            );
+                            if let Err(e) = config_manager_clone
+                                .rollback(format!("route components: {e:#}"))
+                                .await
+                            {
+                                error!(
+                                    error = %e,
+                                    "Rollback failed; routes, rate limiters, health checks \
+                                     and upstream pools left unchanged"
+                                );
+                            }
+                            continue;
+                        }
+                    };
+
                     // Build the upstream pools the new routes will use. They go in
                     // before the routes do, and a service-discovery lookup can take
                     // a while, so this happens before the reload lock is taken.
@@ -795,7 +853,9 @@ impl ZentinelProxy {
                     // reload had none and a changed one kept its old ones
                     // (#572). The ones of a route the new configuration drops
                     // stay until those routes are gone.
-                    let mut component_changes = route_components.reconcile(&new_config).await;
+                    let mut component_changes = route_components
+                        .reconcile_built(&new_config, built_components)
+                        .await;
 
                     // Rate limiters were built once at startup, so a changed,
                     // added or removed limit (route filter or policy, `global`,
@@ -1482,17 +1542,26 @@ type RouteComponentMaps = (
 
 impl RouteComponents {
     /// The components of every route in `config`.
-    pub(crate) fn from_config(config: &Config) -> Self {
-        let (error_handlers, validators, static_servers) = Self::build(config);
-        Self {
+    ///
+    /// Fails when an API schema validator cannot be built.
+    pub(crate) fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let (error_handlers, validators, static_servers) = Self::build(config)?;
+        Ok(Self {
             error_handlers: Registry::from_map(error_handlers),
             validators: Registry::from_map(validators),
             static_servers: Registry::from_map(static_servers),
             settings: Arc::new(std::sync::Mutex::new(Self::settings(config))),
-        }
+        })
     }
 
-    /// Build the components of every route in `config` and put them in place of
+    /// [`Self::build`] then [`Self::reconcile_built`].
+    #[cfg(test)]
+    pub(crate) async fn reconcile(&self, config: &Config) -> RouteComponentChanges {
+        let built = Self::build(config).expect("route components build");
+        self.reconcile_built(config, built).await
+    }
+
+    /// Put the components built for `config` ([`Self::build`]) in place of
     /// those the routes had: a route whose new settings give it no component
     /// of a kind (an `api-schema` taken out, a static route now served by a
     /// handler) loses its old one. The components of routes `config` does not
@@ -1506,7 +1575,11 @@ impl RouteComponents {
     /// `api-schema`, `static-files`); components hold no state, so unchanged
     /// routes are rebuilt all the same. The returned counts have `removed` at
     /// zero.
-    pub(crate) async fn reconcile(&self, config: &Config) -> RouteComponentChanges {
+    pub(crate) async fn reconcile_built(
+        &self,
+        config: &Config,
+        built: RouteComponentMaps,
+    ) -> RouteComponentChanges {
         let current = Self::settings(config);
         let mut changes = RouteComponentChanges::default();
         {
@@ -1524,7 +1597,7 @@ impl RouteComponents {
         }
 
         let listed = Self::listed(config);
-        let (error_handlers, validators, static_servers) = Self::build(config);
+        let (error_handlers, validators, static_servers) = built;
         Self::install(&self.error_handlers, &listed, error_handlers).await;
         Self::install(&self.validators, &listed, validators).await;
         Self::install(&self.static_servers, &listed, static_servers).await;
@@ -1619,9 +1692,12 @@ impl RouteComponents {
             .collect()
     }
 
-    fn build(config: &Config) -> RouteComponentMaps {
+    /// Build the components of every route in `config`. Fails when an API
+    /// schema validator cannot be built: its route must not be served
+    /// without one.
+    pub(crate) fn build(config: &Config) -> anyhow::Result<RouteComponentMaps> {
         let mut error_handlers_map = HashMap::new();
-        let mut validators_map = HashMap::new();
+        let validators_map = crate::validation::build_route_validators(config)?;
         let mut static_servers_map = HashMap::new();
 
         for route in &config.routes {
@@ -1634,24 +1710,6 @@ impl RouteComponents {
             // the default for its service type.
             let handler = ErrorHandler::new(route.service_type.clone(), route.error_pages.clone());
             error_handlers_map.insert(route.id.clone(), Arc::new(handler));
-
-            // Initialize schema validator for API routes
-            if route.service_type == zentinel_config::ServiceType::Api {
-                if let Some(ref api_schema) = route.api_schema {
-                    match SchemaValidator::new(api_schema.clone()) {
-                        Ok(validator) => {
-                            validators_map.insert(route.id.clone(), Arc::new(validator));
-                            debug!("Initialized schema validator for route: {}", route.id);
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to initialize schema validator for route {}: {}",
-                                route.id, e
-                            );
-                        }
-                    }
-                }
-            }
 
             // Initialize static file server for static routes
             if route.service_type == zentinel_config::ServiceType::Static {
@@ -1668,7 +1726,7 @@ impl RouteComponents {
             }
         }
 
-        (error_handlers_map, validators_map, static_servers_map)
+        Ok((error_handlers_map, validators_map, static_servers_map))
     }
 }
 
@@ -2688,7 +2746,7 @@ mod reload_rollback_tests {
             let limits = Arc::new(ZentinelProxy::initialize_rate_limiters(&config));
             let cache = Arc::new(ZentinelProxy::initialize_cache_manager(&config));
             let inference = Arc::new(ZentinelProxy::initialize_inference_rate_limiters(&config));
-            let components = RouteComponents::from_config(&config);
+            let components = RouteComponents::from_config(&config).expect("config A builds");
             let health = Arc::new(HealthCheckRunner::new());
             let mut initial_pools = HashMap::new();
             for (id, upstream) in &config.upstreams {
@@ -3950,7 +4008,7 @@ mod reload_rollback_tests {
             ("new", Served::Api),
         ]))
         .expect("the second config parses");
-        let components = RouteComponents::from_config(&before);
+        let components = RouteComponents::from_config(&before).expect("components build");
 
         let changes = components.reconcile(&after).await;
         assert_eq!(

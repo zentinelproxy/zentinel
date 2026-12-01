@@ -630,14 +630,21 @@ fn validate_mcp_authorization(config: &Config, errors: &mut Vec<String>) {
     }
 }
 
-/// Compile every inline `request-schema` / `response-schema` the way the proxy
-/// will.
+/// Check every `api-schema` as far as can be done without reading files.
 ///
-/// The proxy compiles them when it builds a route, and a schema that did not
-/// compile used to cost only a startup warning: the route then ran with no
-/// validation at all, so `api-schema` failed open on a security control while
-/// `zentinel test` reported the file fine (#524). Rejecting it here makes
-/// `test`, startup and reload all refuse it.
+/// - Every inline `request-schema` / `response-schema` must compile the way
+///   the proxy will compile it. The proxy compiles them when it builds a
+///   route, and a schema that did not compile used to cost only a startup
+///   warning: the route then ran with no validation at all, while `zentinel
+///   test` reported the file fine (#524).
+/// - An inline OpenAPI document (`schema-content`) must parse, as JSON or
+///   YAML, and be an OpenAPI 3 document with `paths`.
+/// - `validate-responses #true` is refused: responses are not validated, and
+///   a setting that reads as if they were is worse than none.
+///
+/// A `schema-file` is read, and every schema in an OpenAPI document compiled,
+/// where the proxy builds its validators: at startup, on reload and in
+/// `zentinel test`, each of which refuses a configuration where that fails.
 #[cfg(feature = "runtime")]
 fn validate_api_schemas(config: &Config, errors: &mut Vec<String>) {
     for route in &config.routes {
@@ -658,7 +665,56 @@ fn validate_api_schemas(config: &Config, errors: &mut Vec<String>) {
                 }
             }
         }
+        if let Some(content) = &api_schema.schema_content {
+            if let Err(e) = check_openapi_document(content) {
+                errors.push(format!(
+                    "Route '{}' api-schema schema-content is not usable: {}.",
+                    route.id, e
+                ));
+            }
+        }
+        if api_schema.schema_file.is_some() && api_schema.schema_content.is_some() {
+            errors.push(format!(
+                "Route '{}' api-schema has both schema-file and schema-content; use one.",
+                route.id
+            ));
+        }
+        if api_schema.validate_responses {
+            errors.push(format!(
+                "Route '{}' api-schema sets validate-responses #true, which is not supported \
+                 yet: responses are not validated. Remove it or set it to #false.",
+                route.id
+            ));
+        }
     }
+}
+
+/// Whether `content` is an OpenAPI 3 document (JSON or YAML) with a `paths`
+/// mapping.
+#[cfg(feature = "runtime")]
+fn check_openapi_document(content: &str) -> Result<(), String> {
+    let document: serde_yaml::Value = match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(json) => serde_yaml::to_value(json).map_err(|e| e.to_string())?,
+        Err(_) => {
+            serde_yaml::from_str(content).map_err(|e| format!("not valid JSON or YAML: {e}"))?
+        }
+    };
+    let version = document
+        .get("openapi")
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or("it has no 'openapi' version")?;
+    if !version.starts_with("3.") {
+        return Err(format!(
+            "OpenAPI version '{version}' is not supported; use OpenAPI 3.0 or 3.1"
+        ));
+    }
+    if !document
+        .get("paths")
+        .is_some_and(serde_yaml::Value::is_mapping)
+    {
+        return Err("it has no 'paths' mapping".to_string());
+    }
+    Ok(())
 }
 
 fn validate_routes(

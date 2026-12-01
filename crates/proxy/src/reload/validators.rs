@@ -229,6 +229,45 @@ impl ConfigValidator for McpCredentialsValidator {
     }
 }
 
+/// Rejects a configuration with an `api-schema` whose validator cannot be
+/// built: a `schema-file` that cannot be read, a document or schema that
+/// does not parse or compile.
+///
+/// The reload handler builds each API route's validator before the routes go
+/// live, and a route is never served without the validation it was
+/// configured with. Rejected here, the configuration is never stored, and the
+/// proxy keeps running on the current configuration and its validators.
+pub struct ApiSchemaValidator;
+
+#[async_trait::async_trait]
+impl ConfigValidator for ApiSchemaValidator {
+    async fn validate(&self, config: &Config) -> ZentinelResult<()> {
+        // Lowered, so a scoped route is named by the id the proxy gives it.
+        let config = config.lower_scopes();
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::validation::build_route_validators(&config).map(|_| ())
+        })
+        .await;
+        match checked {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(ZentinelError::Config {
+                message: format!("Configuration rejected: {e:#}"),
+                source: None,
+            }),
+            Err(e) => Err(ZentinelError::Config {
+                message: format!(
+                    "Configuration rejected: the check of the API schemas did not finish: {e}"
+                ),
+                source: None,
+            }),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "ApiSchemaValidator"
+    }
+}
+
 /// Upstream configuration validator
 ///
 /// Performs runtime-specific upstream validation. The schema-level validation

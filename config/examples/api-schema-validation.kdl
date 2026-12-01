@@ -52,13 +52,13 @@ routes {
 
         // API schema validation using OpenAPI spec file
         api-schema {
-            // Path to OpenAPI 3.0 or Swagger 2.0 spec (YAML or JSON)
+            // Path to an OpenAPI 3.0 or 3.1 spec (YAML or JSON)
             schema-file "/etc/zentinel/schemas/api-v1-openapi.yaml"
 
             // Validate incoming requests against the spec
             validate-requests #true
 
-            // Optionally validate responses (useful for development)
+            // Response validation is not supported yet; keep this #false
             validate-responses #false
 
             // Strict mode: fail on additional properties not in schema
@@ -155,7 +155,10 @@ routes {
 
         api-schema {
             validate-requests #true
-            validate-responses #true
+            // Response validation is not supported yet; `validate-responses
+            // #true` is refused. The response schema below documents the
+            // expected shape.
+            validate-responses #false
             strict-mode #true
 
             // Request schema for updates

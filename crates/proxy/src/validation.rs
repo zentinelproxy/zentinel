@@ -3,21 +3,27 @@
 //! This module provides JSON Schema validation for API routes,
 //! supporting both request and response validation with OpenAPI integration.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use jsonschema::Validator;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use jsonschema::{Draft, Validator};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use zentinel_config::ApiSchemaConfig;
+use zentinel_config::{ApiSchemaConfig, Config, ServiceType};
 
 /// API schema validator
+///
+/// Everything it validates with is compiled when it is built: the inline
+/// `request-schema` / `response-schema`, and the schema of every operation of
+/// the OpenAPI document (`schema-file` or `schema-content`). A document or
+/// schema that cannot be read or compiled is an error here, so a route never
+/// runs with less validation than it was configured with.
 pub struct SchemaValidator {
     /// Configuration for schema validation
     config: Arc<ApiSchemaConfig>,
@@ -25,73 +31,339 @@ pub struct SchemaValidator {
     request_schema: Option<Arc<Validator>>,
     /// Compiled response schema
     response_schema: Option<Arc<Validator>>,
-    /// OpenAPI specification (if loaded)
+    /// OpenAPI specification (if loaded), compiled
     openapi_spec: Option<OpenApiSpec>,
 }
 
-/// OpenAPI specification
-#[derive(Debug, Clone, Deserialize)]
+/// The HTTP methods an OpenAPI path item can describe.
+const OPENAPI_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// An OpenAPI document, compiled.
 struct OpenApiSpec {
-    #[allow(dead_code)] // Required by deserialization; never read.
-    openapi: String,
-    paths: HashMap<String, PathItem>,
-    #[allow(dead_code)] // Part of the document; not read yet.
-    components: Option<Components>,
+    /// Paths without parameters, by path.
+    literal: HashMap<String, PathSpec>,
+    /// Paths with parameters (`/users/{id}`), most specific first.
+    templated: Vec<(PathTemplate, PathSpec)>,
 }
 
-/// OpenAPI path item
-#[derive(Debug, Clone, Deserialize)]
-struct PathItem {
-    #[serde(default)]
-    get: Option<Operation>,
-    #[serde(default)]
-    post: Option<Operation>,
-    #[serde(default)]
-    put: Option<Operation>,
-    #[serde(default)]
-    delete: Option<Operation>,
-    #[serde(default)]
-    patch: Option<Operation>,
+/// The operations of one OpenAPI path, by lowercase method.
+#[derive(Default)]
+struct PathSpec {
+    operations: HashMap<String, OperationSpec>,
 }
 
-/// OpenAPI operation
-#[derive(Debug, Clone, Deserialize)]
-struct Operation {
-    #[serde(rename = "operationId")]
-    #[allow(dead_code)] // Part of the OpenAPI document; not used.
-    operation_id: Option<String>,
-    #[serde(rename = "requestBody")]
-    request_body: Option<RequestBody>,
-    responses: HashMap<String, ApiResponse>,
+/// One OpenAPI operation, compiled.
+struct OperationSpec {
+    /// The request body it declares, if any.
+    request_body: Option<RequestBodySpec>,
+    /// JSON response schemas by status code (or `default`).
+    responses: HashMap<String, Arc<Validator>>,
 }
 
-/// OpenAPI request body
-#[derive(Debug, Clone, Deserialize)]
-struct RequestBody {
-    #[allow(dead_code)] // Part of the document; not read yet.
-    required: Option<bool>,
-    content: HashMap<String, MediaType>,
+/// The request body of an operation.
+struct RequestBodySpec {
+    /// `requestBody.required`; OpenAPI's default is `false`.
+    required: bool,
+    /// The schema of its JSON media type, if it has one.
+    schema: Option<Arc<Validator>>,
 }
 
-/// OpenAPI response
-#[derive(Debug, Clone, Deserialize)]
-struct ApiResponse {
-    #[allow(dead_code)] // Required by deserialization; never read.
-    description: String,
-    content: Option<HashMap<String, MediaType>>,
+/// A path with parameters, such as `/users/{id}` or `/files/{name}.json`.
+struct PathTemplate {
+    /// Matches a whole request path.
+    pattern: regex::Regex,
+    /// Segments with no parameter in them.
+    literal_segments: usize,
+    /// Characters outside parameters.
+    literal_chars: usize,
 }
 
-/// OpenAPI media type
-#[derive(Debug, Clone, Deserialize)]
-struct MediaType {
-    schema: Option<Value>,
+impl PathTemplate {
+    /// `None` when `path` has no parameter.
+    fn parse(path: &str) -> Result<Option<Self>> {
+        if !path.contains('{') {
+            return Ok(None);
+        }
+        let mut pattern = String::from("^");
+        let mut literal_segments = 0;
+        let mut literal_chars = 0;
+        for (i, segment) in path.split('/').enumerate() {
+            if i > 0 {
+                pattern.push('/');
+            }
+            if !segment.contains('{') {
+                literal_segments += 1;
+            }
+            let mut rest = segment;
+            while let Some(open) = rest.find('{') {
+                let close = rest[open..]
+                    .find('}')
+                    .map(|c| open + c)
+                    .ok_or_else(|| anyhow!("path '{path}' has an unclosed parameter"))?;
+                pattern.push_str(&regex::escape(&rest[..open]));
+                literal_chars += open;
+                pattern.push_str("[^/]+");
+                rest = &rest[close + 1..];
+            }
+            pattern.push_str(&regex::escape(rest));
+            literal_chars += rest.len();
+        }
+        pattern.push('$');
+        let pattern = regex::Regex::new(&pattern)
+            .with_context(|| format!("path '{path}' cannot be matched"))?;
+        Ok(Some(Self {
+            pattern,
+            literal_segments,
+            literal_chars,
+        }))
+    }
 }
 
-/// OpenAPI components
-#[derive(Debug, Clone, Deserialize)]
-struct Components {
-    #[allow(dead_code)] // See `OpenApiSpec::components`.
-    schemas: Option<HashMap<String, Value>>,
+impl OpenApiSpec {
+    /// Compile `document`: every operation's request body schema (and, when
+    /// `with_responses`, its JSON response schemas), each with the
+    /// document's `components` available to `$ref`.
+    fn compile(document: &Value, with_responses: bool) -> Result<Self> {
+        let version = document
+            .get("openapi")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("not an OpenAPI 3 document: it has no 'openapi' version"))?;
+        let draft = if version.starts_with("3.0") {
+            Draft::Draft7
+        } else if version.starts_with("3.") {
+            Draft::Draft202012
+        } else {
+            bail!("OpenAPI version '{version}' is not supported; use OpenAPI 3.0 or 3.1");
+        };
+        let paths = document
+            .get("paths")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow!("the OpenAPI document has no 'paths' object"))?;
+        let compiler = SpecCompiler { document, draft };
+
+        let mut literal = HashMap::new();
+        let mut templated = Vec::new();
+        for (path, item) in paths {
+            let item = compiler.resolve(item, &format!("path '{path}'"))?;
+            let mut spec = PathSpec::default();
+            for method in OPENAPI_METHODS {
+                let Some(operation) = item.get(method) else {
+                    continue;
+                };
+                let place = format!("{} {path}", method.to_uppercase());
+                let operation = compiler.operation(operation, with_responses, &place)?;
+                spec.operations.insert(method.to_string(), operation);
+            }
+            match PathTemplate::parse(path)? {
+                Some(template) => templated.push((template, spec)),
+                None => {
+                    literal.insert(path.clone(), spec);
+                }
+            }
+        }
+        // The template with the most literal segments, then the most literal
+        // characters, wins; a literal path always beats a template.
+        templated.sort_by(|(a, _), (b, _)| {
+            b.literal_segments
+                .cmp(&a.literal_segments)
+                .then(b.literal_chars.cmp(&a.literal_chars))
+        });
+        Ok(Self { literal, templated })
+    }
+
+    /// The operation for `method` on the request path `path`.
+    fn operation(&self, path: &str, method: &str) -> Option<&OperationSpec> {
+        let method = method.to_ascii_lowercase();
+        let spec = self.literal.get(path).or_else(|| {
+            self.templated
+                .iter()
+                .find(|(template, _)| template.pattern.is_match(path))
+                .map(|(_, spec)| spec)
+        })?;
+        spec.operations.get(&method)
+    }
+}
+
+/// Compiles the schemas of one OpenAPI document.
+struct SpecCompiler<'a> {
+    document: &'a Value,
+    draft: Draft,
+}
+
+impl SpecCompiler<'_> {
+    /// Follow a local `$ref` (`#/...`) of an OpenAPI object (path item,
+    /// request body, response), up to a few levels.
+    fn resolve<'v>(&'v self, mut value: &'v Value, place: &str) -> Result<&'v Value> {
+        for _ in 0..8 {
+            let Some(reference) = value.get("$ref").and_then(Value::as_str) else {
+                return Ok(value);
+            };
+            let pointer = reference.strip_prefix('#').ok_or_else(|| {
+                anyhow!(
+                    "{place}: only references within the document are supported ('{reference}')"
+                )
+            })?;
+            value = self
+                .document
+                .pointer(pointer)
+                .ok_or_else(|| anyhow!("{place}: reference '{reference}' does not resolve"))?;
+        }
+        bail!("{place}: too many nested references")
+    }
+
+    fn operation(
+        &self,
+        operation: &Value,
+        with_responses: bool,
+        place: &str,
+    ) -> Result<OperationSpec> {
+        let request_body = match operation.get("requestBody") {
+            None => None,
+            Some(body) => {
+                let body = self.resolve(body, &format!("{place} requestBody"))?;
+                let required = match body.get("required") {
+                    None => false,
+                    Some(Value::Bool(required)) => *required,
+                    Some(_) => bail!("{place}: requestBody 'required' is not a boolean"),
+                };
+                let schema = match json_media_schema(body.get("content")) {
+                    Some(schema) => Some(Arc::new(
+                        self.compile(schema)
+                            .with_context(|| format!("{place}: request body schema"))?,
+                    )),
+                    None => None,
+                };
+                Some(RequestBodySpec { required, schema })
+            }
+        };
+
+        let mut responses = HashMap::new();
+        if with_responses {
+            if let Some(declared) = operation.get("responses").and_then(Value::as_object) {
+                for (status, response) in declared {
+                    let response = self.resolve(response, &format!("{place} response {status}"))?;
+                    if let Some(schema) = json_media_schema(response.get("content")) {
+                        let validator = self
+                            .compile(schema)
+                            .with_context(|| format!("{place}: response {status} schema"))?;
+                        responses.insert(status.clone(), Arc::new(validator));
+                    }
+                }
+            }
+        }
+        Ok(OperationSpec {
+            request_body,
+            responses,
+        })
+    }
+
+    /// Compile one schema of the document. It is compiled as a document of
+    /// its own that also holds the OpenAPI document's `components`, so a
+    /// `$ref` to `#/components/...` resolves as it would in the OpenAPI
+    /// document.
+    fn compile(&self, schema: &Value) -> Result<Validator> {
+        let root = match (schema, self.document.get("components")) {
+            (Value::Object(object), Some(components)) => {
+                if object.contains_key("components") {
+                    bail!("a schema with a 'components' keyword is not supported");
+                }
+                let mut object = object.clone();
+                object.insert("components".to_string(), components.clone());
+                Value::Object(object)
+            }
+            _ => schema.clone(),
+        };
+        jsonschema::options()
+            .with_draft(self.draft)
+            .build(&root)
+            .map_err(|e| anyhow!("not a valid JSON Schema: {e}"))
+    }
+}
+
+/// The schema of the JSON media type in an OpenAPI `content` map:
+/// `application/json`, else the first JSON one (`application/json;...`,
+/// `application/*+json`).
+fn json_media_schema(content: Option<&Value>) -> Option<&Value> {
+    let content = content?.as_object()?;
+    let is_json = |media: &str| {
+        let media = media.split(';').next().unwrap_or("").trim();
+        media.eq_ignore_ascii_case("application/json") || media.ends_with("+json")
+    };
+    content
+        .get("application/json")
+        .or_else(|| {
+            content
+                .iter()
+                .find(|(media, _)| is_json(media))
+                .map(|(_, v)| v)
+        })?
+        .get("schema")
+}
+
+/// Parse an OpenAPI document, JSON or YAML.
+fn parse_document(text: &str, yaml: bool) -> Result<Value> {
+    if !yaml {
+        if let Ok(value) = serde_json::from_str(text) {
+            return Ok(value);
+        }
+    }
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(text).map_err(|e| anyhow!("not valid JSON or YAML: {e}"))?;
+    yaml_to_json(value)
+}
+
+/// A YAML value as JSON. Mapping keys that are numbers or booleans (an
+/// unquoted `200:` under `responses`) become strings.
+fn yaml_to_json(value: serde_yaml::Value) -> Result<Value> {
+    use serde_yaml::Value as Y;
+    Ok(match value {
+        Y::Null => Value::Null,
+        Y::Bool(b) => Value::Bool(b),
+        Y::Number(n) => serde_json::to_value(&n)?,
+        Y::String(s) => Value::String(s),
+        Y::Sequence(items) => {
+            Value::Array(items.into_iter().map(yaml_to_json).collect::<Result<_>>()?)
+        }
+        Y::Mapping(mapping) => {
+            let mut object = Map::new();
+            for (key, value) in mapping {
+                let key = match key {
+                    Y::String(s) => s,
+                    Y::Number(n) => n.to_string(),
+                    Y::Bool(b) => b.to_string(),
+                    other => bail!("unsupported mapping key {other:?}"),
+                };
+                object.insert(key, yaml_to_json(value)?);
+            }
+            Value::Object(object)
+        }
+        Y::Tagged(tagged) => yaml_to_json(tagged.value)?,
+    })
+}
+
+/// Build the schema validator of every route that has one: the API routes
+/// with an `api-schema`.
+///
+/// Fails, naming the route, when any of them cannot be built. The proxy
+/// builds them this way at startup and on reload, and `zentinel test` runs
+/// it too, so a schema that cannot be read or compiled stops all three
+/// rather than leaving its route without validation.
+pub fn build_route_validators(config: &Config) -> Result<HashMap<String, Arc<SchemaValidator>>> {
+    let mut validators = HashMap::new();
+    for route in &config.routes {
+        if route.service_type != ServiceType::Api {
+            continue;
+        }
+        let Some(api_schema) = &route.api_schema else {
+            continue;
+        };
+        let validator = SchemaValidator::new(api_schema.clone())
+            .with_context(|| format!("route '{}': api-schema", route.id))?;
+        validators.insert(route.id.clone(), Arc::new(validator));
+    }
+    Ok(validators)
 }
 
 /// Validation error response
@@ -113,6 +385,10 @@ pub struct ValidationErrorDetail {
 
 impl SchemaValidator {
     /// Create a new schema validator
+    ///
+    /// Reads and compiles the OpenAPI document (`schema-file` or
+    /// `schema-content`) and the inline schemas. Any of them that cannot be
+    /// read or compiled is an error.
     pub fn new(config: ApiSchemaConfig) -> Result<Self> {
         let mut validator = Self {
             config: Arc::new(config.clone()),
@@ -121,9 +397,19 @@ impl SchemaValidator {
             openapi_spec: None,
         };
 
-        // Load OpenAPI specification if provided
-        if let Some(ref schema_file) = config.schema_file {
-            validator.load_openapi_spec(schema_file)?;
+        let document = match (&config.schema_file, &config.schema_content) {
+            (Some(_), Some(_)) => {
+                bail!("schema-file and schema-content are mutually exclusive")
+            }
+            (Some(path), None) => Some(Self::read_openapi_file(path)?),
+            (None, Some(content)) => {
+                Some(parse_document(content, false).context("schema-content")?)
+            }
+            (None, None) => None,
+        };
+        if let Some(document) = document {
+            let spec = OpenApiSpec::compile(&document, config.validate_responses)?;
+            validator.openapi_spec = Some(spec);
         }
 
         // Compile request schema if provided
@@ -139,20 +425,16 @@ impl SchemaValidator {
         Ok(validator)
     }
 
-    /// Load OpenAPI specification from file
-    fn load_openapi_spec(&mut self, path: &Path) -> Result<()> {
+    /// Read and parse the OpenAPI document at `path`: YAML for a `.yaml` /
+    /// `.yml` file, JSON otherwise.
+    fn read_openapi_file(path: &Path) -> Result<Value> {
         let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read OpenAPI spec: {:?}", path))?;
-
-        let spec: OpenApiSpec = if path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
-            serde_yaml::from_str(&content)?
-        } else {
-            serde_json::from_str(&content)?
-        };
-
+            .with_context(|| format!("failed to read schema-file {}", path.display()))?;
+        let yaml = path.extension().is_some_and(|e| e == "yaml" || e == "yml");
+        let document = parse_document(&content, yaml)
+            .with_context(|| format!("schema-file {}", path.display()))?;
         info!("Loaded OpenAPI specification from {:?}", path);
-        self.openapi_spec = Some(spec);
-        Ok(())
+        Ok(document)
     }
 
     /// Compile a JSON schema
@@ -162,6 +444,13 @@ impl SchemaValidator {
     }
 
     /// Validate a request
+    ///
+    /// With an inline `request-schema`, the body (`null` when empty) is
+    /// validated against it. With an OpenAPI document, the operation is found
+    /// by method and path (a literal path before a templated one); an empty
+    /// body is refused when its `requestBody` is `required` and accepted
+    /// otherwise, and any other body is validated against the schema of the
+    /// JSON media type.
     pub async fn validate_request<B>(
         &self,
         request: &Request<B>,
@@ -180,27 +469,37 @@ impl SchemaValidator {
             serde_json::from_slice(body).map_err(|e| self.create_parsing_error(e, request_id))?
         };
 
-        // Get the appropriate schema
-        let schema = if let Some(ref request_schema) = self.request_schema {
-            request_schema.clone()
-        } else if let Some(ref spec) = self.openapi_spec {
-            // Try to find schema from OpenAPI spec
-            match self.get_request_schema_from_spec(spec, path, request.method().as_str()) {
-                Some(s) => Arc::new(Self::compile_schema(&s)?),
-                None => {
-                    debug!("No schema found for {} {}", request.method(), path);
-                    return Ok(());
-                }
-            }
-        } else {
+        if let Some(ref request_schema) = self.request_schema {
+            return self.validate_against_schema(request_schema, &json_body, request_id);
+        }
+        let Some(ref spec) = self.openapi_spec else {
             // No schema configured
             return Ok(());
         };
-
-        // Validate against schema
-        self.validate_against_schema(&schema, &json_body, request_id)?;
-
-        Ok(())
+        let Some(request_body) = spec
+            .operation(path, request.method().as_str())
+            .and_then(|operation| operation.request_body.as_ref())
+        else {
+            debug!("No schema found for {} {}", request.method(), path);
+            return Ok(());
+        };
+        if body.is_empty() {
+            if request_body.required {
+                return Err(self.create_validation_error(
+                    vec![ValidationErrorDetail {
+                        field: "$".to_string(),
+                        message: "a request body is required".to_string(),
+                        value: None,
+                    }],
+                    request_id,
+                ));
+            }
+            return Ok(());
+        }
+        match request_body.schema {
+            Some(ref schema) => self.validate_against_schema(schema, &json_body, request_id),
+            None => Ok(()),
+        }
     }
 
     /// Validate a response
@@ -225,11 +524,17 @@ impl SchemaValidator {
 
         // Get the appropriate schema
         let schema = if let Some(ref response_schema) = self.response_schema {
-            response_schema.clone()
+            response_schema
         } else if let Some(ref spec) = self.openapi_spec {
-            // Try to find schema from OpenAPI spec
-            match self.get_response_schema_from_spec(spec, path, method, status.as_u16()) {
-                Some(s) => Arc::new(Self::compile_schema(&s)?),
+            // Exact status code first, then default
+            let found = spec.operation(path, method).and_then(|operation| {
+                operation
+                    .responses
+                    .get(&status.as_u16().to_string())
+                    .or_else(|| operation.responses.get("default"))
+            });
+            match found {
+                Some(schema) => schema,
                 None => {
                     debug!(
                         "No schema found for {} {} response {}",
@@ -244,7 +549,7 @@ impl SchemaValidator {
         };
 
         // Validate against schema
-        self.validate_against_schema(&schema, &json_body, request_id)?;
+        self.validate_against_schema(schema, &json_body, request_id)?;
 
         Ok(())
     }
@@ -342,57 +647,6 @@ impl SchemaValidator {
             Value::Object(obj) => obj.values().any(|v| self.has_empty_strings(v)),
             _ => false,
         }
-    }
-
-    /// Get request schema from OpenAPI spec
-    fn get_request_schema_from_spec(
-        &self,
-        spec: &OpenApiSpec,
-        path: &str,
-        method: &str,
-    ) -> Option<Value> {
-        let path_item = spec.paths.get(path)?;
-        let operation = match method.to_lowercase().as_str() {
-            "get" => path_item.get.as_ref(),
-            "post" => path_item.post.as_ref(),
-            "put" => path_item.put.as_ref(),
-            "delete" => path_item.delete.as_ref(),
-            "patch" => path_item.patch.as_ref(),
-            _ => None,
-        }?;
-
-        let request_body = operation.request_body.as_ref()?;
-        let media_type = request_body.content.get("application/json")?;
-        media_type.schema.clone()
-    }
-
-    /// Get response schema from OpenAPI spec
-    fn get_response_schema_from_spec(
-        &self,
-        spec: &OpenApiSpec,
-        path: &str,
-        method: &str,
-        status: u16,
-    ) -> Option<Value> {
-        let path_item = spec.paths.get(path)?;
-        let operation = match method.to_lowercase().as_str() {
-            "get" => path_item.get.as_ref(),
-            "post" => path_item.post.as_ref(),
-            "put" => path_item.put.as_ref(),
-            "delete" => path_item.delete.as_ref(),
-            "patch" => path_item.patch.as_ref(),
-            _ => None,
-        }?;
-
-        // Try exact status code first, then default
-        let response = operation
-            .responses
-            .get(&status.to_string())
-            .or_else(|| operation.responses.get("default"))?;
-
-        let content = response.content.as_ref()?;
-        let media_type = content.get("application/json")?;
-        media_type.schema.clone()
     }
 
     /// Create a parsing error response

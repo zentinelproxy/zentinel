@@ -4862,6 +4862,92 @@ mod tests {
         );
     }
 
+    fn api_schema_config(api_schema: &str) -> crate::Config {
+        crate::Config::from_kdl(&format!(
+            r#"
+            system {{ worker-threads 1 }}
+            listeners {{
+                listener "http" {{
+                    address "127.0.0.1:8080"
+                    protocol "http"
+                }}
+            }}
+            routes {{
+                route "api" {{
+                    matches {{ path-prefix "/api" }}
+                    upstream "backend"
+                    api-schema {{
+{api_schema}
+                    }}
+                }}
+            }}
+            upstreams {{
+                upstream "backend" {{ target "127.0.0.1:3000"; }}
+            }}
+        "#
+        ))
+        .unwrap()
+    }
+
+    /// An inline OpenAPI document must parse and be an OpenAPI 3 document.
+    #[test]
+    fn schema_content_must_be_an_openapi_document() {
+        for (content, expected) in [
+            (r#"schema-content "{ not json""#, "not valid JSON or YAML"),
+            (r#"schema-content "{\"paths\":{}}""#, "no 'openapi' version"),
+            (
+                r#"schema-content "{\"openapi\":\"3.0.0\"}""#,
+                "no 'paths' mapping",
+            ),
+            (
+                r#"schema-content "swagger: '2.0'\nopenapi: '2.0'\npaths: {}""#,
+                "is not supported",
+            ),
+        ] {
+            let err = api_schema_config(content)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("schema-content is not usable"), "{err}");
+            assert!(err.contains(expected), "{content}: {err}");
+        }
+    }
+
+    #[test]
+    fn schema_content_in_json_or_yaml_passes_validation() {
+        for content in [
+            r#"schema-content "{\"openapi\":\"3.0.0\",\"paths\":{}}""#,
+            r#"schema-content "openapi: 3.0.0\npaths:\n  /x:\n    post:\n      responses:\n        200:\n          description: ok\n""#,
+        ] {
+            api_schema_config(content)
+                .validate()
+                .unwrap_or_else(|e| panic!("{content}: {e}"));
+        }
+    }
+
+    /// Responses are not validated, so asking for it is refused rather than
+    /// silently ignored.
+    #[test]
+    fn validate_responses_is_refused() {
+        let err = api_schema_config(
+            r#"validate-responses #true
+               request-schema { type "object"; }"#,
+        )
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("validate-responses #true, which is not supported yet"),
+            "{err}"
+        );
+        api_schema_config(
+            r#"validate-responses #false
+               request-schema { type "object"; }"#,
+        )
+        .validate()
+        .expect("validate-responses #false is accepted");
+    }
+
     /// Values that name nothing the parser knows keep today's fallback, and
     /// are reported instead of vanishing (#521).
     mod ignored_values {
