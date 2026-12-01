@@ -2095,6 +2095,33 @@ mod tests {
             .expect("credentials on an entry of a multiplexing route");
     }
 
+    /// A multiplexing route's session key loads and validates as before, and
+    /// is kept out of the configuration's `Debug` and serialized output.
+    #[test]
+    fn the_session_key_loads_and_is_not_shown() {
+        let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let kdl = mcp_auth_config(&mcp_auth_route(
+            "tools",
+            "/mcp",
+            "https://gw.example.com/mcp",
+        ));
+        let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+        value["routes"][0]["mcp"]["upstreams"] = serde_json::json!([
+            {"upstream": "tools", "prefix": "a"},
+            {"upstream": "tools", "prefix": "b"},
+        ]);
+        value["routes"][0]["mcp"]["session_key"] = key.into();
+        let config = Config::from_json(&value.to_string()).expect("loads");
+        config.validate().expect("validates");
+        let mcp = config.routes[0].mcp.as_ref().unwrap();
+        assert_eq!(mcp.session_key.as_deref(), Some(key));
+
+        assert!(!format!("{config:?}").contains(key));
+        let shown = serde_json::to_string(&config).unwrap();
+        assert!(!shown.contains(key));
+        assert!(shown.contains(r#""session_key":"***""#), "{shown}");
+    }
+
     /// Credentials on a route that authenticates nobody are allowed, and
     /// reported.
     #[test]
