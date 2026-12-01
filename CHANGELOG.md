@@ -119,6 +119,15 @@ for details.
   report, on the same connection brings it back; the pool keeps such a
   connection open instead of replacing it. Agents that never send these
   messages are not affected.
+- **An agent's request for a config reload is refused (#905).** A v2 agent's
+  `ConfigUpdateRequest` of type `RequestReload` was answered as accepted, but
+  no reload ever happened. It is now answered with `accepted: false` and an
+  error saying agent-requested reloads are not supported: reloading the
+  proxy's configuration is the operator's (SIGHUP or `auto-reload`). An agent
+  that took the acknowledgement as a reload, or retries until it is accepted,
+  has to stop relying on it. In `zentinel-agent-protocol`,
+  `ConfigUpdateHandler::pending_count()` and `clear_old_pending()` are
+  removed, as the handler no longer keeps such requests.
 
 ### Fixed
 - **Agent health and flow control reach the proxy (#904).** The UDS and gRPC

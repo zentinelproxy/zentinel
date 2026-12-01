@@ -771,10 +771,17 @@ fn escape_label_value(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Error returned to an agent that asks the proxy to reload its configuration.
+pub const RELOAD_NOT_SUPPORTED: &str =
+    "Config reload requests from agents are not supported; reloads are triggered by the operator";
+
 /// Handler for config updates from agents.
+///
+/// A [`ConfigUpdateType::RequestReload`] from an agent is refused: an agent
+/// cannot trigger a reload of the proxy's configuration. Rule and list updates
+/// are applied through the callbacks set with [`Self::on_rule_update`] and
+/// [`Self::on_list_update`].
 pub struct ConfigUpdateHandler {
-    /// Pending updates awaiting acknowledgment
-    pending: RwLock<HashMap<String, PendingUpdate>>,
     /// Callback for rule updates
     #[allow(clippy::type_complexity)]
     on_rule_update: Option<
@@ -785,19 +792,10 @@ pub struct ConfigUpdateHandler {
     on_list_update: Option<Box<dyn Fn(&str, &[String], &[String]) -> bool + Send + Sync>>,
 }
 
-struct PendingUpdate {
-    // TODO: stored for the asynchronous reload `handle` promises, but nothing
-    // ever takes pending updates out to act on them.
-    #[allow(dead_code)]
-    request: ConfigUpdateRequest,
-    received_at: Instant,
-}
-
 impl ConfigUpdateHandler {
     /// Create a new config update handler.
     pub fn new() -> Self {
         Self {
-            pending: RwLock::new(HashMap::new()),
             on_rule_update: None,
             on_list_update: None,
         }
@@ -830,15 +828,14 @@ impl ConfigUpdateHandler {
 
         match &request.update_type {
             ConfigUpdateType::RequestReload => {
-                // Store pending and return success - actual reload happens asynchronously
-                self.pending.write().insert(
-                    request_id.clone(),
-                    PendingUpdate {
-                        request,
-                        received_at: Instant::now(),
-                    },
+                // Reloading the proxy's configuration is the operator's call
+                // (SIGHUP, file watching); an agent is not
+                // allowed to trigger one.
+                tracing::debug!(
+                    request_id = %request_id,
+                    "Refusing agent-requested config reload: not supported"
                 );
-                ConfigUpdateResponse::success(request_id)
+                ConfigUpdateResponse::failure(request_id, RELOAD_NOT_SUPPORTED)
             }
             ConfigUpdateType::RuleUpdate {
                 rule_set,
@@ -892,19 +889,6 @@ impl ConfigUpdateHandler {
             }
         }
     }
-
-    /// Get pending update count.
-    pub fn pending_count(&self) -> usize {
-        self.pending.read().len()
-    }
-
-    /// Clear old pending updates.
-    pub fn clear_old_pending(&self, max_age: Duration) {
-        let now = Instant::now();
-        self.pending
-            .write()
-            .retain(|_, v| now.duration_since(v.received_at) < max_age);
-    }
 }
 
 impl Default for ConfigUpdateHandler {
@@ -917,7 +901,6 @@ impl Default for ConfigUpdateHandler {
 impl std::fmt::Debug for ConfigUpdateHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigUpdateHandler")
-            .field("pending_count", &self.pending.read().len())
             .field("has_rule_callback", &self.on_rule_update.is_some())
             .field("has_list_callback", &self.on_list_update.is_some())
             .finish()
@@ -1389,19 +1372,88 @@ mod tests {
         assert!(output.contains("request_duration_seconds_count 100"));
     }
 
+    fn config_update(request_id: &str, update_type: ConfigUpdateType) -> ConfigUpdateRequest {
+        ConfigUpdateRequest {
+            update_type,
+            request_id: request_id.to_string(),
+            timestamp_ms: 0,
+        }
+    }
+
     #[test]
-    fn test_config_update_handler() {
+    fn test_config_update_handler_refuses_reload_request() {
         let handler = ConfigUpdateHandler::new();
 
-        let request = ConfigUpdateRequest {
-            update_type: ConfigUpdateType::RequestReload,
-            request_id: "req-1".to_string(),
-            timestamp_ms: 0,
+        let response = handler.handle(config_update("req-1", ConfigUpdateType::RequestReload));
+        assert_eq!(response.request_id, "req-1");
+        assert!(!response.accepted);
+        assert_eq!(response.error.as_deref(), Some(RELOAD_NOT_SUPPORTED));
+
+        // Callbacks for other update types do not change the answer.
+        let handler = ConfigUpdateHandler::new()
+            .on_rule_update(|_, _, _| true)
+            .on_list_update(|_, _, _| true);
+        let response = handler.handle(config_update("req-2", ConfigUpdateType::RequestReload));
+        assert!(!response.accepted);
+        assert_eq!(response.error.as_deref(), Some(RELOAD_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn test_config_update_handler_other_update_types() {
+        let rule_update = || ConfigUpdateType::RuleUpdate {
+            rule_set: "waf".to_string(),
+            rules: vec![],
+            remove_rules: vec!["r1".to_string()],
+        };
+        let list_update = || ConfigUpdateType::ListUpdate {
+            list_id: "deny".to_string(),
+            add: vec!["10.0.0.1".to_string()],
+            remove: vec![],
         };
 
-        let response = handler.handle(request);
+        // Without callbacks, rule and list updates are not supported.
+        let handler = ConfigUpdateHandler::new();
+        let response = handler.handle(config_update("r", rule_update()));
+        assert!(!response.accepted);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("Rule updates not supported")
+        );
+        let response = handler.handle(config_update("l", list_update()));
+        assert!(!response.accepted);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("List updates not supported")
+        );
+
+        // With callbacks, their verdict is the answer.
+        let handler = ConfigUpdateHandler::new()
+            .on_rule_update(|rule_set, _, remove| rule_set == "waf" && remove == ["r1"])
+            .on_list_update(|_, _, _| false);
+        let response = handler.handle(config_update("r", rule_update()));
         assert!(response.accepted);
-        assert_eq!(handler.pending_count(), 1);
+        assert_eq!(response.error, None);
+        let response = handler.handle(config_update("l", list_update()));
+        assert!(!response.accepted);
+        assert_eq!(response.error.as_deref(), Some("List update rejected"));
+
+        // Restart and config error reports are acknowledged.
+        let response = handler.handle(config_update(
+            "s",
+            ConfigUpdateType::RestartRequired {
+                reason: "new model".to_string(),
+                grace_period_ms: 0,
+            },
+        ));
+        assert!(response.accepted);
+        let response = handler.handle(config_update(
+            "e",
+            ConfigUpdateType::ConfigError {
+                error: "bad".to_string(),
+                field: None,
+            },
+        ));
+        assert!(response.accepted);
     }
 
     #[test]

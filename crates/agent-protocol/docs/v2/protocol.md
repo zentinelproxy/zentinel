@@ -128,6 +128,17 @@ deduplicated). This is independent of whether the agent's `events` list includes
 Failures are logged and do not affect the client response. Correlation affinity
 is released only after these notifications.
 
+### Config update requests
+
+The proxy answers each `ConfigUpdateRequest` with a `ConfigUpdateResponse`
+carrying the same `request_id`:
+
+| Update type | Answer |
+|-------------|--------|
+| `RequestReload` | Refused (`accepted: false`, with an `error`). An agent cannot trigger a reload of the proxy's configuration; reloads are the operator's (SIGHUP or `auto-reload` file watching). |
+| `RuleUpdate`, `ListUpdate` | Accepted or rejected by the embedding application's handler; refused as not supported when it has none (the Zentinel proxy has none). |
+| `RestartRequired`, `ConfigError` | Logged and acknowledged (`accepted: true`). The proxy does not restart the agent. |
+
 ### Correlation IDs
 
 The proxy generates one UUID v4 for each request and sends it as the
