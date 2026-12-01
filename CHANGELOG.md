@@ -18,9 +18,10 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup |
 | [26.11_13](#261113---2026-11-30) | 0.6.67 | 2026-11-30 | **MCP authorization: routes as OAuth protected resources, per-caller tool grants, static and client-credentials upstream credentials, caller-bound sessions; fallback on failed attempts and on upstreams with no target to select** (read the upgrade notes); per-call MCP audit trail; MCP transport rules and per-upstream protocol revisions on multiplexed routes; response bodies streamed to agents; idle metric families recorded; budget rollover carries tokens over |
-| [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)); circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
- [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits ([GHSA-22x2-x9p8-m3q4](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-22x2-x9p8-m3q4)); inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
+| [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes; circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
+ [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits; inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
 | [26.11_10](#261110---2026-11-26) | 0.6.64 | 2026-11-26 | **Security fixes in two bundled agents: Content Scanner 0.6.0 scans uploads without a `Content-Type`, MQTT Gateway 0.6.0 checks every packet in a WebSocket frame** (read the upgrade notes); `chunk-timeout-ms` applies and new `body-agent-time-ms` bounds agent time per streamed body; streamed-body metrics; a replacement chunk of another length is refused when the length was declared |
 | [26.11_9](#26119---2026-11-26) | 0.6.63 | 2026-11-26 | **Security fixes in two bundled agents: WAF 0.5.0 matches encoded headers and bodies, GraphQL Security 0.6.0 analyzes named fragments** (read the upgrade notes); a streaming request chunk replacement reaches the upstream as its bytes |
 | [26.11_8](#26118---2026-11-25) | 0.6.62 | 2026-11-25 | **Requests over the header limits get 431, not 500** (read the upgrade notes); **`bundle install --skip-verify` refuses an archive whose readable checksum does not match**; the ZentinelSec agent is pinned at 0.6.0; geo databases are read off the async workers; the Gateway API controller asks GRPCRoute backends for the whole server's health |
@@ -107,7 +108,31 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_1] - 2026-12-01
+
+**Crate version:** 0.6.68
+
 ### Upgrade notes
+- **An `api-schema` that cannot be built stops startup.**
+  Validators are built when the configuration is loaded. One that cannot be
+  built stops startup, rejects a reload (the running configuration stays)
+  and fails `zentinel test` / `zentinel validate`. `schema-content` is now
+  read and enforced. OpenAPI 3.0 documents are compiled as JSON Schema draft
+  7 and 3.1 as 2020-12; other versions are refused. `validate-responses #true`
+  is refused, as responses are not validated. Run `zentinel test` on your
+  configuration before upgrading; requests whose body does not match the
+  schema are now refused where they were forwarded.
+- **Request header and HTTP/2 idle timeouts are on by default.**
+  A client that has not sent a complete request header within
+  `header-timeout-secs` (default 30) is disconnected, and an HTTP/2
+  connection with no open streams is closed after `h2-idle-timeout-secs`
+  (default 120). `0` turns either off. The settings are per listener, but
+  the smallest non-zero value across listeners applies to all of them.
+- **Buffered body decisions take effect.**
+  Agents that drop or replace a body in buffered modes now change what is
+  forwarded. A replacement that cannot be applied follows the filter's
+  `failure-mode` (`closed` refuses with 503 or aborts the response, `open`
+  forwards the original).
 - **Agents that pause or report themselves unhealthy are no longer sent
   requests (#904).** A v2 agent's `FlowControl` pause and its `HealthStatus`
   were read and then dropped, so they had no effect. They now take the agent's
@@ -130,6 +155,18 @@ for details.
   removed, as the handler no longer keeps such requests.
 
 ### Fixed
+- **Body agents' drops and replacements apply in buffered modes.** With
+  `request-body-mode` `buffer`, `hybrid` or `inspect-first`, or
+  `response-body-mode "buffer"`, an agent's decision to drop or replace the
+  body was not applied. It now is, following the rules of the streaming path;
+  a replaced request body is also what a retry or fallback sends.
+- **A request that matched no route is answered 404 once.** It was matched
+  again when its upstream was chosen; it is now answered from the first
+  match.
+- **`api-schema` handles `schema-content`, `components` and templated paths.**
+  `schema-content` is read and enforced; request body schemas are compiled once
+  with the document's `components`, so `$ref`s resolve; templated paths
+  (`/users/{id}`) match; `requestBody.required` is honoured.
 - **Agent health and flow control reach the proxy (#904).** The UDS and gRPC
   agent clients stored the agent's `HealthStatus` and `FlowControl` messages
   in a copy of their state that nothing read, so `can_accept_requests()`,
@@ -148,6 +185,15 @@ for details.
   upstream whose targets all fail their health check. A multiplexed MCP tool
   call whose upstream has no target to select also answers 503 instead of
   502. Fallback on `on-health-failure` is unchanged.
+- **A route's `cache` settings apply on reload (#910).** Turning a route's
+  cache on or off or changing its settings, adding a route, or removing one,
+  took effect only after a restart. A reload now registers the cache
+  settings of every route and drops those of removed routes.
+- **Inference token limits apply on reload (#915).** An inference route's
+  `rate-limit`, `budget`, `cost-attribution` and `provider` were registered
+  once, at startup. A reload now adds, replaces and removes them; a
+  `rate-limit` or `budget` left as it is keeps its buckets or the usage of its
+  period.
 - **A WASM agent is known by the id it is loaded under (#906).** In
   `zentinel-wasm-runtime`, `WasmAgentInstance::agent_id()` and
   `WasmAgentInfo::agent_id` returned the id the guest reported in `get-info`,
@@ -156,6 +202,10 @@ for details.
   registered id; the guest's own id is `guest_agent_id`.
 
 ### Added
+- **Listener `header-timeout-secs` and `h2-idle-timeout-secs`.** Bound the
+  time to receive a request header (default 30 s) and how long an HTTP/2
+  connection with no open streams stays open (default 120 s). Requires
+  `zentinel-pingora-core` 0.9.4. See the upgrade notes.
 - **Idle cleanup for the agent connection pool (#906).** In
   `zentinel-agent-protocol`, `AgentPoolConfig` has `idle_timeout` and
   `min_connections_per_agent`. With `idle_timeout` set, maintenance closes
@@ -458,7 +508,7 @@ for details.
 **Crate version:** 0.6.66
 
 ### Upgrade notes
-- **Multiplexing MCP routes ([GHSA-jp2c-mphw-65rg](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jp2c-mphw-65rg)).**
+- **Multiplexing MCP routes.**
   On a route that fronts several MCP servers (`mcp { upstreams { ... } }`
   with two or more), the route's agent filters now run on every request,
   including `initialize`, `tools/list` and the other methods the proxy answers
@@ -514,7 +564,7 @@ for details.
 **Crate version:** 0.6.65
 
 ### Upgrade notes
-- **Multiplexing MCP routes ([GHSA-22x2-x9p8-m3q4](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-22x2-x9p8-m3q4)).**
+- **Multiplexing MCP routes.**
   On a route that fronts several MCP servers (`mcp { upstreams { ... } }` with
   two or more), a `tools/call` is now sent to the route's body agents before an
   upstream is contacted, whatever their body mode, is checked against rate
