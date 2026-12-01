@@ -266,6 +266,8 @@ impl CacheManager {
     pub fn is_cache_enabled(&self, route_id: &str) -> bool;
     pub fn is_path_cacheable(&self, route_id: &str, path: &str) -> bool;
     pub fn register_route(&self, route_id: &str, config: &RouteCacheConfig);
+    pub fn add_listed(&self, new: &HashMap<String, CacheConfig>);
+    pub fn remove_unlisted(&self, new: &HashMap<String, CacheConfig>) -> usize;
 }
 ```
 
@@ -277,6 +279,7 @@ impl CacheManager {
 - Stale-if-error support
 - Cache entries are keyed by route, method, host, path and query. Two routes that match the same host, path and query keep separate entries. The host is normalized the same way as for route matching (port and trailing dot removed, lowercased), so requests for different hosts never share an entry. `HEAD` shares the entry of `GET`; any other cacheable method has its own. The key components are length-prefixed, so no two different requests encode to the same key.
 - Path and extension-based cache exclusions (`exclude-extensions`, `exclude-paths`)
+- A configuration reload registers the settings of every route again: `add_listed` registers the routes of the new configuration under one lock, replacing a route's settings and adding a new route's before the new routes go live, and `remove_unlisted` drops the settings of the routes the new configuration no longer lists after they are gone. Responses already stored, the purge state and the statistics are not touched
 
 ### `cache_policy`
 

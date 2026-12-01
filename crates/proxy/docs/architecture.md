@@ -219,16 +219,18 @@ one:
 
 | Block | On reload |
 |-------|-----------|
-| `routes`, `upstreams`, `filters`, `agents`, `rate-limits`, `namespaces` | Reconciled: route matchers, route components (error pages, API schema validators, static file servers), pools, health checks, rate limiters, geo filters and agents are rebuilt |
+| `routes`, `upstreams`, `filters`, `agents`, `rate-limits`, `namespaces` | Reconciled: route matchers, route components (error pages, API schema validators, static file servers), each route's `cache` settings, pools, health checks, rate limiters, geo filters and agents are rebuilt |
 | `waf`, `limits` | Reconciled: read from the current configuration per request / connection |
-| `listeners`, `system`, `observability`, `cache` | **Restart required.** A reload that changes one logs a warning naming the block |
+| `listeners`, `system`, `observability`, `cache` | **Restart required.** A reload that changes one logs a warning naming the block. For `cache` this is the top-level block (the storage); the `cache` block of a route is reconciled with the route |
 
 The reload handler applies a new configuration in three steps around the swap
 of the route matchers:
 
 1. What the new routes refer to goes in first: agents are loaded and replaced,
-   route components are rebuilt, geo filters are added or replaced, and rate
-   limiters, active health checks and upstream pools are added or replaced.
+   route components are rebuilt, the `cache` settings of every route are
+   registered (replacing the ones a route had), geo filters are added or
+   replaced, and rate limiters, active health checks and upstream pools are
+   added or replaced.
    Limiters, health checks and geo filters whose configuration did not change
    keep their state. The databases of the geo filters that are added or changed
    are opened before anything is changed; if one does not open, nothing is
@@ -236,22 +238,44 @@ of the route matchers:
    compile.
 2. The route matchers are swapped.
 3. What the new configuration no longer lists comes out last: agents, route
-   components, geo filters, rate limiters, health checks and upstream pools.
+   components, route cache settings, geo filters, rate limiters, health checks
+   and upstream pools.
 
-A route added by a reload, or whose rate limit, upstream, error pages, API
-schema or static files it changed, is therefore never served without its new
-limiter, pool or components, and the routes of the previous configuration keep
-theirs until the swap. The upstream pools are built before the swap, bounded by
-10 seconds (the time service discovery lookups may take). If that runs out, no
-new pool is installed: the new routes still go live, the previous pools stay,
-and a route that names a new upstream fails with "Upstream pool not found" until
-the next reload.
+A route added by a reload, or whose rate limit, cache settings, upstream, error
+pages, API schema or static files it changed, is therefore never served without
+its new limiter, cache settings, pool or components, and the routes of the
+previous configuration keep theirs until the swap. The upstream pools are built
+before the swap, bounded by 10 seconds (the time service discovery lookups may
+take). If that runs out, no new pool is installed: the new routes still go live,
+the previous pools stay, and a route that names a new upstream fails with
+"Upstream pool not found" until the next reload.
 
 The components of a route that the new configuration still lists are replaced in
 the first step, so a route that no longer has a component of a kind (its
 `api-schema` was taken out, or it is now served by a handler instead of static
 files) loses that component there. Only the components of a route the new
 configuration drops stay until the swap.
+
+A route's `cache` settings (whether it is cached, `default-ttl-secs`, the stale
+periods, `cacheable-methods`, `cacheable-status-codes`, `exclude-extensions` and
+`exclude-paths`) are read again from every reloaded configuration, and the
+reload logs one `Route cache settings reloaded` line with the number of routes
+registered, how many of them are cached, and how many registrations were
+removed. A `default-ttl-secs` above the longest lifetime the cache applies is
+warned about at each reload, as it is at startup. A reload does not touch the
+cache storage (the top-level `cache` block still needs a restart), the purge
+state or the statistics, and it does not remove a response that is already
+stored. What the settings decide about such a response differs by side:
+
+- The request side applies at once: whether the route is cached,
+  `cacheable-methods`, `exclude-extensions` and `exclude-paths` decide whether a
+  request is answered from the cache, stored responses included. A route whose
+  cache is turned off does not serve its stored responses, and serves them again
+  if the cache is turned on before they expire or are evicted.
+- The response side applies when a response is stored: `cacheable-status-codes`,
+  `default-ttl-secs` and the stale periods apply to the responses stored after
+  the reload. A response stored earlier is served until the lifetime it was
+  stored with ends or it is evicted.
 
 #### Requests that arrive during a reload
 
