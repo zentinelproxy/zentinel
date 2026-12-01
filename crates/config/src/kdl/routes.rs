@@ -3811,6 +3811,8 @@ mod tests {
             #[test]
             fn the_session_key_is_read() {
                 let route = route_with("    mcp {\n      session-key \"abc123\"\n    }");
+                // Read as written, and kept out of the route's `Debug`.
+                assert!(!format!("{route:?}").contains("abc123"));
                 assert_eq!(
                     route.mcp.expect("parsed").session_key.as_deref(),
                     Some("abc123")

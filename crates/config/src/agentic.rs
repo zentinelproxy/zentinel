@@ -22,7 +22,10 @@ pub enum UninspectableBody {
 }
 
 /// Per-route Model Context Protocol policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` and serialization show `session_key` as [`REDACTED`], so the key
+/// does not end up in logs or in a dumped configuration.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct McpConfig {
     /// JSON-RPC methods permitted. Empty means all.
     #[serde(default)]
@@ -102,7 +105,13 @@ pub struct McpConfig {
     /// rotate on every reload and drop every live session, and two gateway
     /// instances could not read each other's tokens — which is what would force
     /// session affinity back onto the load balancer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Shown as [`REDACTED`] by `Debug` and when serialized.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_redacted"
+    )]
     pub session_key: Option<String>,
     /// Treat the route as an OAuth 2.1 protected resource.
     ///
@@ -927,6 +936,59 @@ fn default_mcp_path() -> String {
     "/".to_string()
 }
 
+/// What `Debug` and serialization show in place of a secret.
+pub const REDACTED: &str = "***";
+
+/// Serializes a secret that is set as [`REDACTED`].
+fn serialize_redacted<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(_) => serializer.serialize_some(REDACTED),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive on purpose: a new field does not compile until it is
+        // shown here, or redacted like the session key.
+        let Self {
+            allowed_methods,
+            denied_methods,
+            allowed_tools,
+            denied_tools,
+            require_validated_version,
+            validate_param_headers,
+            on_uninspectable_body,
+            filter_tool_list,
+            upstreams,
+            session_key,
+            authorization,
+            audit,
+            grants,
+            credentials,
+        } = self;
+        f.debug_struct("McpConfig")
+            .field("allowed_methods", allowed_methods)
+            .field("denied_methods", denied_methods)
+            .field("allowed_tools", allowed_tools)
+            .field("denied_tools", denied_tools)
+            .field("require_validated_version", require_validated_version)
+            .field("validate_param_headers", validate_param_headers)
+            .field("on_uninspectable_body", on_uninspectable_body)
+            .field("filter_tool_list", filter_tool_list)
+            .field("upstreams", upstreams)
+            .field("session_key", &session_key.as_ref().map(|_| REDACTED))
+            .field("authorization", authorization)
+            .field("audit", audit)
+            .field("grants", grants)
+            .field("credentials", credentials)
+            .finish()
+    }
+}
+
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
@@ -1027,6 +1089,34 @@ fn default_true() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    fn with_session_key() -> McpConfig {
+        McpConfig {
+            session_key: Some(KEY.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn debug_output_does_not_show_the_session_key() {
+        let shown = format!("{:?}", with_session_key());
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(shown.contains(r#"session_key: Some("***")"#), "{shown}");
+        let pretty = format!("{:#?}", with_session_key());
+        assert!(!pretty.contains(KEY), "{pretty}");
+        assert!(format!("{:?}", McpConfig::default()).contains("session_key: None"));
+    }
+
+    #[test]
+    fn serialized_output_does_not_show_the_session_key() {
+        let value = serde_json::to_value(with_session_key()).unwrap();
+        assert!(!value.to_string().contains(KEY), "{value}");
+        assert_eq!(value["session_key"], REDACTED);
+        let unset = serde_json::to_value(McpConfig::default()).unwrap();
+        assert!(unset.get("session_key").is_none(), "{unset}");
+    }
 
     #[test]
     fn scheme_and_host_are_lowercased_and_a_trailing_slash_dropped() {

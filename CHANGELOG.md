@@ -107,6 +107,9 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- An MCP route's `session-key` is shown as `***` in the configuration's `Debug` and serialized output (for example the simulator's effective configuration).
+
 ## [26.11_13] - 2026-11-30
 
 **Crate version:** 0.6.67
