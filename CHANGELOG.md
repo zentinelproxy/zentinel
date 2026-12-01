@@ -107,6 +107,30 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **Agents that pause or report themselves unhealthy are no longer sent
+  requests (#904).** A v2 agent's `FlowControl` pause and its `HealthStatus`
+  were read and then dropped, so they had no effect. They now take the agent's
+  connection out of selection: a request for a paused agent, or one that last
+  reported itself `draining` or `unhealthy`, is not sent to it and is handled
+  by the filter's `failure-mode` (`open` skips the agent, `closed` refuses the
+  request) and counts as an agent failure towards its circuit breaker. A
+  `degraded` agent still gets requests. The agent's resume, or a `healthy`
+  report, on the same connection brings it back; the pool keeps such a
+  connection open instead of replacing it. Agents that never send these
+  messages are not affected.
+
+### Fixed
+- **Agent health and flow control reach the proxy (#904).** The UDS and gRPC
+  agent clients stored the agent's `HealthStatus` and `FlowControl` messages
+  in a copy of their state that nothing read, so `can_accept_requests()`,
+  `is_paused()` and `is_healthy()` never changed. Over UDS, a `HealthStatus`
+  or `FlowControlSignal` serialized from this crate's own types
+  (`{"status": "unhealthy"}`, `{"type": "pause"}`) is now read as well as the
+  numeric form. A flow control action other than pause or resume (a capacity
+  update) no longer counts as a resume, and an agent's resume does not undo a
+  drain the proxy asked for.
+
 ### Changed
 - An MCP route's `session-key` is shown as `***` in the configuration's `Debug` and serialized output (for example the simulator's effective configuration).
 

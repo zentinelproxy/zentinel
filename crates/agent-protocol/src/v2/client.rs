@@ -61,6 +61,40 @@ pub enum FlowState {
     Draining,
 }
 
+/// Numeric health states of the protocol (`HealthState` in `agent_v2.proto`).
+pub(crate) const HEALTH_STATE_HEALTHY: i32 = 1;
+pub(crate) const HEALTH_STATE_DEGRADED: i32 = 2;
+pub(crate) const HEALTH_STATE_DRAINING: i32 = 3;
+pub(crate) const HEALTH_STATE_UNHEALTHY: i32 = 4;
+
+/// Numeric flow control actions of the protocol (`FlowAction` in `agent_v2.proto`).
+pub(crate) const FLOW_ACTION_PAUSE: i32 = 1;
+pub(crate) const FLOW_ACTION_RESUME: i32 = 2;
+pub(crate) const FLOW_ACTION_UPDATE_CAPACITY: i32 = 3;
+
+/// Whether an agent that last reported this health state takes new requests.
+///
+/// An agent that is draining or unhealthy does not; a degraded one still
+/// does, with features switched off. Unknown states do not stop requests.
+pub(crate) fn health_accepts_requests(state: i32) -> bool {
+    !matches!(state, HEALTH_STATE_DRAINING | HEALTH_STATE_UNHEALTHY)
+}
+
+/// The flow state after the agent sends a flow control action.
+///
+/// Pause and resume move between `Normal` and `Paused`. A drain the proxy
+/// asked for is not undone by the agent resuming, and any other action
+/// (a capacity update, or one this version does not know) leaves the state
+/// as it is: before, every action other than pause counted as a resume.
+pub(crate) fn apply_flow_action(current: FlowState, action: i32) -> FlowState {
+    match (current, action) {
+        (FlowState::Draining, _) => FlowState::Draining,
+        (_, FLOW_ACTION_PAUSE) => FlowState::Paused,
+        (_, FLOW_ACTION_RESUME) => FlowState::Normal,
+        (current, _) => current,
+    }
+}
+
 /// Callback for metrics reports from agents.
 pub type MetricsCallback = Arc<dyn Fn(crate::v2::MetricsReport) + Send + Sync>;
 
@@ -120,10 +154,15 @@ pub struct AgentClientV2 {
     /// saw anything to repair, and a restarted agent was never reconnected
     /// (#528).
     connected: Arc<RwLock<bool>>,
-    /// Flow control state
-    flow_state: RwLock<FlowState>,
-    /// Last known health state
-    health_state: RwLock<i32>,
+    /// Flow control state.
+    ///
+    /// Shared with the reader task, which applies the agent's `FlowControl`
+    /// signals to it. The task used to write them into a copy of its own, so
+    /// a pause never reached the pool (#904).
+    flow_state: Arc<RwLock<FlowState>>,
+    /// Last health state the agent reported, shared with the reader task
+    /// like `flow_state` (#904).
+    health_state: Arc<RwLock<i32>>,
     /// In-flight request count
     in_flight: AtomicU64,
     /// Callback for metrics reports
@@ -270,8 +309,8 @@ impl AgentClientV2 {
             outbound_tx: Mutex::new(None),
             ping_sequence: AtomicU64::new(0),
             connected: Arc::new(RwLock::new(false)),
-            flow_state: RwLock::new(FlowState::Normal),
-            health_state: RwLock::new(1), // HEALTHY
+            flow_state: Arc::new(RwLock::new(FlowState::Normal)),
+            health_state: Arc::new(RwLock::new(HEALTH_STATE_HEALTHY)),
             in_flight: AtomicU64::new(0),
             metrics_callback: None,
             config_update_callback: None,
@@ -509,13 +548,10 @@ impl AgentClientV2 {
         // Spawn background task to handle incoming messages
         let pending = Arc::clone(&self.pending);
         let agent_id = self.agent_id.clone();
-        let flow_state = Arc::new(RwLock::new(FlowState::Normal));
-        let health_state = Arc::new(RwLock::new(1i32));
-        let _in_flight = Arc::new(AtomicU64::new(0));
-
-        // Share state with the spawned task
-        let flow_state_clone = Arc::clone(&flow_state);
-        let health_state_clone = Arc::clone(&health_state);
+        // Share this client's state with the spawned task, so what the agent
+        // reports reaches `can_accept_requests` and the pool (#904).
+        let flow_state = Arc::clone(&self.flow_state);
+        let health_state = Arc::clone(&self.health_state);
         let metrics_callback = self.metrics_callback.clone();
         let config_update_callback = self.config_update_callback.clone();
 
@@ -543,7 +579,7 @@ impl AgentClientV2 {
                             state = health.state,
                             "Received health status"
                         );
-                        *health_state_clone.write().await = health.state;
+                        *health_state.write().await = health.state;
                     }
                     Some(grpc_v2::agent_to_proxy::Message::Metrics(metrics)) => {
                         trace!(
@@ -559,19 +595,14 @@ impl AgentClientV2 {
                         }
                     }
                     Some(grpc_v2::agent_to_proxy::Message::FlowControl(fc)) => {
-                        // Handle flow control signals
-                        let new_state = match fc.action {
-                            1 => FlowState::Paused, // PAUSE
-                            2 => FlowState::Normal, // RESUME
-                            _ => FlowState::Normal,
-                        };
                         debug!(
                             agent_id = %agent_id,
                             action = fc.action,
                             correlation_id = ?fc.correlation_id,
                             "Received flow control signal"
                         );
-                        *flow_state_clone.write().await = new_state;
+                        let mut state = flow_state.write().await;
+                        *state = apply_flow_action(*state, fc.action);
                     }
                     Some(grpc_v2::agent_to_proxy::Message::Pong(pong)) => {
                         trace!(
@@ -929,9 +960,11 @@ impl AgentClientV2 {
 
     /// Check if the agent is accepting new requests.
     ///
-    /// Returns false if the agent has requested a pause or is draining.
+    /// Returns false if the agent has requested a pause, is draining, or
+    /// last reported itself draining or unhealthy.
     pub async fn can_accept_requests(&self) -> bool {
         matches!(*self.flow_state.read().await, FlowState::Normal)
+            && health_accepts_requests(*self.health_state.read().await)
     }
 
     /// Wait for flow control to allow new requests.
@@ -968,7 +1001,7 @@ impl AgentClientV2 {
 
     /// Check if the agent is healthy.
     pub async fn is_healthy(&self) -> bool {
-        *self.health_state.read().await == 1
+        *self.health_state.read().await == HEALTH_STATE_HEALTHY
     }
 
     /// Get the number of in-flight requests.
@@ -1616,6 +1649,192 @@ mod tests {
                 "the call that failed to send is still registered as waiting"
             );
             drop(stream);
+        }
+    }
+
+    /// #904: the health and flow control messages the agent sends on its
+    /// stream reach the client's own state.
+    mod agent_reported_state {
+        use super::*;
+        use crate::grpc_v2::agent_service_v2_server::{AgentServiceV2, AgentServiceV2Server};
+        use crate::grpc_v2::AgentToProxy;
+        use std::pin::Pin;
+        use tokio_stream::Stream;
+        use tonic::{Request, Response, Status, Streaming};
+
+        type Outbound = Pin<Box<dyn Stream<Item = Result<AgentToProxy, Status>> + Send>>;
+
+        /// Answers the handshake, then sends what the test gives it.
+        struct ControlAgent {
+            control: Mutex<Option<mpsc::Receiver<AgentToProxy>>>,
+        }
+
+        #[tonic::async_trait]
+        impl AgentServiceV2 for ControlAgent {
+            type ProcessStreamStream = Outbound;
+            type ControlStreamStream =
+                Pin<Box<dyn Stream<Item = Result<grpc_v2::ProxyControl, Status>> + Send>>;
+
+            async fn process_stream(
+                &self,
+                request: Request<Streaming<ProxyToAgent>>,
+            ) -> Result<Response<Outbound>, Status> {
+                let mut inbound = request.into_inner();
+                let mut control = self.control.lock().await.take().expect("one stream");
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    // The handshake.
+                    let _ = inbound.message().await;
+                    let handshake = AgentToProxy {
+                        message: Some(grpc_v2::agent_to_proxy::Message::Handshake(
+                            grpc_v2::HandshakeResponse {
+                                protocol_version: PROTOCOL_VERSION_2,
+                                capabilities: None,
+                                success: true,
+                                error: None,
+                            },
+                        )),
+                    };
+                    if tx.send(Ok(handshake)).await.is_err() {
+                        return;
+                    }
+                    while let Some(message) = control.recv().await {
+                        if tx.send(Ok(message)).await.is_err() {
+                            return;
+                        }
+                    }
+                    // Keep the stream open until the client goes.
+                    while let Ok(Some(_)) = inbound.message().await {}
+                });
+                Ok(Response::new(Box::pin(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                )))
+            }
+
+            async fn control_stream(
+                &self,
+                _request: Request<Streaming<grpc_v2::AgentControl>>,
+            ) -> Result<Response<Self::ControlStreamStream>, Status> {
+                Err(Status::unimplemented("not used"))
+            }
+
+            async fn process_event(
+                &self,
+                _request: Request<ProxyToAgent>,
+            ) -> Result<Response<AgentToProxy>, Status> {
+                Err(Status::unimplemented("not used"))
+            }
+        }
+
+        async fn connected_client() -> (AgentClientV2, mpsc::Sender<AgentToProxy>) {
+            let (control_tx, control_rx) = mpsc::channel(16);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = AgentServiceV2Server::new(ControlAgent {
+                control: Mutex::new(Some(control_rx)),
+            });
+            tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await;
+            });
+            let client =
+                AgentClientV2::new("agent-a", format!("http://{addr}"), Duration::from_secs(30))
+                    .await
+                    .unwrap();
+            client.connect().await.unwrap();
+            (client, control_tx)
+        }
+
+        fn health(state: i32) -> AgentToProxy {
+            AgentToProxy {
+                message: Some(grpc_v2::agent_to_proxy::Message::Health(
+                    grpc_v2::HealthStatus {
+                        agent_id: "agent-a".to_string(),
+                        state,
+                        ..Default::default()
+                    },
+                )),
+            }
+        }
+
+        fn flow(action: i32) -> AgentToProxy {
+            AgentToProxy {
+                message: Some(grpc_v2::agent_to_proxy::Message::FlowControl(
+                    grpc_v2::FlowControlSignal {
+                        action,
+                        ..Default::default()
+                    },
+                )),
+            }
+        }
+
+        async fn eventually<F, Fut>(what: &str, mut condition: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !condition().await {
+                assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_pause_stops_requests_and_a_resume_lets_them_through_again() {
+            let (client, agent) = connected_client().await;
+            assert!(client.can_accept_requests().await);
+
+            agent.send(flow(FLOW_ACTION_PAUSE)).await.unwrap();
+            eventually("the client sees the pause", || async {
+                client.flow_state().await == FlowState::Paused
+            })
+            .await;
+            assert!(!client.can_accept_requests().await);
+
+            // A capacity update is not a resume.
+            agent.send(flow(FLOW_ACTION_UPDATE_CAPACITY)).await.unwrap();
+            agent.send(health(HEALTH_STATE_HEALTHY)).await.unwrap();
+            eventually("the client has read both", || async {
+                client.health_state().await == HEALTH_STATE_HEALTHY
+            })
+            .await;
+            assert_eq!(client.flow_state().await, FlowState::Paused);
+
+            agent.send(flow(FLOW_ACTION_RESUME)).await.unwrap();
+            eventually("the client sees the resume", || {
+                client.can_accept_requests()
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_unhealthy_report_stops_requests_and_a_healthy_one_restores_them() {
+            let (client, agent) = connected_client().await;
+            assert!(client.is_healthy().await);
+
+            agent.send(health(HEALTH_STATE_UNHEALTHY)).await.unwrap();
+            eventually("the client sees the agent unhealthy", || async {
+                !client.is_healthy().await
+            })
+            .await;
+            assert!(!client.can_accept_requests().await);
+
+            agent.send(health(HEALTH_STATE_DEGRADED)).await.unwrap();
+            eventually("the client sees the agent degraded", || async {
+                client.health_state().await == HEALTH_STATE_DEGRADED
+            })
+            .await;
+            assert!(
+                client.can_accept_requests().await,
+                "a degraded agent still takes requests"
+            );
+
+            agent.send(health(HEALTH_STATE_HEALTHY)).await.unwrap();
+            eventually("the client sees the agent healthy", || client.is_healthy()).await;
+            assert!(client.can_accept_requests().await);
         }
     }
 }
