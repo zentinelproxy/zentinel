@@ -695,6 +695,53 @@ upstream "openai" {
 }
 ```
 
+## Reload
+
+A reload (`SIGHUP`, or a change to the configuration file) reads the
+`provider`, `rate-limit`, `budget` and `cost-attribution` of every inference
+route again, and so does a rollback to the previous configuration. They apply
+from the moment the new routes go live:
+
+- A route the reload adds has the token limits its `inference` block lists.
+- A route whose block changed has the new ones.
+- A route that no longer has a `rate-limit`, a `budget` or `cost-attribution`
+  (the settings were taken out, or it is no longer `service-type "inference"`)
+  is no longer limited, and so is a route the new configuration no longer lists.
+
+A rollback brings back the limits of the previous configuration, not what they
+had counted: it is a reload to that configuration, so a block that the
+rolled-back configuration had changed is built anew, with full buckets or a new
+period.
+
+What a limit has counted stays or starts anew by block:
+
+| Block | Same in the new configuration | Changed |
+|-------|-------------------------------|---------|
+| `rate-limit` | The buckets stay: what each client has used is still counted | New, full buckets |
+| `budget` | The usage of the period stays | A new period, with nothing used by any tenant |
+| `cost-attribution` | Holds no state | Applies to the next request |
+
+A block is the same when every setting in it is equal to what it was. Changing
+another part of the route (`provider`, `routing`, `model-routing`,
+`guardrails`, another block, the route's match or upstream) does not reset a
+`rate-limit` or `budget` that was left as it was. A block that changed starts
+as it would after a restart, which also begins with full buckets and an empty
+period: to keep the usage of a budget's period, leave the `budget` block as it
+is.
+
+A request that was checked before the reload and finishes after it records its
+tokens against what the route has by then. If the route no longer has token
+limits (or is gone), nothing is recorded for that request: not its tokens, its
+budget usage or its cost. If its `rate-limit` changed, the new buckets get only
+the difference between the tokens the response reports and the estimate, which
+was taken from the old buckets. This affects only the requests that are in
+flight when the reload swaps.
+
+The reload logs one `Inference rate limiters reloaded` line with the number of
+routes added, replaced, removed and left as they were. The per-route
+`Registered ...` lines are logged for a route that is added or replaced, and
+only for the parts it creates; a route left as it was logs none.
+
 ## Metrics
 
 Inference-specific metrics:

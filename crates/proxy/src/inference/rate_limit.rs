@@ -316,6 +316,11 @@ impl TokenRateLimiter {
         removed
     }
 
+    /// The configuration this limiter was built from.
+    pub fn config(&self) -> &TokenRateLimit {
+        &self.config
+    }
+
     /// Get stats for metrics
     pub fn stats(&self) -> TokenRateLimiterStats {
         TokenRateLimiterStats {

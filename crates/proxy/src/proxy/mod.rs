@@ -48,7 +48,7 @@ use crate::errors::ErrorHandler;
 use crate::geo_filter::{GeoDatabaseWatcher, GeoFilterManager};
 use crate::health::PassiveHealthChecker;
 use crate::http_helpers;
-use crate::inference::InferenceRateLimitManager;
+use crate::inference::{InferenceRateLimitManager, InferenceRoute};
 use crate::logging::{LogManager, SharedLogManager};
 use crate::rate_limit::{RateLimitConfig, RateLimitManager};
 use crate::reload::{
@@ -270,6 +270,12 @@ impl ZentinelProxy {
         // registers the cache settings of every reloaded config's routes.
         let cache_manager = Arc::new(Self::initialize_cache_manager(&config));
 
+        // Initialize inference rate limit manager (for token-based LLM rate
+        // limiting). Built before the reload handler, which registers the token
+        // limits of every reloaded config's inference routes.
+        let inference_rate_limit_manager =
+            Arc::new(Self::initialize_inference_rate_limiters(&config));
+
         // Initialize service type components. Built before the reload
         // handler, which rebuilds them from every reloaded config (#572).
         let route_components = RouteComponents::from_config(&config);
@@ -312,6 +318,7 @@ impl ZentinelProxy {
             health_check_runner.clone(),
             rate_limit_manager.clone(),
             cache_manager.clone(),
+            inference_rate_limit_manager.clone(),
             agent_manager.clone(),
             route_components,
             geo_filter_manager.clone(),
@@ -367,10 +374,6 @@ impl ZentinelProxy {
                 health_check_runner.checker_count()
             );
         }
-
-        // Initialize inference rate limit manager (for token-based LLM rate limiting)
-        let inference_rate_limit_manager =
-            Arc::new(Self::initialize_inference_rate_limiters(&config));
 
         // Initialize warmth tracker for cold model detection
         let warmth_tracker = Arc::new(crate::health::WarmthTracker::with_defaults());
@@ -546,6 +549,7 @@ impl ZentinelProxy {
         health_check_runner: Arc<HealthCheckRunner>,
         rate_limit_manager: Arc<RateLimitManager>,
         cache_manager: Arc<CacheManager>,
+        inference_rate_limit_manager: Arc<InferenceRateLimitManager>,
         agent_manager: Arc<AgentManager>,
         route_components: RouteComponents,
         geo_filter_manager: Arc<GeoFilterManager>,
@@ -771,17 +775,19 @@ impl ZentinelProxy {
                     // Everything the new routes refer to goes in before them, and
                     // what the new configuration no longer lists comes out after
                     // them: a route the reload added, or whose error pages,
-                    // schema, static files, limit, cache settings, health check or
-                    // upstream it changed, is never served without them, and a
-                    // route of the previous configuration keeps what it uses
-                    // until the swap. That holds for the route components, the
-                    // rate limiters, the route cache settings, the health checks,
-                    // the upstream pools, the geo filters and the agents. The one
-                    // exception is a route the new configuration still lists that
-                    // no longer has a component of a kind (its `api-schema` was
-                    // taken out, or a handler now serves it instead of static
-                    // files): it loses that component before the swap
-                    // (`RouteComponents::reconcile`).
+                    // schema, static files, limit, cache settings, token limits,
+                    // health check or upstream it changed, is never served without
+                    // them, and a route of the previous configuration keeps what it
+                    // uses until the swap. That holds for the route components, the
+                    // rate limiters, the route cache settings, the inference token
+                    // limits, the health checks, the upstream pools, the geo
+                    // filters and the agents. The exceptions are routes the new
+                    // configuration still lists that no longer have something of a
+                    // kind: one whose `api-schema` was taken out, or that a handler
+                    // now serves instead of static files, loses that component
+                    // before the swap (`RouteComponents::reconcile`), and one with no
+                    // `rate-limit`, `budget` or `cost-attribution` left in its
+                    // `inference` block loses its token limits before the swap.
                     //
                     // Each route's error pages, API schema validator and
                     // static file server, rebuilt before its routes go live.
@@ -808,6 +814,18 @@ impl ZentinelProxy {
                     // Responses already in the cache stay as they are.
                     let new_cache_configs = Self::route_cache_configs(&new_config);
                     cache_manager.add_listed(&new_cache_configs);
+
+                    // The `rate-limit`, `budget` and `cost-attribution` of each
+                    // inference route were registered once at startup, so a change
+                    // to them only took effect after a restart, and an inference
+                    // route added by a reload was never limited. A route whose
+                    // `rate-limit` or `budget` the new configuration leaves as it
+                    // is keeps its buckets or the usage of its period; one it
+                    // changes starts new, as it does after a restart. The ones of
+                    // a route it drops stay until those routes are gone.
+                    let new_inference_routes = Self::inference_routes(&new_config);
+                    let mut inference_changes =
+                        inference_rate_limit_manager.add_listed(&new_inference_routes);
 
                     // Start added health checks and restart changed ones. They
                     // run whether or not the pools below could be built, so a
@@ -892,6 +910,19 @@ impl ZentinelProxy {
                         enabled = new_cache_configs.values().filter(|c| c.enabled).count(),
                         removed = cache_removed,
                         "Route cache settings reloaded"
+                    );
+
+                    // Only now, with the routes that used them gone, drop the
+                    // token limits of the inference routes the new configuration
+                    // dropped.
+                    inference_changes.removed +=
+                        inference_rate_limit_manager.remove_unlisted(&new_inference_routes);
+                    info!(
+                        added = inference_changes.added,
+                        replaced = inference_changes.replaced,
+                        removed = inference_changes.removed,
+                        unchanged = inference_changes.unchanged,
+                        "Inference rate limiters reloaded"
                     );
 
                     // Only now, with the routes that named them gone, drop the geo
@@ -1161,6 +1192,26 @@ impl ZentinelProxy {
         })
     }
 
+    /// Every route of `config`, with the `inference` block it gets token
+    /// limits, a budget and cost attribution from: that of a route with
+    /// `service-type "inference"` and an `inference` block, `None` for any other
+    /// route.
+    ///
+    /// Startup and every reload choose the routes here.
+    fn inference_routes(config: &Config) -> Vec<InferenceRoute<'_>> {
+        config
+            .routes
+            .iter()
+            .map(|route| {
+                let inference = route
+                    .inference
+                    .as_ref()
+                    .filter(|_| route.service_type == zentinel_config::ServiceType::Inference);
+                (route.id.as_str(), inference)
+            })
+            .collect()
+    }
+
     /// Initialize inference rate limiters from configuration
     ///
     /// This creates token-based rate limiters for routes with `service-type "inference"`
@@ -1168,12 +1219,9 @@ impl ZentinelProxy {
     fn initialize_inference_rate_limiters(config: &Config) -> InferenceRateLimitManager {
         let manager = InferenceRateLimitManager::new();
 
-        for route in &config.routes {
-            // Only initialize for inference service type routes with inference config
-            if route.service_type == zentinel_config::ServiceType::Inference {
-                if let Some(ref inference_config) = route.inference {
-                    manager.register_route(&route.id, inference_config);
-                }
+        for (route_id, inference_config) in Self::inference_routes(config) {
+            if let Some(inference_config) = inference_config {
+                manager.register_route(route_id, inference_config);
             }
         }
 
@@ -2587,6 +2635,7 @@ mod reload_rollback_tests {
         routes: Arc<RwLock<RouteMatcher>>,
         limits: Arc<RateLimitManager>,
         cache: Arc<CacheManager>,
+        inference: Arc<InferenceRateLimitManager>,
         agents: Arc<AgentManager>,
         components: RouteComponents,
         pools: Registry<UpstreamPool>,
@@ -2638,6 +2687,7 @@ mod reload_rollback_tests {
             ));
             let limits = Arc::new(ZentinelProxy::initialize_rate_limiters(&config));
             let cache = Arc::new(ZentinelProxy::initialize_cache_manager(&config));
+            let inference = Arc::new(ZentinelProxy::initialize_inference_rate_limiters(&config));
             let components = RouteComponents::from_config(&config);
             let health = Arc::new(HealthCheckRunner::new());
             let mut initial_pools = HashMap::new();
@@ -2663,6 +2713,7 @@ mod reload_rollback_tests {
                 Arc::clone(&health),
                 Arc::clone(&limits),
                 Arc::clone(&cache),
+                Arc::clone(&inference),
                 Arc::clone(&agents),
                 components.clone(),
                 Arc::clone(&geo),
@@ -2681,6 +2732,7 @@ mod reload_rollback_tests {
                 routes,
                 limits,
                 cache,
+                inference,
                 agents,
                 components,
                 pools,
@@ -3665,6 +3717,213 @@ mod reload_rollback_tests {
             })
             .await,
             "after the rollback the cache settings are not the previous configuration's"
+        );
+    }
+
+    /// Routes `(id, settings)` on the path prefix `/<id>`, each with an
+    /// `inference` block that holds `settings` (`rate-limit`, `budget`,
+    /// `cost-attribution`), sent to an upstream.
+    fn kdl_inference(routes: &[(&str, &str)]) -> String {
+        kdl_inference_and(routes, "")
+    }
+
+    /// As [`kdl_inference`], with the route nodes `others` beside them.
+    fn kdl_inference_and(routes: &[(&str, &str)], others: &str) -> String {
+        let routes: String = routes
+            .iter()
+            .map(|(id, settings)| {
+                format!(
+                    r#"route "{id}" {{
+                        matches {{ path-prefix "/{id}" }}
+                        upstream "backend"
+                        inference {{
+                            provider "openai"
+                            {settings}
+                        }}
+                    }}
+                    "#
+                )
+            })
+            .collect();
+        format!(
+            r#"
+            schema-version "1.0"
+            system {{ worker-threads 0 }}
+            listeners {{
+                listener "http" {{ address "127.0.0.1:19291" protocol "http" }}
+            }}
+            upstreams {{
+                upstream "backend" {{ target "127.0.0.1:9" }}
+            }}
+            routes {{ {routes} {others} }}
+            "#
+        )
+    }
+
+    /// A `rate-limit` block of `tokens_per_minute`.
+    fn token_rate_limit(tokens_per_minute: u64) -> String {
+        format!("rate-limit {{ tokens-per-minute {tokens_per_minute}; burst-tokens 1000; }}")
+    }
+
+    /// Count one request of client `10.0.0.1` against `route_id`'s token rate
+    /// limit.
+    fn count_a_request(h: &Harness, route_id: &str) {
+        let body = br#"{"messages":[{"content":"hello"}]}"#;
+        let checked = h
+            .inference
+            .check(route_id, "10.0.0.1", &http::HeaderMap::new(), body);
+        assert!(checked.is_some_and(|checked| checked.is_allowed()));
+    }
+
+    /// The buckets of `route_id`'s token rate limit, `None` if it has none.
+    fn buckets(h: &Harness, route_id: &str) -> Option<usize> {
+        h.inference
+            .route_stats(route_id)
+            .map(|stats| stats.active_keys)
+    }
+
+    /// The reload handler registered each inference route's token limits only
+    /// at startup, so a route a reload added was never limited and one whose
+    /// limits it changed kept its old ones. They are now in place before the
+    /// routes swap, and the registration of a route the new configuration
+    /// drops stays until the swap, as the previous routes still use it. A
+    /// route that stays but has no limit any more loses its registration at
+    /// once, and one whose `rate-limit` is the same keeps its buckets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // As above: the read lock holds the handler at the swap, and the parked
+    // handler blocks a worker thread.
+    #[allow(clippy::await_holding_lock)]
+    async fn inference_limits_are_in_place_before_the_routes_swap() {
+        let limited = token_rate_limit(600);
+        let h = Harness::start_with(
+            true,
+            &kdl_inference(&[
+                ("kept", &limited),
+                ("changed", &limited),
+                ("unlimited", &limited),
+                ("removed", &limited),
+            ]),
+        )
+        .await;
+        assert_eq!(h.inference.route_count(), 4);
+        count_a_request(&h, "kept");
+        count_a_request(&h, "changed");
+
+        let at_the_swap = h.hold_the_swap();
+        h.write(&kdl_inference(&[
+            ("kept", &limited),
+            ("changed", &token_rate_limit(60)),
+            ("unlimited", ""),
+            ("added", "budget { period \"daily\"; limit 500; }"),
+        ]));
+        h.manager
+            .reload(ReloadTrigger::Manual)
+            .await
+            .expect("the reload applies");
+        assert!(
+            h.parked_at_the_swap().await,
+            "the reload handler never reached the route swap"
+        );
+
+        assert!(
+            h.inference.has_budget("added"),
+            "route `added` had no token limits when the route matcher was swapped"
+        );
+        assert_eq!(
+            h.inference
+                .route_stats("changed")
+                .map(|stats| stats.tokens_per_minute),
+            Some(60),
+            "route `changed` kept its old token limit when the route matcher was swapped"
+        );
+        assert_eq!(buckets(&h, "changed"), Some(0), "its limiter is a new one");
+        assert_eq!(
+            buckets(&h, "kept"),
+            Some(1),
+            "route `kept` lost its buckets, though its rate limit did not change"
+        );
+        assert!(
+            !h.inference.has_route("unlimited"),
+            "route `unlimited` was still registered when the route matcher was swapped"
+        );
+        assert!(
+            h.inference.has_route("removed"),
+            "the token limits of route `removed` were dropped before the route matcher \
+             was swapped, while the previous routes still serve it"
+        );
+
+        drop(at_the_swap);
+        assert!(
+            within_5s(async || !h.inference.has_route("removed")).await,
+            "the token limits of the removed route were not dropped after the swap"
+        );
+        assert_eq!(h.routed("/added").as_deref(), Some("added"));
+        assert_eq!(h.inference.route_count(), 3);
+        assert_eq!(buckets(&h, "kept"), Some(1));
+
+        // A rollback brings back the previous configuration's registrations.
+        h.manager
+            .rollback("test".to_string())
+            .await
+            .expect("rollback");
+        assert!(
+            within_5s(async || {
+                h.inference.has_route("removed")
+                    && h.inference.has_route("unlimited")
+                    && !h.inference.has_route("added")
+                    && h.inference
+                        .route_stats("changed")
+                        .is_some_and(|stats| stats.tokens_per_minute == 600)
+            })
+            .await,
+            "after the rollback the token limits are not the previous configuration's"
+        );
+        assert_eq!(buckets(&h, "kept"), Some(1));
+    }
+
+    /// A reload that does not get as far as the swap changes no registration:
+    /// a route the failed configuration lists with another `rate-limit` keeps
+    /// its limiter, and so its buckets, through the rollback.
+    #[tokio::test]
+    async fn a_reload_that_fails_before_the_swap_leaves_the_inference_limits_as_they_are() {
+        let h =
+            Harness::start_with(false, &kdl_inference(&[("chat", &token_rate_limit(600))])).await;
+        count_a_request(&h, "chat");
+
+        // `chat` is listed with another limit, beside a route that does not
+        // compile.
+        h.write(&kdl_inference_and(
+            &[("chat", &token_rate_limit(60))],
+            r#"route "broken" {
+                matches { path-regex "^/(unclosed" }
+                builtin-handler "status"
+            }"#,
+        ));
+        h.manager
+            .reload(ReloadTrigger::Manual)
+            .await
+            .expect("without the validators the reload is stored");
+        assert!(
+            eventually(|| {
+                h.manager
+                    .stats()
+                    .rollbacks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 1
+            })
+            .await,
+            "the reload of routes that do not compile was not rolled back"
+        );
+        assert_eq!(
+            buckets(&h, "chat"),
+            Some(1),
+            "the registration of route `chat` was changed by a reload that never swapped"
+        );
+        assert_eq!(
+            h.inference
+                .route_stats("chat")
+                .map(|stats| stats.tokens_per_minute),
+            Some(600)
         );
     }
 

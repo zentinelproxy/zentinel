@@ -5,6 +5,7 @@
 
 use dashmap::DashMap;
 use http::HeaderMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
@@ -21,10 +22,15 @@ use super::tokens::{TokenCounter, TokenEstimate, TokenSource};
 
 /// Per-route inference state with rate limiter, budget, and cost tracking.
 struct RouteInferenceState {
-    /// Token rate limiter (per-minute)
-    rate_limiter: Option<TokenRateLimiter>,
-    /// Token budget tracker (per-period cumulative)
-    budget_tracker: Option<TokenBudgetTracker>,
+    /// The provider the token counter reads
+    provider: InferenceProvider,
+    /// Token rate limiter (per-minute). Shared with the state that replaces
+    /// this one when a reload leaves the route's `rate-limit` as it is, so the
+    /// buckets stay.
+    rate_limiter: Option<Arc<TokenRateLimiter>>,
+    /// Token budget tracker (per-period cumulative). Shared like the rate
+    /// limiter, so the usage of the period stays.
+    budget_tracker: Option<Arc<TokenBudgetTracker>>,
     /// Cost calculator
     cost_calculator: Option<CostCalculator>,
     /// Token counter (for estimation and actual counting)
@@ -33,6 +39,63 @@ struct RouteInferenceState {
     rate_limit_key: (InferenceLimitKey, MissingKeyAction),
     /// What the budget counts a request against
     budget_key: (InferenceLimitKey, MissingKeyAction),
+}
+
+impl RouteInferenceState {
+    /// Whether this state is what registering `config` would build: the same
+    /// provider, `rate-limit`, `budget` and `cost-attribution`. The rest of an
+    /// `inference` block (routing, guardrails) is not part of the state.
+    fn is_built_from(&self, config: &InferenceConfig) -> bool {
+        self.provider == config.provider
+            && self.rate_limiter.as_deref().map(TokenRateLimiter::config)
+                == config.rate_limit.as_ref()
+            && self
+                .budget_tracker
+                .as_deref()
+                .map(TokenBudgetTracker::config)
+                == config.budget.as_ref()
+            && self.cost_calculator.as_ref().map(CostCalculator::config)
+                == config.cost_attribution.as_ref()
+    }
+}
+
+/// What registering a route did to its registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// The route was not registered, and is now
+    Added,
+    /// The route was registered with something else, and the new state
+    /// replaced it
+    Replaced,
+    /// The route was registered with what it lists, and is left as it was
+    Unchanged,
+    /// The route was registered, and lists no token limit, budget or cost
+    /// attribution any more: its registration was removed
+    Removed,
+    /// The route was not registered and lists none of them
+    NotRegistered,
+}
+
+/// A route of a configuration, and the `inference` block that gives it token
+/// limits, or `None` if it gets none (it has no `inference` block, or is not
+/// an inference route).
+pub type InferenceRoute<'a> = (&'a str, Option<&'a InferenceConfig>);
+
+/// What [`InferenceRateLimitManager::add_listed`] and
+/// [`InferenceRateLimitManager::remove_unlisted`] changed, counted in routes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InferenceReconcile {
+    /// Routes registered that were not
+    pub added: usize,
+    /// Routes whose registration was replaced because the route lists
+    /// something else
+    pub replaced: usize,
+    /// Registrations removed: those of routes that list no token limit, budget
+    /// or cost attribution any more, and those of routes the configuration no
+    /// longer has
+    pub removed: usize,
+    /// Routes left as they were
+    pub unchanged: usize,
 }
 
 /// The keys a request is counted against by its route's token rate limit
@@ -116,7 +179,102 @@ impl InferenceRateLimitManager {
     ///
     /// Creates a TokenRateLimiter, TokenBudgetTracker, and CostCalculator
     /// as configured for the route.
+    ///
+    /// A route that is registered already is brought up to date with `config`:
+    /// a `rate-limit` or `budget` that is the same as the registered one keeps
+    /// its state (the buckets, the usage of the period), one that differs
+    /// starts new, and a route that lists none of the three is no longer
+    /// registered.
     pub fn register_route(&self, route_id: &str, config: &InferenceConfig) {
+        self.register(route_id, config);
+    }
+
+    /// Register the routes `routes` lists with token limits, a budget or cost
+    /// attribution that this manager does not have, and replace the ones whose
+    /// `inference` block changed (the provider, the `rate-limit`, the `budget`
+    /// or the `cost-attribution`). A route whose block keeps a `rate-limit` or
+    /// a `budget` as it was keeps the state of that one (its buckets, the usage
+    /// of its period); one that changed starts new, as it does after a restart.
+    ///
+    /// A route `routes` lists that gets no token limits, budget or cost
+    /// attribution any more is no longer registered. Routes `routes` does not
+    /// list stay in place: the routes of the previous configuration may still
+    /// be serving. Drop them with [`Self::remove_unlisted`] once the new routes
+    /// are live.
+    ///
+    /// Run this before the new routes go live, so a route the reload added, or
+    /// whose limits it changed, is never served without its new ones. The
+    /// returned counts have `removed` at the routes that lost their limits.
+    pub fn add_listed(&self, routes: &[InferenceRoute<'_>]) -> InferenceReconcile {
+        let mut changes = InferenceReconcile::default();
+        for &(route_id, config) in routes {
+            let registration = match config {
+                Some(config) => self.register(route_id, config),
+                None => self.unregister(route_id),
+            };
+            match registration {
+                Registration::Added => changes.added += 1,
+                Registration::Replaced => changes.replaced += 1,
+                Registration::Unchanged => changes.unchanged += 1,
+                Registration::Removed => changes.removed += 1,
+                Registration::NotRegistered => {}
+            }
+        }
+        changes
+    }
+
+    /// Remove the registration of every route `routes` does not list. Returns
+    /// how many.
+    ///
+    /// Run this once the new routes are live, with the routes that were
+    /// limited by them gone.
+    pub fn remove_unlisted(&self, routes: &[InferenceRoute<'_>]) -> usize {
+        let listed: HashSet<&str> = routes.iter().map(|&(route_id, _)| route_id).collect();
+        let mut removed = 0;
+        self.routes.retain(|route_id, _| {
+            let keep = listed.contains(route_id.as_str());
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        removed
+    }
+
+    /// Drop the registration of `route_id`, if it has one.
+    fn unregister(&self, route_id: &str) -> Registration {
+        match self.routes.remove(route_id) {
+            Some(_) => Registration::Removed,
+            None => Registration::NotRegistered,
+        }
+    }
+
+    /// Bring the registration of `route_id` up to date with `config`.
+    ///
+    /// The parts that hold state, the rate limiter and the budget tracker, are
+    /// kept when `config` lists the same as they were built from. The rest of
+    /// the state (the token counter, the cost calculator, the keys) holds none
+    /// and is built again. Only what is created is logged.
+    fn register(&self, route_id: &str, config: &InferenceConfig) -> Registration {
+        let previous = self
+            .routes
+            .get(route_id)
+            .map(|state| Arc::clone(state.value()));
+
+        // Only register if at least one feature is enabled
+        if config.rate_limit.is_none()
+            && config.budget.is_none()
+            && config.cost_attribution.is_none()
+        {
+            return self.unregister(route_id);
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.is_built_from(config))
+        {
+            return Registration::Unchanged;
+        }
+
         let provider = create_provider(&config.provider);
 
         // Determine estimation method (from rate_limit or default)
@@ -128,8 +286,16 @@ impl InferenceRateLimitManager {
 
         let token_counter = TokenCounter::new(provider, estimation_method);
 
-        // Create rate limiter if configured
+        // Create rate limiter if configured, or keep the one of the same
+        // configuration (and its buckets)
         let rate_limiter = config.rate_limit.as_ref().map(|rl| {
+            let kept = previous
+                .as_ref()
+                .and_then(|previous| previous.rate_limiter.as_ref())
+                .filter(|limiter| limiter.config() == rl);
+            if let Some(kept) = kept {
+                return Arc::clone(kept);
+            }
             info!(
                 route_id = route_id,
                 tokens_per_minute = rl.tokens_per_minute,
@@ -137,11 +303,19 @@ impl InferenceRateLimitManager {
                 burst_tokens = rl.burst_tokens,
                 "Registered inference rate limiter"
             );
-            TokenRateLimiter::new(rl.clone())
+            Arc::new(TokenRateLimiter::new(rl.clone()))
         });
 
-        // Create budget tracker if configured
+        // Create budget tracker if configured, or keep the one of the same
+        // configuration (and the usage of its period)
         let budget_tracker = config.budget.as_ref().map(|budget| {
+            let kept = previous
+                .as_ref()
+                .and_then(|previous| previous.budget_tracker.as_ref())
+                .filter(|tracker| tracker.config() == budget);
+            if let Some(kept) = kept {
+                return Arc::clone(kept);
+            }
             info!(
                 route_id = route_id,
                 period = ?budget.period,
@@ -149,51 +323,61 @@ impl InferenceRateLimitManager {
                 enforce = budget.enforce,
                 "Registered token budget tracker"
             );
-            TokenBudgetTracker::new(budget.clone(), route_id)
+            Arc::new(TokenBudgetTracker::new(budget.clone(), route_id))
         });
 
         // Create cost calculator if configured
         let cost_calculator = config.cost_attribution.as_ref().map(|cost| {
-            info!(
-                route_id = route_id,
-                enabled = cost.enabled,
-                pricing_rules = cost.pricing.len(),
-                "Registered cost calculator"
-            );
+            let unchanged = previous
+                .as_ref()
+                .and_then(|previous| previous.cost_calculator.as_ref())
+                .is_some_and(|calculator| calculator.config() == cost);
+            if !unchanged {
+                info!(
+                    route_id = route_id,
+                    enabled = cost.enabled,
+                    pricing_rules = cost.pricing.len(),
+                    "Registered cost calculator"
+                );
+            }
             CostCalculator::new(cost.clone(), route_id)
         });
 
-        // Only register if at least one feature is enabled
-        if rate_limiter.is_some() || budget_tracker.is_some() || cost_calculator.is_some() {
-            let rate_limit_key = config
-                .rate_limit
-                .as_ref()
-                .map(|rl| (rl.key.clone(), rl.missing_key))
-                .unwrap_or_default();
-            let budget_key = config
-                .budget
-                .as_ref()
-                .map(|budget| (budget.key.clone(), budget.missing_key))
-                .unwrap_or_default();
-            let state = RouteInferenceState {
-                rate_limiter,
-                budget_tracker,
-                cost_calculator,
-                token_counter,
-                rate_limit_key,
-                budget_key,
-            };
+        let rate_limit_key = config
+            .rate_limit
+            .as_ref()
+            .map(|rl| (rl.key.clone(), rl.missing_key))
+            .unwrap_or_default();
+        let budget_key = config
+            .budget
+            .as_ref()
+            .map(|budget| (budget.key.clone(), budget.missing_key))
+            .unwrap_or_default();
+        let state = RouteInferenceState {
+            provider: config.provider,
+            rate_limiter,
+            budget_tracker,
+            cost_calculator,
+            token_counter,
+            rate_limit_key,
+            budget_key,
+        };
 
-            self.routes.insert(route_id.to_string(), Arc::new(state));
+        self.routes.insert(route_id.to_string(), Arc::new(state));
 
-            info!(
-                route_id = route_id,
-                provider = ?config.provider,
-                has_rate_limit = config.rate_limit.is_some(),
-                has_budget = config.budget.is_some(),
-                has_cost = config.cost_attribution.is_some(),
-                "Registered inference route"
-            );
+        info!(
+            route_id = route_id,
+            provider = ?config.provider,
+            has_rate_limit = config.rate_limit.is_some(),
+            has_budget = config.budget.is_some(),
+            has_cost = config.cost_attribution.is_some(),
+            "Registered inference route"
+        );
+
+        if previous.is_some() {
+            Registration::Replaced
+        } else {
+            Registration::Added
         }
     }
 
@@ -744,5 +928,237 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(refused.block, "budget");
+    }
+
+    // -----------------------------------------------------------------------
+    // Reload: add_listed and remove_unlisted
+    // -----------------------------------------------------------------------
+
+    /// A `rate-limit` of `tokens_per_minute` and a burst of 100 tokens.
+    fn rate_limit(tokens_per_minute: u64) -> TokenRateLimit {
+        TokenRateLimit {
+            tokens_per_minute,
+            requests_per_minute: None,
+            burst_tokens: 100,
+            estimation_method: TokenEstimation::Chars,
+            key: Default::default(),
+            missing_key: Default::default(),
+        }
+    }
+
+    /// A `budget` of `limit` tokens a day.
+    fn budget(limit: u64) -> zentinel_common::budget::TokenBudgetConfig {
+        zentinel_common::budget::TokenBudgetConfig {
+            period: zentinel_common::budget::BudgetPeriod::Daily,
+            limit,
+            alert_thresholds: vec![0.80, 0.90, 0.95],
+            enforce: true,
+            rollover: false,
+            burst_allowance: None,
+            max_tenants: 10_000,
+            key: Default::default(),
+            missing_key: Default::default(),
+        }
+    }
+
+    /// A `cost-attribution` block with no pricing rules.
+    fn cost_attribution(enabled: bool) -> zentinel_common::budget::CostAttributionConfig {
+        zentinel_common::budget::CostAttributionConfig {
+            enabled,
+            pricing: Vec::new(),
+            default_input_cost: 1.0,
+            default_output_cost: 2.0,
+            currency: "USD".to_string(),
+        }
+    }
+
+    /// An `inference` block with the given settings.
+    fn inference(
+        rate_limit: Option<TokenRateLimit>,
+        budget: Option<zentinel_common::budget::TokenBudgetConfig>,
+        cost_attribution: Option<zentinel_common::budget::CostAttributionConfig>,
+    ) -> InferenceConfig {
+        InferenceConfig {
+            provider: InferenceProvider::OpenAi,
+            model_header: None,
+            rate_limit,
+            budget,
+            cost_attribution,
+            routing: None,
+            model_routing: None,
+            guardrails: None,
+        }
+    }
+
+    /// A request of 400 characters, estimated at 100 tokens: all of a bucket
+    /// of `rate_limit`. Whether the route's token rate limit lets it pass.
+    fn request_of_100_tokens(manager: &InferenceRateLimitManager, route_id: &str) -> bool {
+        // 29 characters of JSON around the content.
+        let body = format!(r#"{{"messages":[{{"content":"{}"}}]}}"#, "a".repeat(371));
+        assert_eq!(body.len(), 400);
+        manager
+            .check(route_id, "client", &HeaderMap::new(), body.as_bytes())
+            .expect("the route is registered")
+            .is_allowed()
+    }
+
+    fn reconcile(
+        added: usize,
+        replaced: usize,
+        removed: usize,
+        unchanged: usize,
+    ) -> InferenceReconcile {
+        InferenceReconcile {
+            added,
+            replaced,
+            removed,
+            unchanged,
+        }
+    }
+
+    /// A reload registers what the new configuration lists, replacing the
+    /// registration of a route whose block changed, and takes out what it no
+    /// longer lists only when asked to, so the previous routes keep theirs
+    /// until then.
+    #[test]
+    fn add_listed_adds_replaces_and_removes_and_remove_unlisted_removes_the_rest() {
+        let (same, changed, other) = (
+            inference(Some(rate_limit(600)), None, None),
+            inference(Some(rate_limit(300)), None, None),
+            inference(None, Some(budget(500)), None),
+        );
+        // A block with none of the three registers nothing.
+        let nothing = inference(None, None, None);
+        let manager = InferenceRateLimitManager::new();
+        let first = [
+            ("kept", Some(&same)),
+            ("changed", Some(&same)),
+            ("unlimited", Some(&same)),
+            ("dropped", Some(&same)),
+            ("nothing", Some(&nothing)),
+        ];
+        assert_eq!(manager.add_listed(&first), reconcile(4, 0, 0, 0));
+        assert_eq!(manager.route_count(), 4);
+
+        let new = [
+            ("kept", Some(&same)),
+            ("changed", Some(&changed)),
+            // Listed, but without an `inference` block that gives it limits.
+            ("unlimited", None),
+            ("added", Some(&other)),
+            ("nothing", None),
+        ];
+        assert_eq!(manager.add_listed(&new), reconcile(1, 1, 1, 1));
+        assert_eq!(
+            manager
+                .route_stats("changed")
+                .map(|stats| stats.tokens_per_minute),
+            Some(300)
+        );
+        assert!(manager.has_budget("added"));
+        assert!(!manager.has_route("unlimited"));
+        // The one the new configuration drops stays until it is asked to go.
+        assert!(manager.has_route("dropped"));
+
+        assert_eq!(manager.remove_unlisted(&new), 1);
+        assert!(!manager.has_route("dropped"));
+        assert_eq!(manager.route_count(), 3);
+        assert_eq!(manager.remove_unlisted(&new), 0);
+        // The same configuration again changes nothing.
+        assert_eq!(manager.add_listed(&new), reconcile(0, 0, 0, 3));
+    }
+
+    /// A `rate-limit` that is the same keeps its buckets, whatever else of the
+    /// route changes; one that is not starts with full buckets.
+    #[test]
+    fn a_rate_limit_that_does_not_change_keeps_its_buckets() {
+        let manager = InferenceRateLimitManager::new();
+        manager.register_route("r", &inference(Some(rate_limit(60)), None, None));
+        assert!(request_of_100_tokens(&manager, "r"));
+        assert!(!request_of_100_tokens(&manager, "r"), "the bucket is empty");
+
+        // The budget and the cost attribution of the route change.
+        let with_others = inference(
+            Some(rate_limit(60)),
+            Some(budget(500)),
+            Some(cost_attribution(false)),
+        );
+        let route = [("r", Some(&with_others))];
+        assert_eq!(manager.add_listed(&route), reconcile(0, 1, 0, 0));
+        assert!(
+            !request_of_100_tokens(&manager, "r"),
+            "the bucket was filled again by a reload that left the rate limit as it was"
+        );
+        // So does the provider, which the token counter reads.
+        let mut other_provider = with_others.clone();
+        other_provider.provider = InferenceProvider::Anthropic;
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&other_provider))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(!request_of_100_tokens(&manager, "r"));
+
+        // A changed rate limit starts new, as after a restart.
+        let changed = inference(Some(rate_limit(120)), None, None);
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&changed))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(request_of_100_tokens(&manager, "r"));
+    }
+
+    /// A `budget` that is the same keeps the usage of its period, whatever
+    /// else of the route changes; one that is not starts a new period.
+    #[test]
+    fn a_budget_that_does_not_change_keeps_its_usage() {
+        let manager = InferenceRateLimitManager::new();
+        manager.register_route("r", &inference(None, Some(budget(500)), None));
+        manager.record_budget("r", "tenant", 600);
+        let exhausted = |manager: &InferenceRateLimitManager| {
+            manager
+                .check_budget("r", "tenant", 1)
+                .is_some_and(|result| !result.is_allowed())
+        };
+        assert!(exhausted(&manager));
+
+        // The route gets a cost attribution and a rate limit.
+        let with_others = inference(
+            Some(rate_limit(60)),
+            Some(budget(500)),
+            Some(cost_attribution(false)),
+        );
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&with_others))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(
+            exhausted(&manager),
+            "the usage was given back by a reload that left the budget as it was"
+        );
+        assert_eq!(
+            manager.budget_status("r", "tenant").map(|s| s.tokens_used),
+            Some(600)
+        );
+
+        // Only the cost attribution changes.
+        let mut priced = with_others.clone();
+        priced.cost_attribution = Some(cost_attribution(true));
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&priced))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(exhausted(&manager));
+
+        // A changed budget starts a new period, as after a restart.
+        let changed = inference(None, Some(budget(501)), None);
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&changed))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(!exhausted(&manager));
+        assert_eq!(
+            manager.budget_status("r", "tenant").map(|s| s.tokens_used),
+            Some(0)
+        );
     }
 }

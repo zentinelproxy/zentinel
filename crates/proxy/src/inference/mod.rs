@@ -61,8 +61,8 @@ pub use guardrails::{
     PromptInjectionResult,
 };
 pub use manager::{
-    InferenceCheckResult, InferenceKeys, InferenceRateLimitManager, InferenceRouteStats,
-    MissingInferenceKey,
+    InferenceCheckResult, InferenceKeys, InferenceRateLimitManager, InferenceReconcile,
+    InferenceRoute, InferenceRouteStats, MissingInferenceKey,
 };
 pub use metrics::{get_inference_metrics, init_inference_metrics, InferenceMetrics};
 pub use providers::{create_provider, InferenceProviderAdapter};
