@@ -18,7 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
-| [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup |
+| [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup; bundle pins ZentinelSec 0.6.2 and Content Scanner 0.6.1 |
 | [26.11_13](#261113---2026-11-30) | 0.6.67 | 2026-11-30 | **MCP authorization: routes as OAuth protected resources, per-caller tool grants, static and client-credentials upstream credentials, caller-bound sessions; fallback on failed attempts and on upstreams with no target to select** (read the upgrade notes); per-call MCP audit trail; MCP transport rules and per-upstream protocol revisions on multiplexed routes; response bodies streamed to agents; idle metric families recorded; budget rollover carries tokens over |
 | [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes; circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
  [26.11_11](#261111---2026-11-27) | 0.6.65 | 2026-11-27 | **Security fix: tool calls on multiplexing MCP routes go through body agents and per-tool rate limits; inference token limits, budgets and cost count real usage; PII `block` works** (read the upgrade notes); MCP routes accept earlier protocol revisions by default; model routing reads the body's `model` |
@@ -218,6 +218,10 @@ for details.
   does not set it.
 
 ### Changed
+- The bundle pins the ZentinelSec agent at 0.6.2 (on zentinel-modsec 0.14.1:
+  `@pmf` and `@ipMatchF` load their operand as a file, a self-closing XML
+  element is closed) and the Content Scanner agent at 0.6.1
+  (`body.content_types` is matched ignoring ASCII case).
 - An MCP route's `session-key` is shown as `***` in the configuration's `Debug` and serialized output (for example the simulator's effective configuration).
 
 ## [26.11_13] - 2026-11-30
