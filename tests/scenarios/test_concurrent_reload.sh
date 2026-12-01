@@ -456,11 +456,12 @@ run_offline_tests() {
     local test_config="$TEMP_DIR/parse-test.kdl"
     create_config "$test_config" "test"
 
-    if "$ZENTINEL_BIN" --config "$test_config" --dry-run 2>/dev/null; then
-        log_pass "Config file parses successfully"
+    local output
+    if output=$("$ZENTINEL_BIN" test --config "$test_config" 2>&1); then
+        log_pass "Config file passes zentinel test"
     else
-        # dry-run might not be implemented, skip
-        log_skip "Config validation (--dry-run not available)"
+        log_fail "Config file does not pass zentinel test"
+        echo "$output"
     fi
 }
 

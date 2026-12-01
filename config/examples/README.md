@@ -97,7 +97,7 @@ zentinel --config my-config.kdl
 Validate without starting:
 
 ```bash
-zentinel --config my-config.kdl --dry-run
+zentinel test --config my-config.kdl
 ```
 
 ## Related Documentation

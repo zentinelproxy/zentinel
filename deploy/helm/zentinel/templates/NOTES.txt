@@ -93,6 +93,6 @@ Zentinel has been deployed successfully!
   kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }} -n {{ .Release.Namespace }}
 
   # Validate configuration
-  kubectl exec -it deploy/{{ include "zentinel.fullname" . }}-proxy -n {{ .Release.Namespace }} -- zentinel --config /etc/zentinel/config.kdl --dry-run
+  kubectl exec -it deploy/{{ include "zentinel.fullname" . }}-proxy -n {{ .Release.Namespace }} -- /zentinel test --config /etc/zentinel/config.kdl
 
 For more information, visit: https://zentinelproxy.io/docs/

@@ -229,7 +229,7 @@ systemctl status zentinel-echo-agent.service --no-pager || true
 # Configuration tasks
 [tasks.config-validate]
 description = "Validate configuration"
-run = "./target/release/zentinel --validate --config ${ZENTINEL_CONFIG}"
+run = "./target/release/zentinel test --config ${ZENTINEL_CONFIG}"
 
 [tasks.config-reload]
 description = "Reload configuration (hot reload)"
