@@ -178,6 +178,26 @@ pub struct AgentPoolConfig {
     ///
     /// Default: 100_000
     pub max_correlation_affinities: usize,
+    /// How long a connection may go unused before maintenance closes it.
+    ///
+    /// Only connections beyond `min_connections_per_agent` are closed, and
+    /// only when nothing holds them (no request in flight, no sticky session
+    /// or correlation affinity pinned to them). With idle cleanup on, the
+    /// pool grows back towards `connections_per_agent` when every remaining
+    /// connection has a request in flight.
+    ///
+    /// `None` keeps every connection open: the pool holds
+    /// `connections_per_agent` connections per agent at all times.
+    ///
+    /// Default: `None`
+    pub idle_timeout: Option<Duration>,
+    /// Connections per agent that idle cleanup never goes below.
+    ///
+    /// Only used when `idle_timeout` is set. Capped at
+    /// `connections_per_agent`; at least one connection is always kept.
+    ///
+    /// Default: 1
+    pub min_connections_per_agent: usize,
 }
 
 impl Default for AgentPoolConfig {
@@ -198,6 +218,8 @@ impl Default for AgentPoolConfig {
             sticky_session_timeout: Some(Duration::from_secs(5 * 60)), // 5 minutes
             correlation_affinity_ttl: Duration::from_secs(5 * 60),
             max_correlation_affinities: 100_000,
+            idle_timeout: None,
+            min_connections_per_agent: 1,
         }
     }
 }
@@ -557,9 +579,6 @@ impl PooledConnection {
     }
 
     /// Get the last used time.
-    // TODO: meant for the idle-connection cleanup `run_maintenance` documents,
-    // which is not implemented.
-    #[allow(dead_code)]
     fn last_used(&self) -> Instant {
         let offset_ms = self.last_used_offset_ms.load(Ordering::Relaxed);
         self.created_at + Duration::from_millis(offset_ms)
@@ -2112,7 +2131,8 @@ impl AgentPool {
     /// This should be spawned as a background task. It handles:
     /// - Health checking (updates cached health state)
     /// - Reconnection of failed connections
-    /// - Cleanup of idle connections
+    /// - Cleanup of idle connections, when `idle_timeout` is set: connections
+    ///   unused for that long are closed down to `min_connections_per_agent`
     ///
     /// # Health Check Strategy
     ///
@@ -2171,13 +2191,31 @@ impl AgentPool {
                 // and is not failed: replacing it would open a fresh
                 // connection the agent has said nothing about, and route
                 // requests around the agent's own signal (#904).
-                if live_count < self.config.connections_per_agent
-                    && entry.should_reconnect(self.config.reconnect_interval)
-                {
-                    drop(connections); // Release read lock before reconnect
+                //
+                // With idle cleanup on, the pool is only topped up to the
+                // minimum, and beyond it while every live connection is busy:
+                // otherwise a connection closed for idleness would be opened
+                // again on the next round.
+                let wants_connection = match self.config.idle_timeout {
+                    None => live_count < self.config.connections_per_agent,
+                    Some(_) => {
+                        live_count < self.min_connections()
+                            || (live_count < self.config.connections_per_agent
+                                && connections
+                                    .iter()
+                                    .filter(|c| c.is_live_cached())
+                                    .all(|c| c.in_flight() > 0))
+                    }
+                };
+                drop(connections); // Release read lock before reconnect or cleanup
+
+                if wants_connection && entry.should_reconnect(self.config.reconnect_interval) {
                     if let Err(e) = self.reconnect_agent(&agent_id, &entry).await {
                         trace!(agent_id = %agent_id, error = %e, "Reconnect failed");
                     }
+                } else if let Some(idle_timeout) = self.config.idle_timeout {
+                    self.close_idle_connections(&agent_id, &entry, idle_timeout, Instant::now())
+                        .await;
                 }
             }
         }
@@ -2186,6 +2224,81 @@ impl AgentPool {
     // =========================================================================
     // Internal Methods
     // =========================================================================
+
+    /// The fewest connections per agent idle cleanup leaves open.
+    fn min_connections(&self) -> usize {
+        self.config
+            .min_connections_per_agent
+            .clamp(1, self.config.connections_per_agent.max(1))
+    }
+
+    /// Close the agent's connections that have not been used for
+    /// `idle_timeout` as of `now`, keeping at least `min_connections()` live
+    /// ones. The least recently used go first. A connection something still
+    /// holds -- a request in flight, a sticky session, a correlation
+    /// affinity -- is not idle, whatever its last use. Returns how many were
+    /// closed.
+    async fn close_idle_connections(
+        &self,
+        agent_id: &str,
+        entry: &AgentEntry,
+        idle_timeout: Duration,
+        now: Instant,
+    ) -> usize {
+        let min = self.min_connections();
+        // A count of one (the pool's own) means nothing else holds it.
+        let is_idle = |c: &Arc<PooledConnection>| {
+            c.is_live_cached()
+                && c.in_flight() == 0
+                && Arc::strong_count(c) == 1
+                && now.saturating_duration_since(c.last_used()) >= idle_timeout
+        };
+        let has_surplus_idle = |connections: &[Arc<PooledConnection>]| {
+            connections.iter().filter(|c| c.is_live_cached()).count() > min
+                && connections.iter().any(is_idle)
+        };
+
+        // Look under the read lock first: the hot path waits for the write
+        // lock, so it is only taken when there is something to close.
+        if !has_surplus_idle(&entry.connections.read().await) {
+            return 0;
+        }
+
+        let closed: Vec<Arc<PooledConnection>> = {
+            let mut connections = entry.connections.write().await;
+            if !has_surplus_idle(&connections) {
+                return 0;
+            }
+            let live = connections.iter().filter(|c| c.is_live_cached()).count();
+            let surplus = live - min;
+
+            // Under the write lock nobody can take a new reference to a
+            // connection, so the counts are settled.
+            let mut idle: Vec<(Instant, usize)> = connections
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| is_idle(c))
+                .map(|(i, c)| (c.last_used(), i))
+                .collect();
+            idle.sort();
+            idle.truncate(surplus);
+
+            let mut indices: Vec<usize> = idle.into_iter().map(|(_, i)| i).collect();
+            indices.sort_unstable_by(|a, b| b.cmp(a));
+            indices.into_iter().map(|i| connections.remove(i)).collect()
+        };
+
+        for conn in &closed {
+            let _ = conn.client.close().await;
+        }
+        debug!(
+            agent_id = %agent_id,
+            closed = closed.len(),
+            idle_timeout_ms = idle_timeout.as_millis() as u64,
+            "Closed idle agent connections"
+        );
+        closed.len()
+    }
 
     async fn create_connection(
         &self,
@@ -2800,6 +2913,198 @@ mod tests {
             fresh.should_reconnect(Duration::from_secs(1)),
             "an agent that has never been tried is tried"
         );
+    }
+
+    /// #906: with `idle_timeout` set, connections unused for that long are
+    /// closed, down to `min_connections_per_agent` and never below it.
+    mod idle_cleanup {
+        use super::*;
+        use crate::v2::uds::test_agent::{eventually, ControlAgent};
+
+        async fn pool_with_agent(agent: &ControlAgent, config: AgentPoolConfig) -> AgentPool {
+            let pool = AgentPool::with_config(config);
+            pool.add_agent("control-agent", format!("unix:{}", agent.socket_path))
+                .await
+                .unwrap();
+            pool
+        }
+
+        async fn connections(pool: &AgentPool) -> Vec<Arc<PooledConnection>> {
+            let entry = pool.agents.get("control-agent").unwrap().clone();
+            let connections = entry.connections.read().await;
+            connections.clone()
+        }
+
+        async fn close_idle(pool: &AgentPool, idle_timeout: Duration, now: Instant) -> usize {
+            let entry = pool.agents.get("control-agent").unwrap().clone();
+            pool.close_idle_connections("control-agent", &entry, idle_timeout, now)
+                .await
+        }
+
+        fn idle_config(min: usize) -> AgentPoolConfig {
+            AgentPoolConfig {
+                connections_per_agent: 3,
+                idle_timeout: Some(Duration::from_secs(300)),
+                min_connections_per_agent: min,
+                health_check_interval: Duration::from_secs(3600),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn idle_connections_are_closed_down_to_the_minimum() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, idle_config(1)).await;
+            let idle_timeout = Duration::from_secs(300);
+            assert_eq!(connections(&pool).await.len(), 3);
+
+            // Not idle yet.
+            assert_eq!(close_idle(&pool, idle_timeout, Instant::now()).await, 0);
+            assert_eq!(connections(&pool).await.len(), 3);
+
+            // The most recently used connection is the one kept.
+            let recent = Arc::clone(&connections(&pool).await[1]);
+            recent.last_used_offset_ms.store(60_000, Ordering::Relaxed);
+            let later = Instant::now() + idle_timeout + Duration::from_secs(1);
+            assert_eq!(close_idle(&pool, idle_timeout, later).await, 2);
+            let left = connections(&pool).await;
+            assert_eq!(left.len(), 1);
+            assert!(Arc::ptr_eq(&left[0], &recent));
+            drop((left, recent));
+
+            // Never below the minimum, however long it stays idle.
+            let much_later = later + idle_timeout * 10;
+            assert_eq!(close_idle(&pool, idle_timeout, much_later).await, 0);
+            assert_eq!(connections(&pool).await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn the_minimum_is_respected_and_capped_at_the_pool_size() {
+            let agent = ControlAgent::start().await;
+            let later = Instant::now() + Duration::from_secs(301);
+
+            let pool = pool_with_agent(&agent, idle_config(2)).await;
+            assert_eq!(close_idle(&pool, Duration::from_secs(300), later).await, 1);
+            assert_eq!(connections(&pool).await.len(), 2);
+
+            let pool = pool_with_agent(&agent, idle_config(10)).await;
+            assert_eq!(close_idle(&pool, Duration::from_secs(300), later).await, 0);
+            assert_eq!(connections(&pool).await.len(), 3);
+
+            let pool = pool_with_agent(&agent, idle_config(0)).await;
+            assert_eq!(close_idle(&pool, Duration::from_secs(300), later).await, 2);
+            assert_eq!(connections(&pool).await.len(), 1, "one is always kept");
+        }
+
+        #[tokio::test]
+        async fn a_connection_in_use_is_not_idle() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, idle_config(1)).await;
+            let later = Instant::now() + Duration::from_secs(301);
+
+            let all = connections(&pool).await;
+            // A request in flight, and a reference held by a sticky session
+            // or correlation affinity.
+            all[0].in_flight.fetch_add(1, Ordering::Relaxed);
+            let pinned = Arc::clone(&all[1]);
+            drop(all);
+
+            assert_eq!(close_idle(&pool, Duration::from_secs(300), later).await, 1);
+            let left = connections(&pool).await;
+            assert_eq!(left.len(), 2);
+            assert!(left.iter().any(|c| Arc::ptr_eq(c, &pinned)));
+        }
+
+        #[tokio::test]
+        async fn maintenance_closes_idle_connections_and_keeps_the_minimum() {
+            let agent = ControlAgent::start().await;
+            let pool = Arc::new(
+                pool_with_agent(
+                    &agent,
+                    AgentPoolConfig {
+                        connections_per_agent: 3,
+                        idle_timeout: Some(Duration::from_millis(50)),
+                        min_connections_per_agent: 1,
+                        health_check_interval: Duration::from_millis(20),
+                        reconnect_interval: Duration::from_millis(1),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+            let maintenance = Arc::clone(&pool);
+            let task = tokio::spawn(async move { maintenance.run_maintenance().await });
+
+            eventually("idle connections are closed", || async {
+                connections(&pool).await.len() == 1
+            })
+            .await;
+            // Several more rounds: the closed connections are not reopened,
+            // and the last one is kept.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(connections(&pool).await.len(), 1);
+            assert!(pool.is_agent_healthy("control-agent"));
+            task.abort();
+        }
+
+        #[tokio::test]
+        async fn maintenance_grows_the_pool_again_when_every_connection_is_busy() {
+            let agent = ControlAgent::start().await;
+            let pool = Arc::new(
+                pool_with_agent(
+                    &agent,
+                    AgentPoolConfig {
+                        connections_per_agent: 3,
+                        idle_timeout: Some(Duration::from_millis(300)),
+                        min_connections_per_agent: 1,
+                        health_check_interval: Duration::from_millis(20),
+                        reconnect_interval: Duration::from_millis(1),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+            let maintenance = Arc::clone(&pool);
+            let task = tokio::spawn(async move { maintenance.run_maintenance().await });
+            eventually("idle connections are closed", || async {
+                connections(&pool).await.len() == 1
+            })
+            .await;
+
+            // The remaining connection gets busy: the pool opens another one,
+            // and stops there while that one is free.
+            let busy = Arc::clone(&connections(&pool).await[0]);
+            let _in_flight = InFlight::enter(&busy.in_flight);
+            eventually("the pool grows", || async {
+                connections(&pool).await.len() == 2
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(connections(&pool).await.len(), 2);
+            task.abort();
+        }
+
+        #[tokio::test]
+        async fn without_an_idle_timeout_every_connection_is_kept() {
+            let agent = ControlAgent::start().await;
+            let pool = Arc::new(
+                pool_with_agent(
+                    &agent,
+                    AgentPoolConfig {
+                        connections_per_agent: 3,
+                        health_check_interval: Duration::from_millis(20),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+            assert_eq!(pool.config.idle_timeout, None);
+            let maintenance = Arc::clone(&pool);
+            let task = tokio::spawn(async move { maintenance.run_maintenance().await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(connections(&pool).await.len(), 3);
+            task.abort();
+        }
     }
 
     /// #904: the pool follows what the agent reports about itself. A paused
