@@ -109,6 +109,19 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins agent releases built on `zentinel-agent-protocol`
+  0.6.69**, whose agent servers handle the calls on one connection
+  concurrently (26.12_2, #921): WAF 0.5.1, Denylist 0.4.1, ZentinelSec 0.6.3,
+  ModSecurity 0.4.5, IP Reputation 0.5.1, Bot Management 0.5.1, Content
+  Scanner 0.6.2, AI Gateway 0.3.1, GraphQL Security 0.6.1, gRPC Inspector
+  0.5.1, SOAP 0.5.1, API Deprecation 0.5.1, WebSocket Inspector 0.5.1, MQTT
+  Gateway 0.6.1, Lua 0.4.1, JS 0.4.1, WASM 0.4.2, Transform 0.5.1, Audit
+  Logger 0.5.1, Mock Server 0.5.1, Chaos 0.5.1, Image Optimization 0.3.1,
+  SPIFFE 0.4.1 and Auth 0.3.1. ModSecurity 0.4.5 and ZentinelSec 0.6.3 also
+  evaluate rules off their async workers, which roughly doubles to triples
+  their throughput under load.
+
 ## [26.12_2] - 2026-12-02
 
 **Crate version:** 0.6.69

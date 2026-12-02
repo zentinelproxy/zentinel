@@ -30,42 +30,42 @@ platforms = ["linux-x86_64", "linux-aarch64", "darwin-aarch64"]
 
 [agents]
 # Core agents (included in default bundle install)
-waf = "0.5.0"
-denylist = "0.4.0"
+waf = "0.5.1"
+denylist = "0.4.1"
 
 # Security agents
-zentinelsec = "0.6.2"
-modsec = "0.4.3"
-ip-reputation = "0.5.0"
-bot-management = "0.5.0"
-content-scanner = "0.6.1"
-ai-gateway = "0.3.0"
+zentinelsec = "0.6.3"
+modsec = "0.4.5"
+ip-reputation = "0.5.1"
+bot-management = "0.5.1"
+content-scanner = "0.6.2"
+ai-gateway = "0.3.1"
 
 # API security agents
-graphql-security = "0.6.0"
-grpc-inspector = "0.5.0"
-soap = "0.5.0"
-api-deprecation = "0.5.0"
+graphql-security = "0.6.1"
+grpc-inspector = "0.5.1"
+soap = "0.5.1"
+api-deprecation = "0.5.1"
 
 # Protocol agents
-websocket-inspector = "0.5.0"
-mqtt-gateway = "0.6.0"
+websocket-inspector = "0.5.1"
+mqtt-gateway = "0.6.1"
 
 # Scripting agents
-lua = "0.4.0"
-js = "0.4.0"
-wasm = "0.4.0"
+lua = "0.4.1"
+js = "0.4.1"
+wasm = "0.4.2"
 
 # Utility agents
-transform = "0.5.0"
-audit-logger = "0.5.0"
-mock-server = "0.5.0"
-chaos = "0.5.0"
-image-optimization = "0.3.0"
+transform = "0.5.1"
+audit-logger = "0.5.1"
+mock-server = "0.5.1"
+chaos = "0.5.1"
+image-optimization = "0.3.1"
 
 # Identity agents
-spiffe = "0.4.0"
-auth = "0.3.0"
+spiffe = "0.4.1"
+auth = "0.3.1"
 
 # Not in the bundle, because no release asset exists under the URL above:
 #   policy        no release
