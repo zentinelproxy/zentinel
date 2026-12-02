@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_2](#26122---2026-12-02) | 0.6.69 | 2026-12-02 | **Agents handle the calls on one connection concurrently** (rebuild agents against this protocol crate to get it); `connections` on agent blocks; agent WebSocket closes reach the client cleanly; config checks in deploy tooling use `zentinel test` |
 | [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup; bundle pins ZentinelSec 0.6.2 and Content Scanner 0.6.1 |
 | [26.11_13](#261113---2026-11-30) | 0.6.67 | 2026-11-30 | **MCP authorization: routes as OAuth protected resources, per-caller tool grants, static and client-credentials upstream credentials, caller-bound sessions; fallback on failed attempts and on upstreams with no target to select** (read the upgrade notes); per-call MCP audit trail; MCP transport rules and per-upstream protocol revisions on multiplexed routes; response bodies streamed to agents; idle metric families recorded; budget rollover carries tokens over |
 | [26.11_12](#261112---2026-11-28) | 0.6.66 | 2026-11-28 | **Security fix: route agents run for `initialize` and listings on multiplexing MCP routes; circuit breakers and load-balancer state now work for hostname targets** (read the upgrade notes); inference limits and budgets keyed by a header; fallback model mapping and least-tokens balancing take effect; A2A per-method limits, metrics, agent-card handling and health check |
@@ -108,6 +109,10 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_2] - 2026-12-02
+
+**Crate version:** 0.6.69
+
 ### Fixed
 - **Agents handle the calls on one connection concurrently.** The agent
   servers in `zentinel-agent-protocol` (Unix socket and gRPC) handled one event
@@ -118,11 +123,22 @@ for details.
   task, up to 256 per connection; replies are matched by correlation id as
   before. Agents pick this up when they are rebuilt against this version of
   the crate. A handler that panics still ends the connection, so the proxy
-  fails the call instead of waiting for it.
+  fails the call instead of waiting for it. (#921)
+- **An agent's WebSocket close reaches the client cleanly.** When an agent
+  answered a client frame with `Close`, the client got no close frame and
+  instead read an HTTP 500 body inside the WebSocket stream; on a frame from the
+  upstream the close frame was sent, but the client's answer got the same 500
+  and every later upstream chunk another close frame. The agent's close frame is
+  now sent once and the connection ends with nothing written after it. The same
+  applies to the 1011 close under `failure-mode "closed"`. (#920)
+- **Configuration checks in `deploy.sh`, the `config-validate` mise task, the
+  Helm chart's notes and the docs run `zentinel test --config`.** They used
+  `--validate` or `--dry-run`, which the CLI does not have, so each failed;
+  `deploy.sh upgrade` stopped the services and did not start them again. (#918)
 
 ### Added
 - **`connections` on an agent block** sets how many connections the proxy keeps
-  to the agent (default 4, 1 to 64).
+  to the agent (default 4, 1 to 64). (#921)
 
 ## [26.12_1] - 2026-12-01
 
