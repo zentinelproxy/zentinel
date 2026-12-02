@@ -105,9 +105,9 @@ connection:
 - **A frame from the upstream.** The client is sent a close frame with the
   status above after any frames that came before it, and nothing more from
   the upstream is forwarded. The connection ends when the client answers the
-  close frame, or when the upstream sends more data, whichever comes first. If
-  neither happens, the connection stays open until a timeout of the route
-  ends it.
+  close frame, or when the upstream sends more data after the close frame has
+  been written, whichever comes first. If neither happens, the connection
+  stays open until a timeout of the route ends it.
 
 A client that is still writing a frame larger than the limit when the proxy
 closes the connection may see the connection reset before it has read the
@@ -170,6 +170,38 @@ connections on the route in mind.
 
 See [Agents](agents.md) for how a filter's `failure-mode` and timeout are
 chosen.
+
+### Closing the connection
+
+When an agent closes the connection, the client is sent a close frame with the
+agent's status and reason. Under `failure-mode "closed"`, a frame the agent
+could not decide on closes the connection the same way, with 1011 and the
+reason `Agent error` (the call failed), `Gateway timeout` (it timed out) or
+`Service unavailable` (the agent is not loaded, or its circuit breaker is
+open). The frame the decision was made on is not forwarded, and nor is
+anything after it:
+
+- **A frame from the client.** The client is sent the close frame, and the
+  connection ends, the connection to the upstream included. A client that is
+  still sending may see the connection reset before it has read the close
+  frame.
+- **A frame from the upstream.** The client is sent the close frame, and
+  nothing more from the upstream is forwarded. The connection ends when the
+  client answers the close frame, or when the upstream sends more data after
+  the close frame has been written, whichever comes first. If neither happens,
+  the connection stays open until a timeout of the route ends it.
+
+The client is sent nothing after the close frame. Frames that arrived in the
+same read before the one the decision was made on are not forwarded either,
+so whether such a frame reaches the other side depends on how the bytes
+arrived.
+
+When it closes the connection, the proxy logs the warning
+`WebSocket connection closed by agent (client->server)` or
+`(server->client)`, also when `failure-mode "closed"` made the decision, with
+the `correlation_id`, the `agent_correlation_id`, and the close `code` and
+`reason`. The decision is counted in `zentinel_websocket_frames_total` with
+`decision="close"`.
 
 ## Frames from the upstream and the runtime
 
