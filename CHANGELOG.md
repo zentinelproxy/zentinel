@@ -108,6 +108,22 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **Agents handle the calls on one connection concurrently.** The agent
+  servers in `zentinel-agent-protocol` (Unix socket and gRPC) handled one event
+  at a time per connection, so the proxy's four connections to an agent let at
+  most four calls run at once, whatever the agent's own capacity. A
+  CPU-heavy agent such as a ModSecurity WAF topped out at about one core and
+  its queue grew until calls hit `timeout-ms`. Each event now runs in its own
+  task, up to 256 per connection; replies are matched by correlation id as
+  before. Agents pick this up when they are rebuilt against this version of
+  the crate. A handler that panics still ends the connection, so the proxy
+  fails the call instead of waiting for it.
+
+### Added
+- **`connections` on an agent block** sets how many connections the proxy keeps
+  to the agent (default 4, 1 to 64).
+
 ## [26.12_1] - 2026-12-01
 
 **Crate version:** 0.6.68

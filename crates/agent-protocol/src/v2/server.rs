@@ -4,10 +4,12 @@
 //! request/response mode for backward compatibility.
 
 use async_trait::async_trait;
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, trace, warn};
@@ -255,6 +257,50 @@ pub struct GrpcAgentHandlerV2 {
     handler: Arc<dyn AgentHandlerV2>,
 }
 
+/// The most events one process stream handles at a time. The proxy's pool
+/// sends at most `max_concurrent_per_connection` (100 by default) per
+/// connection.
+const MAX_IN_FLIGHT_PER_STREAM: usize = 256;
+
+/// Handle an event in its own task and send its reply on `tx`.
+///
+/// The proxy multiplexes many requests over one stream and matches replies by
+/// correlation id. Handling events one at a time let a single slow event hold
+/// up every request on the stream. Events for one request still reach the
+/// handler in order: the proxy waits for the reply to an event before it sends
+/// that request's next one. Waits while the stream has its limit of events in
+/// flight, which stops reading from the stream and pushes back on the proxy.
+async fn spawn_event<F, Fut>(
+    in_flight: &Arc<Semaphore>,
+    handler: &Arc<dyn AgentHandlerV2>,
+    tx: &mpsc::Sender<Result<AgentToProxy, Status>>,
+    handle: F,
+) where
+    F: FnOnce(Arc<dyn AgentHandlerV2>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = AgentToProxy> + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(in_flight).acquire_owned().await else {
+        return;
+    };
+    let handler = Arc::clone(handler);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        // A handler that panics ends the stream with an error, as it did when
+        // events were handled in the stream's task, so the proxy fails the
+        // call instead of waiting for a reply.
+        let reply = match AssertUnwindSafe(handle(handler)).catch_unwind().await {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                error!("Agent handler panicked; ending the stream");
+                Err(Status::internal("agent handler panicked"))
+            }
+        };
+        drop(permit);
+        // A send fails only once the proxy has closed the stream.
+        let _ = tx.send(reply).await;
+    });
+}
+
 type ProcessResponseStream = Pin<Box<dyn Stream<Item = Result<AgentToProxy, Status>> + Send>>;
 type ControlResponseStream =
     Pin<Box<dyn Stream<Item = Result<grpc_v2::ProxyControl, Status>> + Send>>;
@@ -278,6 +324,9 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
 
         tokio::spawn(async move {
             let mut handshake_done = false;
+            // Events are handled concurrently, each in its own task; see
+            // `spawn_event`.
+            let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_STREAM));
 
             while let Some(result) = inbound.next().await {
                 let msg = match result {
@@ -307,14 +356,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_request_headers_from_grpc(e);
                         let correlation_id = event.metadata.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_request_headers(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_request_headers(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::RequestBodyChunk(e)) => {
                         if !handshake_done {
@@ -322,14 +371,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_body_chunk_to_request(e);
                         let correlation_id = event.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_request_body_chunk(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_request_body_chunk(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::ResponseHeaders(e)) => {
                         if !handshake_done {
@@ -337,14 +386,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_response_headers_from_grpc(e);
                         let correlation_id = event.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_response_headers(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_response_headers(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::ResponseBodyChunk(e)) => {
                         if !handshake_done {
@@ -352,14 +401,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_body_chunk_to_response(e);
                         let correlation_id = event.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_response_body_chunk(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_response_body_chunk(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::RequestComplete(e)) => {
                         if !handshake_done {
@@ -367,14 +416,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_request_complete_from_grpc(e);
                         let correlation_id = event.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_request_complete(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_request_complete(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::WebsocketFrame(e)) => {
                         if !handshake_done {
@@ -382,14 +431,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                         }
                         let event = convert_websocket_frame_from_grpc(e);
                         let correlation_id = event.correlation_id.clone();
-                        let start = Instant::now();
-                        let resp = handler.on_websocket_frame(event).await;
-                        let processing_time_ms = start.elapsed().as_millis() as u64;
-                        Some(create_agent_response(
-                            correlation_id,
-                            resp,
-                            processing_time_ms,
-                        ))
+                        spawn_event(&in_flight, &handler, &tx, move |handler| async move {
+                            let start = Instant::now();
+                            let resp = handler.on_websocket_frame(event).await;
+                            let processing_time_ms = start.elapsed().as_millis() as u64;
+                            create_agent_response(correlation_id, resp, processing_time_ms)
+                        })
+                        .await;
+                        None
                     }
                     Some(grpc_v2::proxy_to_agent::Message::Ping(ping)) => {
                         trace!(agent_id = %agent_id, sequence = ping.sequence, "Received ping");
@@ -463,6 +512,10 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
                 }
             }
 
+            // Let the events still being handled finish first.
+            let _ = in_flight
+                .acquire_many(MAX_IN_FLIGHT_PER_STREAM as u32)
+                .await;
             handler.on_stream_closed().await;
             debug!(agent_id = %agent_id, "Process stream ended");
         });
@@ -981,5 +1034,103 @@ mod tests {
     fn test_create_server() {
         let server = GrpcAgentServerV2::new("test", Box::new(TestHandlerV2));
         assert_eq!(server.id, "test");
+    }
+
+    /// Events on one stream are handled concurrently: a slow event does not
+    /// hold up the others sent over the same stream.
+    #[tokio::test]
+    async fn events_on_one_stream_are_handled_concurrently() {
+        use crate::v2::client::AgentClientV2;
+        use crate::{RequestHeadersEvent, RequestMetadata};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct SlowHandler {
+            running: Arc<AtomicUsize>,
+            most_at_once: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentHandlerV2 for SlowHandler {
+            fn capabilities(&self) -> AgentCapabilities {
+                AgentCapabilities::new("slow", "Slow", "1.0.0")
+            }
+
+            async fn on_request_headers(&self, _event: RequestHeadersEvent) -> AgentResponse {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_at_once.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                AgentResponse::default_allow()
+            }
+        }
+
+        let most_at_once = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = GrpcAgentServerV2::new(
+            "slow",
+            Box::new(SlowHandler {
+                running: Arc::new(AtomicUsize::new(0)),
+                most_at_once: Arc::clone(&most_at_once),
+            }),
+        )
+        .into_service();
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let client = Arc::new(
+            AgentClientV2::new("slow", format!("http://{addr}"), Duration::from_secs(5))
+                .await
+                .unwrap(),
+        );
+        client.connect().await.unwrap();
+
+        let started = Instant::now();
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    let cid = format!("cid-{i}");
+                    let event = RequestHeadersEvent {
+                        metadata: RequestMetadata {
+                            correlation_id: cid.clone(),
+                            request_id: cid.clone(),
+                            client_ip: "127.0.0.1".to_string(),
+                            client_port: 40000,
+                            server_name: None,
+                            protocol: "HTTP/1.1".to_string(),
+                            tls_version: None,
+                            tls_cipher: None,
+                            route_id: None,
+                            upstream_id: None,
+                            timestamp: "0".to_string(),
+                            traceparent: None,
+                        },
+                        method: "GET".to_string(),
+                        uri: "/".to_string(),
+                        headers: std::collections::HashMap::new(),
+                    };
+                    client.send_request_headers(&cid, &event).await
+                })
+            })
+            .collect();
+        for call in calls {
+            call.await.expect("call task").expect("reply");
+        }
+        let elapsed = started.elapsed();
+
+        // One at a time, eight 300 ms events take 2.4 s.
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "eight events on one stream took {elapsed:?}"
+        );
+        assert!(most_at_once.load(Ordering::SeqCst) > 1);
+
+        server.abort();
     }
 }
