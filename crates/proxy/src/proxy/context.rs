@@ -382,9 +382,15 @@ pub struct RequestContext {
     /// (`websocket-max-frame-size`)
     pub(crate) websocket_max_frame_size: usize,
     /// Whether the proxy has closed the WebSocket itself, because a frame
-    /// could not be decoded: the client has been sent a close frame, and no
-    /// HTTP error response is to follow
+    /// could not be decoded or because an agent closed it: the client has
+    /// been sent a close frame, and no HTTP error response is to follow
     pub(crate) websocket_closed_by_proxy: bool,
+    /// The response body bytes sent to the client when `response_body_filter`
+    /// queued the proxy's WebSocket close frame. Once more have been sent,
+    /// the close frame has been written. `None` when no close frame was
+    /// queued there, for example when `request_body_filter` wrote it to the
+    /// client directly.
+    pub(crate) websocket_close_queued_at: Option<usize>,
     /// Agent IDs for WebSocket frame inspection
     pub(crate) websocket_inspection_agents: Vec<String>,
     /// WebSocket frame handler (created after 101 upgrade)
@@ -818,6 +824,7 @@ impl RequestContext {
             websocket_inspection_enabled: false,
             websocket_max_frame_size: zentinel_config::DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
             websocket_closed_by_proxy: false,
+            websocket_close_queued_at: None,
             websocket_inspection_agents: Vec::new(),
             websocket_handler: None,
             cache_eligible: false,

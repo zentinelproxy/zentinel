@@ -243,19 +243,13 @@ impl<I: FrameInspector> WebSocketHandler<I> {
                                 "Agent requested WebSocket close"
                             );
 
-                            // Store close reason
+                            // Store close reason. The proxy's filters send
+                            // the client the close frame; the frames in
+                            // `output` are not forwarded.
                             *self.should_close.lock().await = Some(Closing::Agent(CloseReason {
                                 code,
                                 reason: reason.clone(),
                             }));
-
-                            // Create and forward a close frame
-                            let close_frame = WebSocketFrame::close(code, &reason);
-                            if let Ok(encoded) =
-                                self.codec.encode_frame(&close_frame, !client_to_server)
-                            {
-                                output.extend_from_slice(&encoded);
-                            }
 
                             // Remove consumed bytes and return
                             let _ = buf.split_to(consumed);

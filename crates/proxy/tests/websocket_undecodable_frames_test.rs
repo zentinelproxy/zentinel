@@ -15,7 +15,10 @@
 //! - no extension is negotiated on an inspected route, so compressed frames
 //!   never arrive, and the route's agents see the frames;
 //! - `websocket-max-frame-size` raises the limit;
-//! - a route without inspection is left alone.
+//! - a route without inspection is left alone;
+//! - when an agent closes the connection, on a frame from either side, the
+//!   client is sent the agent's close frame and nothing after it. An HTTP
+//!   500 response used to be written into the WebSocket stream instead.
 //!
 //! The connections the tests use are checked first: Pingora's proxy loop can
 //! end an upgraded connection right after the 101, on any route, when the
@@ -115,6 +118,13 @@ fn extension_lines(head: &str) -> Vec<String> {
 ///   the proxy closes the connection;
 /// - `big`: first sends the header of a frame larger than the default limit
 ///   and a few bytes of its payload, then counts;
+/// - `close`: waits for one frame from the client (`GO`), then sends a text
+///   frame the agent closes the connection on, then counts. It waits so that
+///   the frame does not reach the proxy in the same read as the pong: the
+///   proxy does not forward frames that arrive before the one an agent
+///   closes on in the same read;
+/// - `close-more`: as `close`, and then keeps sending valid text frames until
+///   the proxy closes the connection;
 /// - `ready`: does nothing more, and is not recorded: a test uses it to tell
 ///   that the proxy upgrades and stays connected before it starts.
 fn spawn_backend(listener: StdTcpListener) -> Arc<Backend> {
@@ -218,6 +228,31 @@ async fn serve(mut stream: TcpStream, backend: Arc<Backend>) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
+        "close" => {
+            let mut go = [0u8; GO_LEN];
+            if stream.read_exact(&mut go).await.is_err() {
+                return;
+            }
+            let _ = stream.write_all(&server_frame(AGENT_CLOSES_ON)).await;
+        }
+        "close-more" => {
+            let mut go = [0u8; GO_LEN];
+            if stream.read_exact(&mut go).await.is_err() {
+                return;
+            }
+            let _ = stream.write_all(&server_frame(AGENT_CLOSES_ON)).await;
+            // As in `rsv1-more`: the first may reach the proxy in the same
+            // read as the frame the agent closes on, or in a read the proxy
+            // filters in the same batch, before the close frame is written;
+            // a later one cannot.
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if stream.write_all(&[0x81, 2, b'o', b'k']).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         "big" => {
             let mut frame = vec![0x82, 127];
             frame.extend_from_slice(&((2 * MIB) as u64).to_be_bytes());
@@ -246,7 +281,19 @@ async fn serve(mut stream: TcpStream, backend: Arc<Backend>) {
 // The agent
 // ---------------------------------------------------------------------------
 
-/// Allows everything, and counts the frames it is shown.
+/// The payload of a text frame the agent closes the connection on.
+const AGENT_CLOSES_ON: &[u8] = b"close";
+/// The status and reason of the agent's close.
+const AGENT_CLOSE_CODE: u16 = 1008;
+const AGENT_CLOSE_REASON: &str = "closed by the agent";
+/// The payload of the frame a client sends to have the `close` and
+/// `close-more` backends go on, and the length of that frame as a client
+/// sends it (masked).
+const GO: &[u8] = b"go";
+const GO_LEN: usize = 2 + 4 + GO.len();
+
+/// Allows every frame except a text frame whose payload is `AGENT_CLOSES_ON`,
+/// on which it closes the connection, and counts the frames it is shown.
 struct Counter {
     frames: Arc<AtomicUsize>,
     largest: Arc<AtomicUsize>,
@@ -272,11 +319,16 @@ impl AgentHandlerV2 for Counter {
             return AgentResponse::websocket_allow();
         }
         self.frames.fetch_add(1, Ordering::SeqCst);
-        let size = base64::engine::general_purpose::STANDARD
+        let data = base64::engine::general_purpose::STANDARD
             .decode(&event.data)
-            .map(|data| data.len())
-            .unwrap_or(0);
-        self.largest.fetch_max(size, Ordering::SeqCst);
+            .unwrap_or_default();
+        self.largest.fetch_max(data.len(), Ordering::SeqCst);
+        if event.opcode == "text" && data == AGENT_CLOSES_ON {
+            return AgentResponse::websocket_close(
+                AGENT_CLOSE_CODE,
+                AGENT_CLOSE_REASON.to_string(),
+            );
+        }
         AgentResponse::websocket_allow()
     }
 }
@@ -602,10 +654,16 @@ impl RawClient {
 
     /// The close frame the proxy sends next, as its status code.
     async fn close_code(&mut self) -> u16 {
+        self.close_status().await.0
+    }
+
+    /// The close frame the proxy sends next: its status code and reason.
+    async fn close_status(&mut self) -> (u16, String) {
         match self.read_frame(WAIT).await {
-            Read::Frame(CLOSE, payload) if payload.len() >= 2 => {
-                u16::from_be_bytes([payload[0], payload[1]])
-            }
+            Read::Frame(CLOSE, payload) if payload.len() >= 2 => (
+                u16::from_be_bytes([payload[0], payload[1]]),
+                String::from_utf8_lossy(&payload[2..]).into_owned(),
+            ),
             other => panic!("expected a close frame with a status code, got {other:?}"),
         }
     }
@@ -675,6 +733,14 @@ fn client_frame(first: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// An unmasked text frame from the backend with a payload of up to 125 bytes.
+fn server_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 125);
+    let mut frame = vec![0x81, payload.len() as u8];
+    frame.extend_from_slice(payload);
+    frame
+}
+
 /// A masked client frame that claims `len` payload bytes and carries only
 /// `sent` of them.
 fn client_frame_prefix(first: u8, len: usize, sent: usize) -> Vec<u8> {
@@ -699,7 +765,7 @@ async fn assert_closed_and_not_forwarded(client: &mut RawClient, setup: &Setup) 
     assert_eq!(
         setup.backend.received.load(Ordering::SeqCst),
         0,
-        "the backend received bytes of a frame the proxy could not decode"
+        "the backend received bytes that were not to be forwarded"
     );
 }
 
@@ -843,13 +909,19 @@ async fn a_frame_too_large_for_the_agent_transport_closes_under_failure_mode_clo
     client
         .send_until_closed(&client_frame_prefix(0x82, 13 * MIB, 13 * MIB))
         .await;
-    // Whatever the client is sent first, the connection ends.
-    loop {
-        match client.read_frame(WAIT).await {
-            Read::Frame(..) => continue,
-            Read::Eof => break,
-            Read::Nothing => panic!("the connection stayed open"),
+    // The client is sent a close frame with 1011, and nothing after it: the
+    // connection ends. (A client may also see the connection end first.)
+    match client.read_frame(WAIT).await {
+        Read::Frame(CLOSE, payload) if payload.len() >= 2 => {
+            assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1011);
+            assert_eq!(
+                client.read_frame(WAIT).await,
+                Read::Eof,
+                "the client was sent more after the close frame"
+            );
         }
+        Read::Eof => {}
+        other => panic!("expected a close frame or the end of the connection, got {other:?}"),
     }
     eventually("the backend's connection to end", || {
         setup.backend.ended.load(Ordering::SeqCst) >= 1
@@ -872,6 +944,62 @@ async fn the_connection_ends_when_the_upstream_sends_more_after_the_close_frame(
         client.read_frame(WAIT).await,
         Read::Eof,
         "data from the upstream after the close frame reached the client or kept the connection open"
+    );
+    eventually("the backend's connection to end", || {
+        setup.backend.ended.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_closing_on_a_client_frame_sends_its_close_frame_and_nothing_after_it() {
+    let setup = setup().await;
+    let mut client = RawClient::connect(setup.port, "/inspected/silent", &[]).await;
+
+    client.send(&client_frame(0x81, AGENT_CLOSES_ON)).await;
+
+    assert_eq!(
+        client.close_status().await,
+        (AGENT_CLOSE_CODE, AGENT_CLOSE_REASON.to_string())
+    );
+    assert_closed_and_not_forwarded(&mut client, &setup).await;
+    assert_eq!(setup.frames.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_closing_on_an_upstream_frame_sends_its_close_frame_and_nothing_after_it() {
+    let setup = setup().await;
+    // The backend sends the frame the agent closes on when it receives `GO`.
+    let mut client = RawClient::connect(setup.port, "/inspected/close", &[]).await;
+    client.send(&client_frame(0x81, GO)).await;
+
+    assert_eq!(
+        client.close_status().await,
+        (AGENT_CLOSE_CODE, AGENT_CLOSE_REASON.to_string())
+    );
+
+    // The client answers the close: the connection ends, the client is sent
+    // nothing more, and the answer does not go to the upstream.
+    client
+        .send(&client_frame(CLOSE, &AGENT_CLOSE_CODE.to_be_bytes()))
+        .await;
+    assert_closed_and_not_forwarded(&mut client, &setup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_connection_ends_when_the_upstream_sends_more_after_an_agent_close() {
+    let setup = setup().await;
+    let mut client = RawClient::connect(setup.port, "/inspected/close-more", &[]).await;
+    client.send(&client_frame(0x81, GO)).await;
+
+    assert_eq!(client.close_code().await, AGENT_CLOSE_CODE);
+
+    // The client does not answer. The next data from the backend is not
+    // forwarded, and no second close frame is sent: it ends the connection.
+    assert_eq!(
+        client.read_frame(WAIT).await,
+        Read::Eof,
+        "the client was sent more after the agent's close frame, or the connection stayed open"
     );
     eventually("the backend's connection to end", || {
         setup.backend.ended.load(Ordering::SeqCst) >= 1
