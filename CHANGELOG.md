@@ -112,6 +112,29 @@ for details.
 
 **Crate version:** 0.6.68
 
+### Security
+- **An `api-schema` that cannot be built no longer lets requests through
+  unchecked.** A validator that could not be built from its OpenAPI document
+  was skipped, so the route forwarded every request. See the upgrade note
+  below. Advisory: [GHSA-mgqj-7pcj-87mx](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-mgqj-7pcj-87mx) (medium).
+- **Buffered body decisions are applied.** An agent's decision to drop or
+  replace a request or response body in buffered mode was ignored and the
+  original body was forwarded. Advisory: [GHSA-jmcv-v694-3rfq](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-jmcv-v694-3rfq) (medium).
+- **Slow request headers and idle HTTP/2 connections are timed out.** A client
+  could hold a connection open indefinitely by sending headers slowly or by
+  keeping an HTTP/2 connection with no streams. Listeners now apply
+  `header-timeout-secs` (default 30) and `h2-idle-timeout-secs` (default 120).
+  Advisory: [GHSA-qcgh-crw2-fc22](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-qcgh-crw2-fc22) (high).
+- **A request that matches no route during a reload no longer skips the new
+  route's checks.** Advisory: [GHSA-8r44-m6h6-2gf7](https://github.com/zentinelproxy/zentinel/security/advisories/GHSA-8r44-m6h6-2gf7) (medium).
+- **ZentinelSec 0.6.2 reads `@pmf` / `@ipMatchF` phrase files.** The rules
+  treated the file name as the phrase list, so they never matched the file's
+  contents. Fixed in zentinel-modsec 0.14.1, which the bundled ZentinelSec
+  0.6.2 uses. Advisory: [GHSA-6fx4-3j9v-c94h](https://github.com/zentinelproxy/zentinel-modsec/security/advisories/GHSA-6fx4-3j9v-c94h) (low).
+
+Affected: zentinel-proxy 0.6.67 and earlier (26.11_13 and earlier); upgrade to
+26.12_1.
+
 ### Upgrade notes
 - **An `api-schema` that cannot be built stops startup.**
   Validators are built when the configuration is loaded. One that cannot be
