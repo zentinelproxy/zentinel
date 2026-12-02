@@ -333,7 +333,7 @@ validate_config() {
 
     if [ -f "$INSTALL_PREFIX/bin/$PROXY_BIN" ]; then
         "$INSTALL_PREFIX/bin/$PROXY_BIN" \
-            --validate \
+            test \
             --config "$CONFIG_DIR/zentinel.kdl" || {
             log_error "Configuration validation failed"
             exit 1

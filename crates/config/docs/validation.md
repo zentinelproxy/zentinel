@@ -497,8 +497,14 @@ KDL configuration parse error:
 Validate configuration without starting the proxy:
 
 ```bash
-zentinel --config zentinel.kdl --validate
+zentinel test --config zentinel.kdl
 ```
+
+`zentinel validate --config zentinel.kdl` is a separate check, not a stricter
+`test`: it connects to each upstream target, checks that each agent's socket
+exists or its address is well formed, and checks the certificates' expiry
+(`--skip-network`, `--skip-agents` and `--skip-certs` leave those out). It does
+not build the TLS listeners or report ignored settings as `test` does.
 
 Or programmatically:
 
