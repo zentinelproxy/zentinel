@@ -342,6 +342,12 @@ many body bytes had been sent, counted as blocked requests
 the audit log as an agent decision with `phase` `response_headers` or
 `response_body`. Neither is counted against the upstream.
 
+Response body agents are not used on a `101 Switching Protocols`: it has no
+body, and what follows it is the upgraded connection's stream. A response
+whose body they inspect is sent chunked and with `Connection: close`; a 101
+is sent without either, so a route with such agents still accepts WebSocket
+upgrades (see [WebSocket Inspection](websocket.md)).
+
 ## Failure Handling
 
 ### Failure Modes
