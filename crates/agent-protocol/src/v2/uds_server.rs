@@ -4,12 +4,15 @@
 //! [`AgentClientV2Uds`](super::uds::AgentClientV2Uds). Agents implement
 //! [`AgentHandlerV2`] and pass it to this server.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::FutureExt;
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::v2::server::AgentHandlerV2;
@@ -243,15 +246,52 @@ async fn handle_connection(
     );
 
     // ── Event loop (uses negotiated encoding) ────────────────────────────
+    //
+    // The proxy multiplexes many requests over one connection and matches
+    // replies by correlation id, so events are handled concurrently: each one
+    // runs in its own task and its reply goes to a single writer task. Events
+    // for one request still reach the handler in order, because the proxy
+    // waits for the reply to an event before it sends that request's next
+    // one. Handling them one at a time let a single slow event hold up every
+    // request on the connection.
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(MAX_IN_FLIGHT_PER_CONNECTION);
+    let mut writer_task = tokio::spawn(async move {
+        while let Some(outbound) = out_rx.recv().await {
+            match outbound {
+                Outbound::Reply(reply) => {
+                    write_response(&mut writer, &negotiated_encoding, reply).await?
+                }
+                Outbound::Pong(payload) => {
+                    write_message(&mut writer, MessageType::Pong, &payload).await?
+                }
+                Outbound::Close(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_CONNECTION));
 
     loop {
-        let (msg_type, payload) = read_message(&mut reader).await?;
+        let (msg_type, payload) = tokio::select! {
+            message = read_message(&mut reader) => message?,
+            // The writer stops only on a write error or an event that could
+            // not be decoded; either ends the connection.
+            ended = &mut writer_task => {
+                return match ended {
+                    Ok(result) => result.and(Err(AgentProtocolError::ConnectionClosed)),
+                    Err(join_error) => Err(AgentProtocolError::InvalidMessage(format!(
+                        "connection writer failed: {join_error}"
+                    ))),
+                };
+            }
+        };
 
         match msg_type {
             MessageType::Ping => {
                 trace!(agent_id = %agent_id, "Received ping, sending pong");
                 // Echo the payload back as pong
-                write_message(&mut writer, MessageType::Pong, &payload).await?;
+                send(&out_tx, Outbound::Pong(payload)).await?;
             }
             MessageType::Cancel => {
                 // Extract correlation_id for logging
@@ -262,50 +302,61 @@ async fn handle_connection(
                     "Request cancelled"
                 );
             }
-            MessageType::RequestHeaders => {
-                let response =
-                    handle_request_headers(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
-            }
-            MessageType::RequestBodyChunk => {
-                let response =
-                    handle_request_body_chunk(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
-            }
-            MessageType::ResponseHeaders => {
-                let response =
-                    handle_response_headers(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
-            }
-            MessageType::ResponseBodyChunk => {
-                let response =
-                    handle_response_body_chunk(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
-            }
-            MessageType::RequestComplete => {
-                // `None`: it could not be decoded, and there is no id to
-                // address a reply to. The connection stays open.
-                if let Some(response) =
-                    handle_request_complete(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await
-                {
-                    write_response(&mut writer, &negotiated_encoding, response).await?;
-                }
-            }
-            MessageType::WebSocketFrame => {
-                let response =
-                    handle_websocket_frame(&handler, &agent_id, &negotiated_encoding, &payload)
-                        .await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
+            MessageType::RequestHeaders
+            | MessageType::RequestBodyChunk
+            | MessageType::ResponseHeaders
+            | MessageType::ResponseBodyChunk
+            | MessageType::RequestComplete
+            | MessageType::WebSocketFrame => {
+                // Waits while the connection has its limit of events in
+                // flight, which stops reading and pushes back on the proxy.
+                let permit = Arc::clone(&in_flight)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| AgentProtocolError::ConnectionClosed)?;
+                let handler = Arc::clone(&handler);
+                let agent_id = agent_id.clone();
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    // A handler that panics must reach the proxy as a failed
+                    // call, never as a reply: it ends the connection, as it
+                    // did when events were handled in the connection's task.
+                    let outbound = AssertUnwindSafe(handle_event(
+                        &handler,
+                        &agent_id,
+                        negotiated_encoding,
+                        msg_type,
+                        &payload,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        error!(
+                            agent_id = %agent_id,
+                            msg_type = ?msg_type,
+                            "Agent handler panicked; closing the connection"
+                        );
+                        Some(Outbound::Close(AgentProtocolError::ConnectionClosed))
+                    });
+                    drop(permit);
+                    if let Some(outbound) = outbound {
+                        // A send fails only once the writer has stopped, and
+                        // the connection is closing then.
+                        let _ = out_tx.send(outbound).await;
+                    }
+                });
             }
             MessageType::Configure => {
-                let response =
-                    handle_configure(&handler, &agent_id, &negotiated_encoding, &payload).await?;
-                write_response(&mut writer, &negotiated_encoding, response).await?;
+                // Handled before the next event is read, so the events after
+                // a configure see the configuration it set.
+                let outbound =
+                    match handle_configure(&handler, &agent_id, &negotiated_encoding, &payload)
+                        .await
+                    {
+                        Ok(reply) => Outbound::Reply(reply),
+                        Err(e) => Outbound::Close(e),
+                    };
+                send(&out_tx, outbound).await?;
             }
             _ => {
                 warn!(
@@ -316,6 +367,66 @@ async fn handle_connection(
             }
         }
     }
+}
+
+/// The most events one connection handles at a time. The proxy's pool sends
+/// at most `max_concurrent_per_connection` (100 by default) per connection.
+const MAX_IN_FLIGHT_PER_CONNECTION: usize = 256;
+
+/// What the connection's writer task sends, or why it stops.
+enum Outbound {
+    Reply(Reply),
+    Pong(Vec<u8>),
+    /// An event could not be decoded: end the connection, see [`decode_event`].
+    Close(AgentProtocolError),
+}
+
+/// Queue `outbound` for the writer; fails once the writer has stopped.
+async fn send(
+    out_tx: &mpsc::Sender<Outbound>,
+    outbound: Outbound,
+) -> Result<(), AgentProtocolError> {
+    out_tx
+        .send(outbound)
+        .await
+        .map_err(|_| AgentProtocolError::ConnectionClosed)
+}
+
+/// Handle one request or response event and say what to write back.
+async fn handle_event(
+    handler: &Arc<dyn AgentHandlerV2>,
+    agent_id: &str,
+    encoding: UdsEncoding,
+    msg_type: MessageType,
+    payload: &[u8],
+) -> Option<Outbound> {
+    let result = match msg_type {
+        MessageType::RequestHeaders => {
+            handle_request_headers(handler, agent_id, &encoding, payload).await
+        }
+        MessageType::RequestBodyChunk => {
+            handle_request_body_chunk(handler, agent_id, &encoding, payload).await
+        }
+        MessageType::ResponseHeaders => {
+            handle_response_headers(handler, agent_id, &encoding, payload).await
+        }
+        MessageType::ResponseBodyChunk => {
+            handle_response_body_chunk(handler, agent_id, &encoding, payload).await
+        }
+        MessageType::WebSocketFrame => {
+            handle_websocket_frame(handler, agent_id, &encoding, payload).await
+        }
+        MessageType::RequestComplete => {
+            return handle_request_complete(handler, agent_id, &encoding, payload)
+                .await
+                .map(Outbound::Reply);
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(reply) => Outbound::Reply(reply),
+        Err(e) => Outbound::Close(e),
+    })
 }
 
 // ─── Encoding negotiation ────────────────────────────────────────────────────
@@ -1530,5 +1641,100 @@ mod tests {
 
             server.abort();
         }
+    }
+
+    /// Events on one connection are handled concurrently: a slow event does
+    /// not hold up the others sent over the same connection.
+    #[tokio::test]
+    async fn events_on_one_connection_are_handled_concurrently() {
+        use crate::v2::uds::AgentClientV2Uds;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct SlowHandler {
+            running: Arc<AtomicUsize>,
+            most_at_once: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentHandlerV2 for SlowHandler {
+            fn capabilities(&self) -> AgentCapabilities {
+                AgentCapabilities::new("slow", "Slow", "1.0.0")
+            }
+
+            async fn on_request_headers(&self, _event: RequestHeadersEvent) -> AgentResponse {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_at_once.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                AgentResponse::default_allow()
+            }
+        }
+
+        let most_at_once = Arc::new(AtomicUsize::new(0));
+        let socket_path = format!("/tmp/test-uds-v2-concurrent-{}.sock", std::process::id());
+        let server = UdsAgentServerV2::new(
+            "slow",
+            &socket_path,
+            Box::new(SlowHandler {
+                running: Arc::new(AtomicUsize::new(0)),
+                most_at_once: Arc::clone(&most_at_once),
+            }),
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = Arc::new(
+            AgentClientV2Uds::new("client", &socket_path, Duration::from_secs(5))
+                .await
+                .expect("client connects"),
+        );
+        client.connect().await.expect("handshake succeeds");
+
+        let started = std::time::Instant::now();
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    let cid = format!("cid-{i}");
+                    let event = RequestHeadersEvent {
+                        metadata: RequestMetadata {
+                            correlation_id: cid.clone(),
+                            request_id: cid.clone(),
+                            client_ip: "127.0.0.1".to_string(),
+                            client_port: 12345,
+                            server_name: None,
+                            protocol: "HTTP/1.1".to_string(),
+                            tls_version: None,
+                            tls_cipher: None,
+                            route_id: None,
+                            upstream_id: None,
+                            timestamp: "0".to_string(),
+                            traceparent: None,
+                        },
+                        method: "GET".to_string(),
+                        uri: "/".to_string(),
+                        headers: std::collections::HashMap::new(),
+                    };
+                    client.send_request_headers(&cid, &event).await
+                })
+            })
+            .collect();
+        for call in calls {
+            call.await.expect("call task").expect("reply");
+        }
+        let elapsed = started.elapsed();
+
+        // One at a time, eight 300 ms events take 2.4 s.
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "eight events on one connection took {elapsed:?}"
+        );
+        assert!(most_at_once.load(Ordering::SeqCst) > 1);
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

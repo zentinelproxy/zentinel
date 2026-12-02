@@ -385,9 +385,13 @@ pub(crate) const RECOGNIZED_AGENT_KEYS: &[&str] = &[
     "body-agent-time-ms",
     "config",
     "max-concurrent-calls",
+    "connections",
     // Deprecated: parsed, warned about, and otherwise ignored.
     "protocol-version",
 ];
+
+/// The most connections an agent block's `connections` may ask for.
+pub(crate) const MAX_AGENT_CONNECTIONS: usize = 64;
 
 /// An agent block's `timeout-ms` when it sets none. The lint compares agent
 /// filter timeouts against it, so it lives in one place.
@@ -597,6 +601,7 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
     let mut body_agent_time_ms: Option<u64> = None;
     let mut config: Option<serde_json::Value> = None;
     let mut max_concurrent_calls = 100usize; // Per-agent concurrency limit
+    let mut connections: Option<usize> = None;
 
     // Each setting holds one value, and a repeat would keep the last; only
     // `events` adds up when repeated.
@@ -713,6 +718,19 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
                     max_concurrent_calls = v;
                 }
             }
+            "connections" => {
+                if let Some(v) = node_int_as::<usize>(child)? {
+                    if !(1..=MAX_AGENT_CONNECTIONS).contains(&v) {
+                        anyhow::bail!(
+                            "Agent '{}': 'connections' must be from 1 to {}, got {}",
+                            id,
+                            MAX_AGENT_CONNECTIONS,
+                            v
+                        );
+                    }
+                    connections = Some(v);
+                }
+            }
             "protocol-version" => {
                 warn!(
                     agent_id = %id,
@@ -740,7 +758,10 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
         agent_type,
         transport,
         events,
-        pool: None,
+        pool: connections.map(|connections_per_agent| crate::agents::AgentPoolConfig {
+            connections_per_agent,
+            ..Default::default()
+        }),
         timeout_ms,
         connect_timeout_ms,
         failure_mode,
@@ -3226,6 +3247,62 @@ mod tests {
         assert_eq!(cache.backend, CacheBackend::Memory);
         assert_eq!(cache.max_size_bytes, 209715200);
         assert_eq!(cache.lock_timeout_secs, 15);
+    }
+
+    #[test]
+    fn test_parse_agent_connections() {
+        let kdl = |extra: &str| {
+            format!(
+                r#"
+            system {{
+                worker-threads 4
+            }}
+            listeners {{
+                listener "http" {{
+                    address "0.0.0.0:8080"
+                    protocol "http"
+                }}
+            }}
+            agents {{
+                agent "waf" type="custom" {{
+                    unix-socket path="/tmp/waf.sock"
+                    {extra}
+                }}
+            }}
+            routes {{
+                route "default" {{
+                    match {{
+                        path-prefix "/"
+                    }}
+                    builtin "status"
+                }}
+            }}
+        "#
+            )
+        };
+
+        // Not set: the pool's defaults.
+        let config = Config::from_kdl(&kdl("")).unwrap();
+        assert!(config.agents[0].pool.is_none());
+
+        let config = Config::from_kdl(&kdl("connections 16")).unwrap();
+        let pool = config.agents[0].pool.as_ref().expect("pool set");
+        assert_eq!(pool.connections_per_agent, 16);
+        // Only the connection count changes.
+        let defaults = crate::agents::AgentPoolConfig::default();
+        assert_eq!(
+            pool.max_concurrent_per_connection,
+            defaults.max_concurrent_per_connection
+        );
+        assert_eq!(pool.connect_timeout_ms, defaults.connect_timeout_ms);
+
+        for bad in ["connections 0", "connections 65"] {
+            let err = Config::from_kdl(&kdl(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains("'connections' must be from 1 to 64"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
