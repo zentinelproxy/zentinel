@@ -618,9 +618,11 @@ pub enum WebSocketDecision {
     Drop,
     /// Close the WebSocket connection
     Close {
-        /// Close code (RFC 6455 section 7.4.1)
+        /// Close code (RFC 6455 section 7.4.1): 1000-1003, 1007-1013 or
+        /// 3000-4999. The proxy sends 1008 in place of any other.
         code: u16,
-        /// Close reason
+        /// Close reason, up to 123 bytes. The proxy cuts a longer one to 123
+        /// bytes, at a character boundary.
         reason: String,
     },
 }

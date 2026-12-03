@@ -22,6 +22,10 @@
 //! - frames that arrive in the same read before one that cannot be decoded,
 //!   or before one an agent closes the connection on, are forwarded first.
 //!   Before one an agent closed on, they used to be dropped.
+//! - an agent's close status that a client does not accept is sent as 1008,
+//!   and a reason too long for a close frame is cut to fit. A client library
+//!   used to fail the connection on such a close frame instead of reporting
+//!   the agent's close.
 //!
 //! The connections the tests use are checked first: Pingora's proxy loop can
 //! end an upgraded connection right after the 101, on any route, when the
@@ -48,7 +52,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::http::Request;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -298,6 +303,20 @@ const AGENT_CLOSES_ON: &[u8] = b"close";
 /// The status and reason of the agent's close.
 const AGENT_CLOSE_CODE: u16 = 1008;
 const AGENT_CLOSE_REASON: &str = "closed by the agent";
+/// The payload of a text frame the agent closes the connection on with 1005,
+/// which must not be sent in a close frame (RFC 6455, section 7.4.1), and
+/// `AGENT_CLOSE_REASON`.
+const AGENT_CLOSES_WITH_1005: &str = "close-1005";
+/// The payload of a text frame the agent closes the connection on with
+/// `AGENT_CLOSE_CODE` and `long_close_reason()`.
+const AGENT_CLOSES_WITH_LONG_REASON: &str = "close-long";
+
+/// A reason too long for a close frame, whose payload is at most 125 bytes
+/// (RFC 6455, section 5.5): 200 bytes, of two-byte characters.
+fn long_close_reason() -> String {
+    "\u{e9}".repeat(100)
+}
+
 /// The payload of the frame a client sends to have the `close` and
 /// `close-more` backends go on, and the length of that frame as a client
 /// sends it (masked).
@@ -305,7 +324,8 @@ const GO: &[u8] = b"go";
 const GO_LEN: usize = 2 + 4 + GO.len();
 
 /// Allows every frame except a text frame whose payload is `AGENT_CLOSES_ON`,
-/// on which it closes the connection, and counts the frames it is shown.
+/// `AGENT_CLOSES_WITH_1005` or `AGENT_CLOSES_WITH_LONG_REASON`, on which it
+/// closes the connection, and counts the frames it is shown.
 struct Counter {
     frames: Arc<AtomicUsize>,
     largest: Arc<AtomicUsize>,
@@ -340,6 +360,12 @@ impl AgentHandlerV2 for Counter {
                 AGENT_CLOSE_CODE,
                 AGENT_CLOSE_REASON.to_string(),
             );
+        }
+        if event.opcode == "text" && data == AGENT_CLOSES_WITH_1005.as_bytes() {
+            return AgentResponse::websocket_close(1005, AGENT_CLOSE_REASON.to_string());
+        }
+        if event.opcode == "text" && data == AGENT_CLOSES_WITH_LONG_REASON.as_bytes() {
+            return AgentResponse::websocket_close(AGENT_CLOSE_CODE, long_close_reason());
         }
         AgentResponse::websocket_allow()
     }
@@ -1059,6 +1085,44 @@ async fn an_upstream_frame_before_one_an_agent_closes_on_in_the_same_read_is_for
         .send_until_closed(&client_frame(CLOSE, &AGENT_CLOSE_CODE.to_be_bytes()))
         .await;
     assert_eq!(client.read_frame(WAIT).await, Read::Eof);
+}
+
+/// The close frame a WebSocket client library reports after it sends a text
+/// frame with `text`, which the agent closes the connection on.
+async fn library_close_after(setup: &Setup, text: &str) -> CloseFrame {
+    let mut ws = connect_ws(ws_request(setup.port, "/inspected/silent")).await;
+    ws.send(Message::text(text)).await.unwrap();
+    match tokio::time::timeout(WAIT, ws.next())
+        .await
+        .expect("nothing from the proxy")
+    {
+        Some(Ok(Message::Close(Some(frame)))) => frame,
+        other => panic!("expected a close frame, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_library_reports_1008_for_an_agent_close_with_1005() {
+    let setup = setup().await;
+
+    // The client library used to answer 1005 as a protocol error, and report
+    // 1002 and its own reason instead of the agent's.
+    let frame = library_close_after(&setup, AGENT_CLOSES_WITH_1005).await;
+    assert_eq!(frame.code, CloseCode::Policy);
+    assert_eq!(frame.reason.as_str(), AGENT_CLOSE_REASON);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_library_reports_an_agent_close_with_a_reason_too_long_for_a_close_frame() {
+    let setup = setup().await;
+
+    // The client library used to fail the connection on the close frame, too
+    // long for a control frame, without reporting the agent's close. The
+    // reason is cut at a character boundary: 61 two-byte characters fit in
+    // the 123 bytes after the status.
+    let frame = library_close_after(&setup, AGENT_CLOSES_WITH_LONG_REASON).await;
+    assert_eq!(frame.code, CloseCode::from(AGENT_CLOSE_CODE));
+    assert_eq!(frame.reason.as_str(), "\u{e9}".repeat(61));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

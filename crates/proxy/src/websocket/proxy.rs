@@ -112,6 +112,43 @@ pub struct CloseReason {
     pub reason: String,
 }
 
+/// The longest reason a close frame can carry: the payload of a control frame
+/// is at most 125 bytes (RFC 6455, section 5.5), two of which are the status.
+const MAX_CLOSE_REASON_LEN: usize = 123;
+
+/// The status sent in place of an agent's status that a client does not
+/// accept: 1008 (policy violation), the generic status for a connection
+/// closed by a policy (RFC 6455, section 7.4.1).
+const REPLACEMENT_CLOSE_CODE: u16 = 1008;
+
+/// Whether a client accepts `code` as the status of a close frame from a
+/// server: the statuses RFC 6455 (section 7.4.1) and the IANA registry
+/// define, 1000-1003 and 1007-1013, and the ranges for libraries and
+/// applications, 3000-4999. 1005, 1006 and 1015 must not be sent in a close
+/// frame, 1004 and the rest of 1000-2999 are reserved, and nothing outside
+/// 1000-4999 is used. 1014 is registered too, but clients such as tungstenite
+/// fail the connection on it.
+fn is_sendable_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1013 | 3000..=4999)
+}
+
+impl CloseReason {
+    /// The status and reason of a close an agent asked for, as a client
+    /// accepts them in a close frame: a status it does not accept is replaced
+    /// with 1008, and a reason longer than 123 bytes is cut to 123 bytes at a
+    /// character boundary. A client fails the connection on a close frame
+    /// with either, without seeing the agent's status.
+    fn from_agent(code: u16, mut reason: String) -> Self {
+        let code = if is_sendable_close_code(code) {
+            code
+        } else {
+            REPLACEMENT_CLOSE_CODE
+        };
+        reason.truncate(reason.floor_char_boundary(MAX_CLOSE_REASON_LEN));
+        Self { code, reason }
+    }
+}
+
 /// Result of processing WebSocket data
 #[derive(Debug)]
 pub enum ProcessResult {
@@ -121,7 +158,10 @@ pub enum ProcessResult {
     /// asked for it. Nothing of the frame the decision was made on, or of
     /// what follows it, is to be forwarded.
     Close {
-        /// Why, and with which status, the connection is closed.
+        /// Why, and with which status, the connection is closed: the agent's
+        /// status and reason as the client is sent them, which a status or
+        /// reason a client does not accept changes (see
+        /// `crates/proxy/docs/websocket.md`).
         reason: CloseReason,
         /// The frames that came before that frame in the same data and were
         /// allowed: they are forwarded first. Empty after the first result.
@@ -253,12 +293,25 @@ impl<I: FrameInspector> WebSocketHandler<I> {
                                 "Agent requested WebSocket close"
                             );
 
+                            let agent_reason_len = reason.len();
+                            let reason = CloseReason::from_agent(code, reason);
+                            if reason.code != code || reason.reason.len() != agent_reason_len {
+                                warn!(
+                                    correlation_id = %self.inspector.correlation_id(),
+                                    agent_code = code,
+                                    agent_reason_len = agent_reason_len,
+                                    code = reason.code,
+                                    reason_len = reason.reason.len(),
+                                    direction = if client_to_server { "c2s" } else { "s2c" },
+                                    "Agent's WebSocket close is not valid in a close frame, sending it adjusted"
+                                );
+                            }
+
                             // Store close reason. The proxy's filters send
                             // the client the close frame. Neither this frame
                             // nor what follows it is forwarded; the frames
                             // before it in this data were allowed, and go
                             // first.
-                            let reason = CloseReason { code, reason };
                             *self.should_close.lock().await = Some(Closing::Agent(reason.clone()));
                             buf.clear();
                             return ProcessResult::Close {
@@ -957,6 +1010,114 @@ mod tests {
         assert_eq!(
             frame.close_code_and_reason(),
             Some((1009, "frame too large".to_string()))
+        );
+    }
+
+    /// What the client is sent when an agent closes the connection on a frame
+    /// with `code` and `reason`: the status and reason, and the close frame.
+    /// They are the same for a frame from either side, and they are what the
+    /// handler gives for the data after that frame, and from `should_close`.
+    async fn agent_close(code: u16, reason: &str) -> (CloseReason, Vec<u8>) {
+        let close = InspectionResult::Close {
+            code,
+            reason: reason.to_string(),
+        };
+        let mut sent = Vec::new();
+        for client_to_server in [true, false] {
+            let inspector = Arc::new(if client_to_server {
+                MockInspector::new(close.clone(), InspectionResult::Allow)
+            } else {
+                MockInspector::new(InspectionResult::Allow, close.clone())
+            });
+            let handler = WebSocketHandler::with_inspector(inspector, 1024 * 1024);
+            let mut answers = Vec::new();
+            for text in ["frame", "more"] {
+                let data = Some(make_text_frame(text, client_to_server));
+                answers.push(if client_to_server {
+                    handler.process_client_data(data).await
+                } else {
+                    handler.process_server_data(data).await
+                });
+            }
+            let mut answers = answers.into_iter().map(|answer| match answer {
+                ProcessResult::Close { reason, .. } => (reason.code, reason.reason),
+                other => panic!("expected a close, got {other:?}"),
+            });
+            let first = answers.next().unwrap();
+            assert_eq!(answers.next().unwrap(), first, "the data after the frame");
+            let stored = handler.should_close().await.unwrap();
+            assert_eq!((stored.code, stored.reason), first, "should_close");
+            sent.push(first);
+        }
+        assert_eq!(
+            sent[0], sent[1],
+            "a frame from the client and from the upstream"
+        );
+        let (code, reason) = sent.swap_remove(0);
+        let reason = CloseReason { code, reason };
+        let inspector = Arc::new(MockInspector::allowing());
+        let frame = WebSocketHandler::with_inspector(inspector, 1024 * 1024)
+            .close_frame(&reason, false)
+            .unwrap();
+        (reason, frame)
+    }
+
+    #[tokio::test]
+    async fn an_agent_close_status_a_client_accepts_is_sent_as_it_is() {
+        for code in [
+            1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 3000, 3999, 4000,
+            4999,
+        ] {
+            let (reason, _) = agent_close(code, "closed").await;
+            assert_eq!((reason.code, reason.reason.as_str()), (code, "closed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_close_status_a_client_does_not_accept_is_sent_as_1008() {
+        for code in [
+            0,
+            999,
+            1004,
+            1005,
+            1006,
+            1014,
+            1015,
+            1016,
+            2999,
+            5000,
+            u16::MAX,
+        ] {
+            let (reason, frame) = agent_close(code, "closed").await;
+            assert_eq!(
+                (reason.code, reason.reason.as_str()),
+                (1008, "closed"),
+                "status {code}"
+            );
+            assert_eq!(&frame[2..4], &1008u16.to_be_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_close_reason_too_long_for_a_close_frame_is_cut_at_a_character_boundary() {
+        // 123 bytes fit, with the status, in the 125 bytes of a control
+        // frame's payload.
+        let fits = "a".repeat(123);
+        assert_eq!(agent_close(1008, &fits).await.0.reason, fits);
+        assert_eq!(agent_close(1008, &"a".repeat(124)).await.0.reason, fits);
+
+        // 200 bytes of two-byte characters: 61 of them fit in 123 bytes.
+        let (reason, frame) = agent_close(1008, &"\u{e9}".repeat(100)).await;
+        assert_eq!(reason.reason, "\u{e9}".repeat(61));
+        assert_eq!(frame[1], 2 + 122, "the payload length, in the header");
+        let (decoded, consumed) = WebSocketCodec::new(125)
+            .decode_frame(&BytesMut::from(&frame[..]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(
+            decoded.close_code_and_reason(),
+            Some((1008, "\u{e9}".repeat(61)))
         );
     }
 }
