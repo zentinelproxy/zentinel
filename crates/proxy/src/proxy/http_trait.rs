@@ -2215,7 +2215,10 @@ impl ProxyHttp for ZentinelProxy {
         // replays the body as the client sent it, and the agents have
         // decided on that already, so it is not sent to them again.
         let mut replayed_replacement = false;
-        if let Some(mapped) = ctx.fallback_request_body.as_ref() {
+        if ctx.websocket_upgraded {
+            // After the 101, what the client sends is the connection's data,
+            // which none of the bodies below stands in for.
+        } else if let Some(mapped) = ctx.fallback_request_body.as_ref() {
             *body = if end_of_stream {
                 Some(mapped.clone())
             } else {
@@ -2243,8 +2246,23 @@ impl ProxyHttp for ZentinelProxy {
         self.evaluate_agentic_policy(session, body.as_ref(), end_of_stream, ctx)
             .await?;
 
-        // Handle WebSocket frame inspection (client -> server)
-        if ctx.is_websocket_upgrade {
+        // Handle WebSocket frame inspection (client -> server). A body sent
+        // with the upgrade request is not the connection's data, and is
+        // checked below.
+        if ctx.websocket_upgraded || is_websocket_handshake_without_body(session, ctx) {
+            if !ctx.request_body_held.is_empty() {
+                // The upstream answered with a 101 before the body the
+                // agents wait for was complete. Pingora reads what follows
+                // as the connection's data, and the part held for the
+                // agents, which they have not decided on, is not sent.
+                warn!(
+                    correlation_id = %ctx.trace_id,
+                    held_bytes = ctx.request_body_held.len(),
+                    "WebSocket upgrade before the request body was complete; \
+                     the part held for the body agents is not forwarded"
+                );
+                ctx.request_body_held.clear();
+            }
             if let Some(ref handler) = ctx.websocket_handler {
                 let result = handler.process_client_data(body.take()).await;
                 match result {
@@ -2545,6 +2563,11 @@ impl ProxyHttp for ZentinelProxy {
 
         // Handle WebSocket 101 Switching Protocols
         if status == 101 && ctx.is_websocket_upgrade {
+            // Set here rather than read from the session: Pingora runs the
+            // filters over the 101 and the data the upstream sent after it in
+            // the same batch, before it writes the 101 and marks the session
+            // upgraded.
+            ctx.websocket_upgraded = true;
             // The route's agents that subscribe to frames: only they see
             // them, each under its filter's failure mode and timeout (#586).
             if ctx.websocket_inspection_enabled {
@@ -3391,8 +3414,9 @@ impl ProxyHttp for ZentinelProxy {
     ) -> Result<Option<Duration>, Box<Error>> {
         // Handle WebSocket frame inspection (server -> client)
         // Note: This filter is synchronous; see `sync_filter` for how the
-        // async agent call is waited for.
-        if ctx.is_websocket_upgrade {
+        // async agent call is waited for. The response to a request the
+        // upstream did not upgrade is an ordinary response.
+        if ctx.websocket_upgraded {
             if let Some(ref handler) = ctx.websocket_handler {
                 let handler = handler.clone();
                 let data = body.take();
@@ -5407,6 +5431,18 @@ async fn send_close_frame_to_client(
 fn websocket_close_frame_written(session: &Session, ctx: &RequestContext) -> bool {
     ctx.websocket_close_queued_at
         .is_none_or(|queued_at| session.body_bytes_sent() > queued_at)
+}
+
+/// Whether the request is a WebSocket handshake without a body: it asks for
+/// an upgrade and sends nothing before the 101, so it has no body to check.
+///
+/// A request that asks for an upgrade is an ordinary request until the
+/// upstream answers it with a 101 (`websocket_upgraded`): a body sent with
+/// it goes to the body agents, to the inference checks and against the
+/// body-size limit like any other, whether or not the upstream then
+/// upgrades the connection.
+fn is_websocket_handshake_without_body(session: &mut Session, ctx: &RequestContext) -> bool {
+    ctx.is_websocket_upgrade && session.is_body_empty()
 }
 
 /// A rate-limit refusal: the route's page for `status` if it has one,
@@ -8591,8 +8627,8 @@ impl ZentinelProxy {
     /// validation and `inspect-first` take it and `request_body_filter`
     /// forwards it unchanged.
     ///
-    /// A route that needs none of this, a WebSocket upgrade and a proxied MCP
-    /// tool call are left alone.
+    /// A route that needs none of this, a WebSocket upgrade without a body
+    /// and a proxied MCP tool call are left alone.
     async fn read_inference_request_body(
         &self,
         session: &mut Session,
@@ -8611,7 +8647,7 @@ impl ZentinelProxy {
         if inference.is_none() && !maps_models {
             return Ok(());
         }
-        if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
+        if is_websocket_handshake_without_body(session, ctx) || ctx.mcp_proxied_call.is_some() {
             return Ok(());
         }
         let headers = &session.req_header().headers;
@@ -8992,9 +9028,9 @@ impl ZentinelProxy {
         else {
             return Ok(false);
         };
-        // A WebSocket upgrade has no request body to check, and the body of
-        // a proxied MCP tool call has been read already.
-        if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
+        // A WebSocket upgrade without a body has nothing to check, and the
+        // body of a proxied MCP tool call has been read already.
+        if is_websocket_handshake_without_body(session, ctx) || ctx.mcp_proxied_call.is_some() {
             return Ok(false);
         }
 
@@ -9200,7 +9236,7 @@ impl ZentinelProxy {
         else {
             return Ok(false);
         };
-        if ctx.is_websocket_upgrade || ctx.mcp_proxied_call.is_some() {
+        if is_websocket_handshake_without_body(session, ctx) || ctx.mcp_proxied_call.is_some() {
             return Ok(false);
         }
 
@@ -9371,7 +9407,7 @@ impl ZentinelProxy {
         let proxied_mcp_call = ctx.mcp_proxied_call.is_some();
         if !ctx.body_inspection_enabled
             || ctx.body_inspection_agents.is_empty()
-            || ctx.is_websocket_upgrade
+            || is_websocket_handshake_without_body(session, ctx)
             || (!proxied_mcp_call
                 && ctx.request_body_streaming_mode
                     != zentinel_config::BodyStreamingMode::InspectFirst)

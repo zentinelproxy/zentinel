@@ -8,6 +8,16 @@ frames of a route that inspects them.
 A route with `websocket #true` accepts WebSocket upgrades and tunnels the
 connection to the upstream. The proxy does not read the frames.
 
+A request that asks for an upgrade is handled like any other until the
+upstream answers it with `101 Switching Protocols`. A body sent with it goes
+to the route's body agents and inference checks, and counts towards
+`max-body-size`. If the upstream answers with another status, the response
+goes to the agents that subscribe to the response body, as any response
+does. Only what follows a 101 is the connection's data. If the upstream
+answers with a 101 before such a body is complete, what follows is read as
+the connection's data: the part of the body held for agents that decide on
+the whole body is not forwarded, and the proxy logs a warning.
+
 A route that also sets `websocket-inspection #true` has the proxy decode the
 frames of each connection, in both directions, and send them to the agents on
 the route's filter chain that subscribe to `websocket_frame` events. An agent

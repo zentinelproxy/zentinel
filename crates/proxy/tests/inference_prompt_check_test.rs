@@ -443,6 +443,13 @@ routes {{
         filters "first"
         {closed}
     }}
+    route "socket" {{
+        matches {{ path-prefix "/socket" }}
+        upstream "backend"
+        service-type "inference"
+        websocket #true
+        {closed}
+    }}
 }}
 observability {{
     metrics {{
@@ -686,6 +693,25 @@ fn flagged_content_is_refused_before_the_upstream() {
     let requests = setup.backend.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "only the clean request got through");
     assert!(requests[0].0.contains(" /closed/chat "));
+}
+
+/// On a route that accepts WebSocket upgrades, a request that asks for one
+/// and carries a body is checked: until the upstream answers it with a 101,
+/// it is an ordinary request.
+#[test]
+fn a_body_sent_with_an_upgrade_request_is_checked() {
+    let setup = setup();
+    let body = chat("a flagged-phrase inside");
+    let (status, response) = send_with(
+        setup.port,
+        "POST",
+        "/socket/chat",
+        Some(body.as_bytes()),
+        &[("Upgrade", "websocket")],
+    );
+    assert_eq!(status, 422, "{response}");
+    assert!(!response.contains(MARKER), "{response}");
+    assert!(setup.backend.requests.lock().unwrap().is_empty());
 }
 
 /// Content the agent passes reaches the upstream byte for byte, also when

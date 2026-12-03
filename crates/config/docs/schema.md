@@ -446,7 +446,7 @@ The text checked is taken from the request body as described in
 (a string, or the `text` of its parts), `prompt`, or `input` (a string or an
 array of strings), `text`, `query`, `question`. A body of another shape, or
 with a `Content-Encoding` other than `identity`, has no text to check. A
-WebSocket upgrade and a proxied MCP tool call are not checked.
+proxied MCP tool call is not checked.
 
 ### PiiDetectionConfig
 
