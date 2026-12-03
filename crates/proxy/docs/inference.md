@@ -110,7 +110,9 @@ read in `request_filter`, before an upstream is chosen:
   routing, for the estimate and for cost attribution. The `model` of a body
   with a `Content-Encoding` other than `identity` is not read (the body is
   not decompressed).
-- A WebSocket upgrade and a proxied MCP tool call are not read.
+- A proxied MCP tool call is not read. A WebSocket upgrade request is read
+  like any other when it carries a body (see
+  [WebSocket Inspection](websocket.md)).
 
 The token checks run after the route's other request checks that do not need
 the body (request rate limits, geo filters, route filters) and before the
@@ -438,8 +440,9 @@ check is made on the body as the client sent it:
   gRPC agents. A Unix socket message is at most 16 MiB, so a body whose text
   is larger than that cannot be sent to the agent, and the check does not
   complete (`failure-mode` applies).
-- A request without a body is forwarded and not checked. Nor are a
-  WebSocket upgrade and a proxied MCP tool call.
+- A request without a body is forwarded and not checked. Nor is a proxied
+  MCP tool call. A WebSocket upgrade request that carries a body is checked
+  like any other.
 - A body with no text in the shape above (not JSON, another shape, or no
   text parts), or with a `Content-Encoding` other than `identity` (the body
   is not decompressed), has no text to check.
@@ -501,10 +504,9 @@ request, and a response is checked only after it was sent. `action
 
 **Request, `action "block"`.** The request body is read and its text taken
 exactly as for the [prompt check](#prompt-check) (same body-size limit, same
-fields, same requests left unchecked: no body, a WebSocket upgrade, a
-proxied MCP tool call). On a route with both checks, the prompt check runs
-first, on the same body, which is read once. The upstream is contacted only
-once both have passed.
+fields, same requests left unchecked: no body, a proxied MCP tool call). On a
+route with both checks, the prompt check runs first, on the same body, which
+is read once. The upstream is contacted only once both have passed.
 
 - PII detected: refused with `block-status` (default `400`) and
   `block-message` (default `Request blocked: personal data detected`), as

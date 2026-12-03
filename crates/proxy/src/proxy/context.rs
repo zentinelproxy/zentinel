@@ -372,8 +372,14 @@ pub struct RequestContext {
     // === Connection tracking ===
     /// Whether the upstream connection was reused
     pub(crate) connection_reused: bool,
-    /// Whether this request is a WebSocket upgrade
+    /// Whether this request asks for a WebSocket upgrade
     pub(crate) is_websocket_upgrade: bool,
+    /// Whether the upstream answered the upgrade with a 101. Until then the
+    /// request is an ordinary one: a body sent with it, and the response to
+    /// it, are bodies like any other (a request without a body has none, and
+    /// is left to the WebSocket handling from the start). From then on, what
+    /// either side sends is the connection's data.
+    pub(crate) websocket_upgraded: bool,
 
     // === WebSocket Inspection ===
     /// Whether WebSocket frame inspection is enabled for this connection
@@ -821,6 +827,7 @@ impl RequestContext {
             response_bytes: 0,
             connection_reused: false,
             is_websocket_upgrade: false,
+            websocket_upgraded: false,
             websocket_inspection_enabled: false,
             websocket_max_frame_size: zentinel_config::DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
             websocket_closed_by_proxy: false,
