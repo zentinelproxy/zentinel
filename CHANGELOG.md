@@ -131,8 +131,10 @@ for details.
   Gateway 0.6.1, Lua 0.4.1, JS 0.4.1, WASM 0.4.2, Transform 0.5.1, Audit
   Logger 0.5.1, Mock Server 0.5.1, Chaos 0.5.1, Image Optimization 0.3.1,
   SPIFFE 0.4.1 and Auth 0.3.1. ModSecurity 0.4.5 and ZentinelSec 0.6.3 also
-  evaluate rules off their async workers, which roughly doubles to triples
-  their throughput under load. (#925)
+  evaluate rules off their async workers. In local measurements with 100
+  clients that took ModSecurity from about 1,400 to 3,800 requests per second,
+  and ZentinelSec from about 1,900 to 3,400 on 8 KB form posts; ZentinelSec
+  evaluates requests without a body as before. (#925)
 
 ## [26.12_2] - 2026-12-02
 
