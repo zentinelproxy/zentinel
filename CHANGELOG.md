@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_3](#26123---2026-12-03) | 0.6.70 | 2026-12-03 | **The bundle pins agents built on protocol 0.6.69**, with ModSecurity 0.4.5 and ZentinelSec 0.6.3 faster under load; routes with response body agents accept WebSocket upgrades |
 | [26.12_2](#26122---2026-12-02) | 0.6.69 | 2026-12-02 | **Agents handle the calls on one connection concurrently** (rebuild agents against this protocol crate to get it); `connections` on agent blocks; agent WebSocket closes reach the client cleanly; config checks in deploy tooling use `zentinel test` |
 | [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup; bundle pins ZentinelSec 0.6.2 and Content Scanner 0.6.1 |
 | [26.11_13](#261113---2026-11-30) | 0.6.67 | 2026-11-30 | **MCP authorization: routes as OAuth protected resources, per-caller tool grants, static and client-credentials upstream credentials, caller-bound sessions; fallback on failed attempts and on upstreams with no target to select** (read the upgrade notes); per-call MCP audit trail; MCP transport rules and per-upstream protocol revisions on multiplexed routes; response bodies streamed to agents; idle metric families recorded; budget rollover carries tokens over |
@@ -109,6 +110,17 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_3] - 2026-12-03
+
+**Crate version:** 0.6.70
+
+### Fixed
+- **A route whose agents subscribe to the response body accepts WebSocket
+  upgrades.** The proxy gave the `101 Switching Protocols` the `Connection:
+  close` and chunked framing of a response whose body agents inspect, and
+  clients that check the handshake refused it. A 101 is now sent without
+  either; agents that subscribe to `response_headers` still see it. (#924)
+
 ### Changed
 - **The bundle pins agent releases built on `zentinel-agent-protocol`
   0.6.69**, whose agent servers handle the calls on one connection
@@ -120,7 +132,7 @@ for details.
   Logger 0.5.1, Mock Server 0.5.1, Chaos 0.5.1, Image Optimization 0.3.1,
   SPIFFE 0.4.1 and Auth 0.3.1. ModSecurity 0.4.5 and ZentinelSec 0.6.3 also
   evaluate rules off their async workers, which roughly doubles to triples
-  their throughput under load.
+  their throughput under load. (#925)
 
 ## [26.12_2] - 2026-12-02
 
