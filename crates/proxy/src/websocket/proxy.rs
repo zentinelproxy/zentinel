@@ -93,7 +93,10 @@ impl Closing {
 
     fn into_result(self) -> ProcessResult {
         match self {
-            Self::Agent(reason) => ProcessResult::Close(reason),
+            Self::Agent(reason) => ProcessResult::Close {
+                reason,
+                forward: Bytes::new(),
+            },
             Self::Undecodable(reason) => ProcessResult::Undecodable {
                 reason,
                 forward: Bytes::new(),
@@ -115,8 +118,15 @@ pub enum ProcessResult {
     /// Forward the (possibly modified) data
     Forward(Option<Bytes>),
     /// Close the connection with the given code and reason, because an agent
-    /// asked for it
-    Close(CloseReason),
+    /// asked for it. Nothing of the frame the decision was made on, or of
+    /// what follows it, is to be forwarded.
+    Close {
+        /// Why, and with which status, the connection is closed.
+        reason: CloseReason,
+        /// The frames that came before that frame in the same data and were
+        /// allowed: they are forwarded first. Empty after the first result.
+        forward: Bytes,
+    },
     /// Close the connection with the given code and reason, because a frame
     /// could not be decoded. Nothing of the undecodable frame, or of what
     /// follows it, is to be forwarded.
@@ -244,16 +254,17 @@ impl<I: FrameInspector> WebSocketHandler<I> {
                             );
 
                             // Store close reason. The proxy's filters send
-                            // the client the close frame; the frames in
-                            // `output` are not forwarded.
-                            *self.should_close.lock().await = Some(Closing::Agent(CloseReason {
-                                code,
-                                reason: reason.clone(),
-                            }));
-
-                            // Remove consumed bytes and return
-                            let _ = buf.split_to(consumed);
-                            return ProcessResult::Close(CloseReason { code, reason });
+                            // the client the close frame. Neither this frame
+                            // nor what follows it is forwarded; the frames
+                            // before it in this data were allowed, and go
+                            // first.
+                            let reason = CloseReason { code, reason };
+                            *self.should_close.lock().await = Some(Closing::Agent(reason.clone()));
+                            buf.clear();
+                            return ProcessResult::Close {
+                                reason,
+                                forward: output.freeze(),
+                            };
                         }
                     }
 
@@ -551,9 +562,10 @@ mod tests {
         let result = handler.process_client_data(Some(frame_data)).await;
 
         match result {
-            ProcessResult::Close(reason) => {
+            ProcessResult::Close { reason, forward } => {
                 assert_eq!(reason.code, 1008);
                 assert_eq!(reason.reason, "Policy violation");
+                assert!(forward.is_empty());
             }
             _ => panic!("Expected Close result"),
         }
@@ -565,7 +577,7 @@ mod tests {
             .process_client_data(Some(make_text_frame("More data", false)))
             .await;
         match result {
-            ProcessResult::Close(_) => {}
+            ProcessResult::Close { forward, .. } => assert!(forward.is_empty()),
             _ => panic!("Expected Close result on subsequent call"),
         }
     }
@@ -835,6 +847,93 @@ mod tests {
 
         assert!(matches!(result, ProcessResult::Forward(Some(ref data)) if *data == frame));
         assert_eq!(inspector.client_frames_inspected(), 1);
+    }
+
+    /// Decides on a frame by its payload, in either direction: closes the
+    /// connection on `close`, drops `drop`, and allows anything else. Counts
+    /// the frames it is shown.
+    struct ByPayload {
+        inspected: AtomicUsize,
+    }
+
+    impl ByPayload {
+        fn decide(&self, frame: &WebSocketFrame) -> InspectionResult {
+            self.inspected.fetch_add(1, Ordering::SeqCst);
+            match frame.payload.as_slice() {
+                b"close" => InspectionResult::Close {
+                    code: 1008,
+                    reason: "closed".to_string(),
+                },
+                b"drop" => InspectionResult::Drop,
+                _ => InspectionResult::Allow,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FrameInspector for ByPayload {
+        async fn inspect_client_frame(&self, frame: &WebSocketFrame) -> InspectionResult {
+            self.decide(frame)
+        }
+
+        async fn inspect_server_frame(&self, frame: &WebSocketFrame) -> InspectionResult {
+            self.decide(frame)
+        }
+
+        fn correlation_id(&self) -> &str {
+            "test-correlation-id"
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_before_one_an_agent_closes_on_are_forwarded_first_in_both_directions() {
+        for client_to_server in [true, false] {
+            let inspector = Arc::new(ByPayload {
+                inspected: AtomicUsize::new(0),
+            });
+            let handler = WebSocketHandler::with_inspector(inspector.clone(), 1024);
+            let process = |data: Bytes| {
+                let handler = &handler;
+                async move {
+                    if client_to_server {
+                        handler.process_client_data(Some(data)).await
+                    } else {
+                        handler.process_server_data(Some(data)).await
+                    }
+                }
+            };
+
+            // An allowed frame, a dropped one, the one the agent closes on,
+            // and one after it, in the same data.
+            let fine = make_text_frame("fine", client_to_server);
+            let mut data = fine.to_vec();
+            for text in ["drop", "close", "after"] {
+                data.extend_from_slice(&make_text_frame(text, client_to_server));
+            }
+            match process(Bytes::from(data)).await {
+                ProcessResult::Close { reason, forward } => {
+                    assert_eq!(reason.code, 1008, "client_to_server: {client_to_server}");
+                    assert_eq!(
+                        forward, fine,
+                        "only the allowed frame before the close (client_to_server: \
+                         {client_to_server})"
+                    );
+                }
+                other => panic!("expected Close, got {other:?}"),
+            }
+            assert_eq!(
+                inspector.inspected.load(Ordering::SeqCst),
+                3,
+                "the frame after the close is not shown to the agent"
+            );
+
+            // Nothing is forwarded after that.
+            match process(make_text_frame("later", client_to_server)).await {
+                ProcessResult::Close { forward, .. } => assert!(forward.is_empty()),
+                other => panic!("expected Close, got {other:?}"),
+            }
+            assert_eq!(inspector.inspected.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[tokio::test]

@@ -18,7 +18,10 @@
 //! - a route without inspection is left alone;
 //! - when an agent closes the connection, on a frame from either side, the
 //!   client is sent the agent's close frame and nothing after it. An HTTP
-//!   500 response used to be written into the WebSocket stream instead.
+//!   500 response used to be written into the WebSocket stream instead;
+//! - frames that arrive in the same read before one that cannot be decoded,
+//!   or before one an agent closes the connection on, are forwarded first.
+//!   Before one an agent closed on, they used to be dropped.
 //!
 //! The connections the tests use are checked first: Pingora's proxy loop can
 //! end an upgraded connection right after the 101, on any route, when the
@@ -120,9 +123,9 @@ fn extension_lines(head: &str) -> Vec<String> {
 ///   and a few bytes of its payload, then counts;
 /// - `close`: waits for one frame from the client (`GO`), then sends a text
 ///   frame the agent closes the connection on, then counts. It waits so that
-///   the frame does not reach the proxy in the same read as the pong: the
-///   proxy does not forward frames that arrive before the one an agent
-///   closes on in the same read;
+///   the frame comes after the pong, which the client has read by then;
+/// - `ok-close`: as `close`, but sends a valid text frame and the frame the
+///   agent closes the connection on, in one write;
 /// - `close-more`: as `close`, and then keeps sending valid text frames until
 ///   the proxy closes the connection;
 /// - `ready`: does nothing more, and is not recorded: a test uses it to tell
@@ -234,6 +237,15 @@ async fn serve(mut stream: TcpStream, backend: Arc<Backend>) {
                 return;
             }
             let _ = stream.write_all(&server_frame(AGENT_CLOSES_ON)).await;
+        }
+        "ok-close" => {
+            let mut go = [0u8; GO_LEN];
+            if stream.read_exact(&mut go).await.is_err() {
+                return;
+            }
+            let mut frames = server_frame(b"ok");
+            frames.extend_from_slice(&server_frame(AGENT_CLOSES_ON));
+            let _ = stream.write_all(&frames).await;
         }
         "close-more" => {
             let mut go = [0u8; GO_LEN];
@@ -984,6 +996,69 @@ async fn an_agent_closing_on_an_upstream_frame_sends_its_close_frame_and_nothing
         .send(&client_frame(CLOSE, &AGENT_CLOSE_CODE.to_be_bytes()))
         .await;
     assert_closed_and_not_forwarded(&mut client, &setup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_frame_before_one_an_agent_closes_on_in_the_same_read_is_forwarded_first() {
+    let setup = setup().await;
+    let mut client = RawClient::connect(setup.port, "/inspected/silent", &[]).await;
+
+    // A frame the agent allows and one it closes the connection on, in one
+    // write. The proxy may read them together or one at a time; either way
+    // the first goes on.
+    let good = client_frame(0x81, b"fine");
+    let mut data = good.clone();
+    data.extend_from_slice(&client_frame(0x81, AGENT_CLOSES_ON));
+    client.send(&data).await;
+
+    assert_eq!(
+        client.close_status().await,
+        (AGENT_CLOSE_CODE, AGENT_CLOSE_REASON.to_string())
+    );
+    // As before a frame that cannot be decoded: the answer to the close
+    // frame ends the connection, so it is sent once the backend has the
+    // allowed frame.
+    eventually("the backend to receive the allowed frame", || {
+        setup.backend.received.load(Ordering::SeqCst) >= good.len()
+    })
+    .await;
+    client
+        .send_until_closed(&client_frame(CLOSE, &AGENT_CLOSE_CODE.to_be_bytes()))
+        .await;
+    assert_eq!(client.read_frame(WAIT).await, Read::Eof);
+    eventually("the backend's connection to end", || {
+        setup.backend.ended.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(
+        setup.backend.received.load(Ordering::SeqCst),
+        good.len(),
+        "the backend should receive the allowed frame and nothing else"
+    );
+    assert_eq!(setup.frames.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_frame_before_one_an_agent_closes_on_in_the_same_read_is_forwarded_first() {
+    let setup = setup().await;
+    // The backend sends a frame the agent allows and one it closes the
+    // connection on, in one write, when it receives `GO`.
+    let mut client = RawClient::connect(setup.port, "/inspected/ok-close", &[]).await;
+    client.send(&client_frame(0x81, GO)).await;
+
+    assert_eq!(
+        client.read_frame(WAIT).await,
+        Read::Frame(0x81, b"ok".to_vec()),
+        "the allowed frame goes to the client first"
+    );
+    assert_eq!(
+        client.close_status().await,
+        (AGENT_CLOSE_CODE, AGENT_CLOSE_REASON.to_string())
+    );
+    client
+        .send_until_closed(&client_frame(CLOSE, &AGENT_CLOSE_CODE.to_be_bytes()))
+        .await;
+    assert_eq!(client.read_frame(WAIT).await, Read::Eof);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

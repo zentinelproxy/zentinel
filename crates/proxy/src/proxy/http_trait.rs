@@ -2269,14 +2269,15 @@ impl ProxyHttp for ZentinelProxy {
                     crate::websocket::ProcessResult::Forward(data) => {
                         *body = data;
                     }
-                    crate::websocket::ProcessResult::Close(reason) => {
+                    crate::websocket::ProcessResult::Close { reason, forward } => {
                         // An agent closed the connection. The client is sent
                         // its close frame, written to it directly as for a
-                        // frame that cannot be decoded below, and the
-                        // connection ends; `fail_to_proxy` writes nothing
-                        // after the close frame. A close decided on a frame
-                        // from the upstream has had its close frame sent by
-                        // `response_body_filter` already.
+                        // frame that cannot be decoded below. Unless frames
+                        // before it go on to the upstream (below), the
+                        // connection then ends; `fail_to_proxy` writes
+                        // nothing after the close frame. A close decided on
+                        // a frame from the upstream has had its close frame
+                        // sent by `response_body_filter` already.
                         if !ctx.websocket_closed_by_proxy {
                             ctx.websocket_closed_by_proxy = true;
                             warn!(
@@ -2289,10 +2290,22 @@ impl ProxyHttp for ZentinelProxy {
                             send_close_frame_to_client(session, handler, &reason, &ctx.trace_id)
                                 .await;
                         }
-                        return Err(Error::explain(
-                            ErrorType::InternalError,
-                            format!("WebSocket closed: {} {}", reason.code, reason.reason),
-                        ));
+                        if forward.is_empty() {
+                            return Err(Error::explain(
+                                ErrorType::InternalError,
+                                format!("WebSocket closed: {} {}", reason.code, reason.reason),
+                            ));
+                        }
+                        // The frames that came before it in the same data
+                        // were allowed, and go to the upstream first, as
+                        // before a frame that cannot be decoded below. The
+                        // connection then ends with the client's answer to
+                        // the close frame, or its next data, or the next
+                        // data from the upstream: if one of them is read
+                        // before those frames have been written to the
+                        // upstream, it ends the connection first and they
+                        // are not delivered.
+                        *body = Some(forward);
                     }
                     crate::websocket::ProcessResult::Undecodable { reason, forward } => {
                         // A frame the proxy cannot decode is not forwarded.
@@ -3440,8 +3453,10 @@ impl ProxyHttp for ZentinelProxy {
                     crate::websocket::ProcessResult::Forward(data) => {
                         *body = data;
                     }
-                    crate::websocket::ProcessResult::Close(reason) => {
-                        // An agent closed the connection. The client is sent
+                    crate::websocket::ProcessResult::Close { reason, forward } => {
+                        // An agent closed the connection. The client gets the
+                        // frames that came before the one the decision was
+                        // made on in the same data, which were allowed, then
                         // its close frame, once, and nothing more from the
                         // upstream: as after a frame that cannot be decoded,
                         // the client's answer or the next data from the
@@ -3468,16 +3483,18 @@ impl ProxyHttp for ZentinelProxy {
                             reason = %reason.reason,
                             "WebSocket connection closed by agent (server->client)"
                         );
+                        let mut data = forward.to_vec();
                         match handler.close_frame(&reason, false) {
-                            Ok(frame) => {
-                                ctx.websocket_close_queued_at = Some(session.body_bytes_sent());
-                                *body = Some(Bytes::from(frame));
-                            }
+                            Ok(frame) => data.extend_from_slice(&frame),
                             Err(e) => debug!(
                                 correlation_id = %ctx.trace_id,
                                 error = %e,
                                 "Could not encode the WebSocket close frame"
                             ),
+                        }
+                        if !data.is_empty() {
+                            ctx.websocket_close_queued_at = Some(session.body_bytes_sent());
+                            *body = Some(Bytes::from(data));
                         }
                     }
                     crate::websocket::ProcessResult::Undecodable { reason, forward } => {

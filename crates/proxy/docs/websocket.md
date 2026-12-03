@@ -198,22 +198,27 @@ could not decide on closes the connection the same way, with 1011 and the
 reason `Agent error` (the call failed), `Gateway timeout` (it timed out) or
 `Service unavailable` (the agent is not loaded, or its circuit breaker is
 open). The frame the decision was made on is not forwarded, and nor is
-anything after it:
+anything after it. Frames that arrived in the same read before it, and that
+the agents allowed, are forwarded first, as before a frame that cannot be
+decoded:
 
-- **A frame from the client.** The client is sent the close frame, and the
-  connection ends, the connection to the upstream included. A client that is
-  still sending may see the connection reset before it has read the close
-  frame.
-- **A frame from the upstream.** The client is sent the close frame, and
-  nothing more from the upstream is forwarded. The connection ends when the
-  client answers the close frame, or when the upstream sends more data after
-  the close frame has been written, whichever comes first. If neither happens,
-  the connection stays open until a timeout of the route ends it.
+- **A frame from the client.** The client is sent the close frame. If no
+  frames before it were forwarded, the connection then ends, the connection
+  to the upstream included; a client that is still sending may see the
+  connection reset before it has read the close frame. If frames before it
+  were forwarded, the connection to the upstream is closed when the client
+  answers the close frame or sends more data, or when the upstream sends
+  data, with the same caveat as for a frame that cannot be decoded: if one of
+  these is read before those frames have been written to the upstream, they
+  do not reach it.
+- **A frame from the upstream.** The client is sent any frames that came
+  before it, then the close frame, and nothing more from the upstream is
+  forwarded. The connection ends when the client answers the close frame, or
+  when the upstream sends more data after the close frame has been written,
+  whichever comes first. If neither happens, the connection stays open until
+  a timeout of the route ends it.
 
-The client is sent nothing after the close frame. Frames that arrived in the
-same read before the one the decision was made on are not forwarded either,
-so whether such a frame reaches the other side depends on how the bytes
-arrived.
+The client is sent nothing after the close frame.
 
 When it closes the connection, the proxy logs the warning
 `WebSocket connection closed by agent (client->server)` or
