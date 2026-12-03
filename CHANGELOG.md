@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_4](#26124---2026-12-03) | 0.6.71 | 2026-12-03 | A request is handled as a WebSocket only once the upstream has upgraded it |
 | [26.12_3](#26123---2026-12-03) | 0.6.70 | 2026-12-03 | **The bundle pins agents built on protocol 0.6.69**, with ModSecurity 0.4.5 and ZentinelSec 0.6.3 faster under load; routes with response body agents accept WebSocket upgrades |
 | [26.12_2](#26122---2026-12-02) | 0.6.69 | 2026-12-02 | **Agents handle the calls on one connection concurrently** (rebuild agents against this protocol crate to get it); `connections` on agent blocks; agent WebSocket closes reach the client cleanly; config checks in deploy tooling use `zentinel test` |
 | [26.12_1](#26121---2026-12-01) | 0.6.68 | 2026-12-01 | **An `api-schema` that cannot be built stops startup; request header and HTTP/2 idle timeouts on by default; body agents' drops and replacements apply in buffered modes** (read the upgrade notes); paused or unhealthy agents are taken out of selection; 503 when every target's breaker is open; route cache and inference limits apply on reload; agent pool idle cleanup; bundle pins ZentinelSec 0.6.2 and Content Scanner 0.6.1 |
@@ -109,6 +110,14 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_4] - 2026-12-03
+
+**Crate version:** 0.6.71
+
+### Fixed
+- **A request is handled as a WebSocket only once the upstream has answered it
+  with a `101 Switching Protocols`.** (#927)
 
 ## [26.12_3] - 2026-12-03
 
