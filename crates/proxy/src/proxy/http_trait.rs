@@ -2899,14 +2899,24 @@ impl ProxyHttp for ZentinelProxy {
                         &decision.response_headers,
                     );
 
-                    // Check if any agent subscribes to response body events
-                    let has_body_agents = self
-                        .agent_manager
-                        .any_agent_handles_event(
-                            &agent_ids,
-                            zentinel_agent_protocol::EventType::ResponseBodyChunk,
-                        )
-                        .await;
+                    // Check if any agent subscribes to response body events.
+                    // A 101 has no body: what follows it is the upgraded
+                    // connection's stream, which Pingora passes on as it
+                    // comes, and a WebSocket connection's frames go only to
+                    // agents that subscribe to frames, on a route that
+                    // inspects them. Nor does a 101 get the framing set up
+                    // below: `Connection: close` would replace the
+                    // `Connection: upgrade` a client needs to accept the
+                    // upgrade, and a 1xx response must not carry
+                    // `Transfer-Encoding` (RFC 9112, section 6.1).
+                    let has_body_agents = status != 101
+                        && self
+                            .agent_manager
+                            .any_agent_handles_event(
+                                &agent_ids,
+                                zentinel_agent_protocol::EventType::ResponseBodyChunk,
+                            )
+                            .await;
                     if has_body_agents {
                         ctx.response_agent_processing_enabled = true;
                         ctx.response_agent_body_limit =

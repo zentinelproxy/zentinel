@@ -48,10 +48,19 @@ routes {
 | `websocket-inspection` | `false` | Decode the route's frames and send them to its agents |
 | `websocket-max-frame-size` | `1MB` | Largest frame payload that is decoded. A byte count or a size such as `"4MB"`, from 1 byte to 16MB |
 
-A route without `websocket-inspection` is not affected by anything on this
-page: its upgrade request is passed on as it came, and its frames are not
-read. `zentinel lint` warns about a route that sets `websocket-max-frame-size`
-without `websocket-inspection`, since the limit is not used there.
+Agents that subscribe to the response body (`events "response_body"`) are
+not used on a WebSocket connection: a `101 Switching Protocols` has no body.
+The 101 is sent without the `Connection: close` and chunked framing the
+proxy gives a response whose body agents inspect, so a route with such an
+agent still accepts upgrades. An agent that subscribes to `response_headers`
+sees the 101's headers. Frames go to an agent only on a route with
+`websocket-inspection`, and only if it subscribes to `websocket_frame`.
+
+A route without `websocket-inspection` is not affected by anything else on
+this page: its upgrade request is passed on as it came, and its frames are
+not read. `zentinel lint` warns about a route that sets
+`websocket-max-frame-size` without `websocket-inspection`, since the limit
+is not used there.
 
 ## Extensions
 
