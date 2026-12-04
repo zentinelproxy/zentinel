@@ -193,8 +193,9 @@ chosen.
 ### Closing the connection
 
 When an agent closes the connection, the client is sent a close frame with the
-agent's status and reason. Under `failure-mode "closed"`, a frame the agent
-could not decide on closes the connection the same way, with 1011 and the
+agent's status and reason, changed only where a client would not accept them
+(see below). Under `failure-mode "closed"`, a frame the agent could not decide
+on closes the connection the same way, with 1011 and the
 reason `Agent error` (the call failed), `Gateway timeout` (it timed out) or
 `Service unavailable` (the agent is not loaded, or its circuit breaker is
 open). The frame the decision was made on is not forwarded, and nor is
@@ -220,12 +221,29 @@ decoded:
 
 The client is sent nothing after the close frame.
 
+A client fails the connection on a close frame with a status it does not
+accept, or with a payload longer than 125 bytes (RFC 6455, sections 5.5 and
+7.4), instead of reporting the close. So the agent's status and reason are
+changed where they would not fit:
+
+- A status other than 1000-1003, 1007-1013 and 3000-4999 is sent as 1008
+  (policy violation). 1005, 1006 and 1015 must not be sent in a close frame,
+  the others outside these ranges are reserved or not used, and clients such
+  as tungstenite also reject 1014.
+- A reason longer than 123 bytes is cut to 123 bytes at a character boundary.
+
+When it changes either, the proxy logs the warning
+`Agent's WebSocket close is not valid in a close frame, sending it adjusted`,
+with the `correlation_id`, the `direction` (`c2s` or `s2c`), the agent's
+status (`agent_code`) and the length of its reason (`agent_reason_len`), and
+the `code` and `reason_len` it sends.
+
 When it closes the connection, the proxy logs the warning
 `WebSocket connection closed by agent (client->server)` or
 `(server->client)`, also when `failure-mode "closed"` made the decision, with
 the `correlation_id`, the `agent_correlation_id`, and the close `code` and
-`reason`. The decision is counted in `zentinel_websocket_frames_total` with
-`decision="close"`.
+`reason` the client is sent. The decision is counted in
+`zentinel_websocket_frames_total` with `decision="close"`.
 
 ## Frames from the upstream and the runtime
 
