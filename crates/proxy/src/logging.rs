@@ -12,6 +12,7 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 #[cfg(unix)]
@@ -235,7 +236,8 @@ impl AccessLogEntry {
     /// Format as Combined Log Format with trace_id extension
     /// Format: client_ip - - [timestamp] "method path?query protocol" status bytes "referer" "user_agent" trace_id duration_ms
     ///
-    /// `?query` is left out when `fields` disables `query`.
+    /// `?query` is left out when `fields` disables `query`. The request line,
+    /// referer and user agent are written as `escape_quoted_value` does.
     fn format_combined(&self, fields: Option<&zentinel_config::AccessLogFields>) -> String {
         // Parse RFC3339 timestamp to CLF format [day/month/year:hour:min:sec zone]
         let clf_timestamp = self.format_clf_timestamp();
@@ -251,9 +253,12 @@ impl AccessLogEntry {
             format!("{} {} {}", self.method, self.path, self.protocol)
         };
 
-        // Escape and format optional fields
-        let referer = self.referer.as_deref().unwrap_or("-");
-        let user_agent = self.user_agent.as_deref().unwrap_or("-");
+        // The three quoted columns hold text the client chose, so each is
+        // escaped: a value can then neither end its column nor continue on a
+        // new line.
+        let request_line = escape_quoted_value(&request_line);
+        let referer = escape_quoted_value(self.referer.as_deref().unwrap_or("-"));
+        let user_agent = escape_quoted_value(self.user_agent.as_deref().unwrap_or("-"));
 
         // Combined format with trace_id and duration extensions
         format!(
@@ -279,6 +284,38 @@ impl AccessLogEntry {
             self.timestamp.clone()
         }
     }
+}
+
+/// Escape a value for a column of the Combined format that is written between
+/// double quotes.
+///
+/// As in the nginx access log, each `"`, each `\`, each control character
+/// (0x00-0x1F and 0x7F) and each byte of 0x80 and above is written as `\xHH`
+/// (uppercase hexadecimal). A multi-byte UTF-8 character is written byte by
+/// byte, so the result is ASCII. A value with none of these is returned as it
+/// is, without a copy.
+fn escape_quoted_value(value: &str) -> Cow<'_, str> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    fn needs_escape(byte: u8) -> bool {
+        byte < 0x20 || byte == b'"' || byte == b'\\' || byte >= 0x7F
+    }
+
+    if !value.bytes().any(needs_escape) {
+        return Cow::Borrowed(value);
+    }
+
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for byte in value.bytes() {
+        if needs_escape(byte) {
+            escaped.push_str("\\x");
+            escaped.push(char::from(HEX[usize::from(byte >> 4)]));
+            escaped.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        } else {
+            escaped.push(char::from(byte));
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// Error log entry
@@ -1523,6 +1560,164 @@ mod tests {
             entry.format(AccessLogFormat::Combined, Some(&fields)),
             entry.format(AccessLogFormat::Combined, None)
         );
+    }
+
+    /// The columns of a combined line: split on the spaces that are outside
+    /// `"..."` and `[...]`.
+    fn combined_columns(line: &str) -> Vec<String> {
+        let mut columns = Vec::new();
+        let mut current = String::new();
+        let (mut in_quotes, mut in_brackets) = (false, false);
+        for c in line.chars() {
+            match c {
+                '"' => in_quotes = !in_quotes,
+                '[' if !in_quotes => in_brackets = true,
+                ']' if !in_quotes => in_brackets = false,
+                ' ' if !in_quotes && !in_brackets => {
+                    columns.push(std::mem::take(&mut current));
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(c);
+        }
+        columns.push(current);
+        columns
+    }
+
+    #[test]
+    fn combined_format_escapes_quotes_and_backslashes_in_quoted_columns() {
+        let mut entry = test_entry();
+        entry.path = "/a\"b\\c".to_string();
+        entry.query = Some("q=a\\b".to_string());
+        entry.referer = Some("https://a.example/\"x\"\\".to_string());
+        entry.user_agent = Some("ua/1.0 (a \"b\" c)".to_string());
+
+        let combined = entry.format(AccessLogFormat::Combined, None);
+
+        assert_eq!(
+            combined,
+            "10.0.0.1 - - [01/Mar/2026:12:00:00 +0000] \
+             \"POST /a\\x22b\\x5Cc?q=a\\x5Cb HTTP/2.0\" 201 512 \
+             \"https://a.example/\\x22x\\x22\\x5C\" \
+             \"ua/1.0 (a \\x22b\\x22 c)\" trace-xyz 25ms"
+        );
+    }
+
+    #[test]
+    fn combined_format_keeps_its_columns_when_a_quoted_value_has_a_quote() {
+        let plain = combined_columns(&test_entry().format(AccessLogFormat::Combined, None));
+        assert_eq!(plain.len(), 11, "{plain:?}");
+
+        let mut entry = test_entry();
+        entry.user_agent = Some("ua/1.0 \" 200 0 \"".to_string());
+        let combined = entry.format(AccessLogFormat::Combined, None);
+        let columns = combined_columns(&combined);
+
+        assert_eq!(columns.len(), plain.len(), "{combined}");
+        assert_eq!(columns[5], "201", "{combined}");
+        assert_eq!(columns[8], "\"ua/1.0 \\x22 200 0 \\x22\"", "{combined}");
+        assert_eq!(columns[9], "trace-xyz", "{combined}");
+        assert_eq!(columns[10], "25ms", "{combined}");
+    }
+
+    #[test]
+    fn combined_format_escapes_control_characters() {
+        let mut entry = test_entry();
+        entry.user_agent = Some("a\nb\tc\u{7f}d\u{0}e".to_string());
+        entry.referer = Some("https://a.example/\r".to_string());
+
+        let combined = entry.format(AccessLogFormat::Combined, None);
+
+        assert!(
+            combined.contains("\"https://a.example/\\x0D\" \"a\\x0Ab\\x09c\\x7Fd\\x00e\""),
+            "{combined}"
+        );
+        // A value with a line break stays on one line.
+        assert!(!combined.contains('\n'), "{combined:?}");
+        assert!(!combined.contains('\r'), "{combined:?}");
+    }
+
+    #[test]
+    fn combined_format_escapes_non_ascii_characters_byte_by_byte() {
+        let mut entry = test_entry();
+        entry.path = "/caf\u{e9}".to_string();
+        entry.query = Some("q=\u{65e5}".to_string());
+        entry.user_agent = Some("\"caf\u{e9}\"".to_string());
+
+        let combined = entry.format(AccessLogFormat::Combined, None);
+
+        assert!(
+            combined.contains("\"POST /caf\\xC3\\xA9?q=\\xE6\\x97\\xA5 HTTP/2.0\""),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("\"\\x22caf\\xC3\\xA9\\x22\" trace-xyz"),
+            "{combined}"
+        );
+        assert!(combined.is_ascii(), "{combined}");
+    }
+
+    #[test]
+    fn combined_format_leaves_values_without_special_characters_as_they_are() {
+        let mut entry = test_entry();
+        entry.referer = None;
+        entry.user_agent = Some("Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101".to_string());
+
+        let combined = entry.format(AccessLogFormat::Combined, None);
+
+        assert_eq!(
+            combined,
+            "10.0.0.1 - - [01/Mar/2026:12:00:00 +0000] \"POST /api/submit?v=2 HTTP/2.0\" \
+             201 512 \"-\" \"Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101\" trace-xyz 25ms"
+        );
+    }
+
+    #[test]
+    fn json_format_round_trips_quotes_backslashes_and_non_ascii_characters() {
+        let mut entry = test_entry();
+        entry.path = "/a\"b\\c".to_string();
+        entry.referer = Some("https://a.example/\"x\"\\".to_string());
+        entry.user_agent = Some("\"caf\u{e9}\"\n".to_string());
+        let fields = zentinel_config::AccessLogFields::default();
+
+        for fields in [None, Some(&fields)] {
+            let json = entry.format(AccessLogFormat::Json, fields);
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(parsed["path"], "/a\"b\\c", "{json}");
+            assert_eq!(parsed["referer"], "https://a.example/\"x\"\\", "{json}");
+            assert_eq!(parsed["user_agent"], "\"caf\u{e9}\"\n", "{json}");
+            assert!(!json.contains('\n'), "{json:?}");
+        }
+    }
+
+    #[test]
+    fn escape_quoted_value_borrows_a_value_that_needs_no_escape() {
+        for value in ["", "-", "GET /a?b=c HTTP/1.1", "Mozilla/5.0 (X11; Linux)"] {
+            assert!(
+                matches!(escape_quoted_value(value), Cow::Borrowed(v) if v == value),
+                "{value:?} was copied"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_quoted_value_escapes_quotes_backslashes_and_control_bytes_and_no_other_ascii() {
+        for byte in 0u8..=0x7F {
+            let value = char::from(byte).to_string();
+            let escaped = escape_quoted_value(&value);
+            if byte < 0x20 || byte == b'"' || byte == b'\\' || byte == 0x7F {
+                assert_eq!(escaped, format!("\\x{byte:02X}"), "byte {byte:#04x}");
+            } else {
+                assert!(
+                    matches!(escaped, Cow::Borrowed(_)) && escaped == value,
+                    "byte {byte:#04x} became {escaped:?}"
+                );
+            }
+        }
+        assert_eq!(escape_quoted_value("\u{e9}"), "\\xC3\\xA9");
+        assert_eq!(escape_quoted_value("\u{1f600}"), "\\xF0\\x9F\\x98\\x80");
     }
 
     #[test]

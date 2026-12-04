@@ -813,7 +813,9 @@ the HTTP version (`HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`): `GET /search?q=a HTTP/2
 In the `Json` format the query string is the `query` field, left out when the
 request has none, and the entry has no field for the HTTP version. The
 `access-log` setting `fields { query #false }` leaves the query string out of
-both formats. See `AccessLogConfig` in `crates/config/docs/schema.md`.
+both formats. Inside the `Combined` format's double quotes, `"`, `\`, control
+characters and non-ASCII bytes are written as `\xHH`, as in the nginx access
+log. See `AccessLogConfig` in `crates/config/docs/schema.md`.
 
 Each log file is opened independently: an access or error log that cannot be
 opened is reported and left off without affecting the others, while a

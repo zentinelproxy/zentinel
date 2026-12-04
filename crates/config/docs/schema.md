@@ -1744,8 +1744,18 @@ request has one), as the request arrived:
   so of `fields` it applies only `query`: with `query #false` the request line
   has no `?query`.
 
-The query string is written as the client sent it, percent-encoding included,
-and `query` is on by default. To keep it out of the log:
+In the `combined` format, the request line, the referer and the user agent are
+written between double quotes. Inside them, as in the nginx access log, each
+`"`, each `\`, each control character (0x00-0x1F, 0x7F) and each byte of 0x80
+and above of the value's UTF-8 is written as `\xHH`, in uppercase hexadecimal:
+a user agent of `a"b` is logged as `a\x22b`, and a path of `/café` as
+`/caf\xC3\xA9`. A value without these characters is written as it is. A
+`Referer` or `User-Agent` header with a byte other than a tab or 0x20-0x7E is
+not logged, in either format.
+
+The query string is written as the client sent it, percent-encoding included
+(with the escapes above in the `combined` format), and `query` is on by
+default. To keep it out of the log:
 
 ```kdl
 access-log {
