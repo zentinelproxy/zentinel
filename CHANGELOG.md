@@ -113,6 +113,26 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **A route's `max-size-bytes` is applied, so by default responses over 10 MiB
+  are no longer cached** (#937). It was read but never applied, so every
+  response was stored whatever its length. Its default is 10 MiB
+  (`10485760`): a response whose `Content-Length` is larger is sent to the
+  client and not stored. To keep caching larger responses, raise
+  `max-size-bytes` in the route's `cache` block. A value a route sets now takes
+  effect too. A response without a `Content-Length` when it reaches the cache
+  (a chunked one, or one the route's `compress` filter compresses) is not
+  counted against the limit and is still stored. The responses left out are
+  counted per route in `zentinel_cache_not_stored_total{reason="too_large"}`.
+
+### Fixed
+- **A route's `cache { max-size-bytes }` is applied.** A response whose
+  `Content-Length` is larger than the limit is sent to the client and not
+  stored; one exactly at the limit is stored. A response without a
+  `Content-Length` is not counted against it. Responses left out for their size
+  are counted in `zentinel_cache_not_stored_total` under the new reason
+  `too_large`. (#937)
+
 ### Changed
 - **The bundle pins ZentinelSec 0.8.0**, built on zentinel-modsec 0.16.0. Stock
   CRS behaves as before; custom rules may not: `t:md5` and `t:sha1` give the

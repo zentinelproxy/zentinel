@@ -806,6 +806,9 @@ route "api" {
         default-ttl-secs 300
         stale-while-revalidate-secs 60
 
+        // Largest response to store, by its Content-Length (default 10485760)
+        max-size-bytes 1048576
+
         // Exclude specific file extensions from caching
         exclude-extensions "php" "html" "asp"
 
@@ -840,7 +843,27 @@ A response stays fresh for the `max-age` (or `s-maxage`) of its `Cache-Control`,
 
 Entries that an earlier version wrote to a `disk` or `hybrid` cache are still served until they expire. To stop that, stop Zentinel and empty `disk-path`.
 
-Responses refused under these rules are counted in `zentinel_cache_not_stored_total{route, reason}`; see [Observability](../../common/docs/observability.md).
+Responses refused under these rules are counted in `zentinel_cache_not_stored_total{route, reason}`, as are responses left out for their size (`reason="too_large"`; see [Largest Response a Route Stores](#largest-response-a-route-stores)). See [Observability](../../common/docs/observability.md).
+
+#### Largest Response a Route Stores
+
+A route's `max-size-bytes` is the largest response it stores. It is `10485760` (10 MiB) when the `cache` block does not set it. Zentinel compares it with the `Content-Length` of the response when it reaches the cache:
+
+| Response | Stored? |
+|----------|---------|
+| `Content-Length` larger than `max-size-bytes` | No. It is sent to the client, and the next request for it goes to the upstream |
+| `Content-Length` equal to or smaller than `max-size-bytes` | Yes, if the other rules allow it |
+| No `Content-Length`, such as a chunked response or one the route's `compress` filter compresses | Yes, if the other rules allow it. The body is not counted against `max-size-bytes` |
+
+The check is on the length the response declares, so a response that has no `Content-Length` is stored whatever its length. The `compress` filter runs before the cache and removes the `Content-Length` of a response it compresses, so that response is stored, compressed, whatever its original length; a client that does not ask for compression gets an uncompressed response, which is checked against the limit. To keep long responses of that kind out of the cache, exclude their paths with `exclude-paths` or `exclude-extensions`. For a chunked response the upstream can also send a `Content-Length`.
+
+`max-size-bytes 0` refuses every response that declares a non-empty `Content-Length`; one without a `Content-Length` is still stored. To turn the cache off, use `enabled #false`.
+
+`max-size-bytes` limits one response. It is not the size of the cache: the `max-size` of the top-level `cache` block is, for all routes together. A reload applies a new `max-size-bytes` to the responses stored after it; a response stored before the reload is not removed.
+
+A response left out for its size is counted in `zentinel_cache_not_stored_total{route, reason="too_large"}`, and logged at `debug` as `Response is longer than the route's max-size-bytes, not caching`, with `route_id`, `content_length` and `max_size_bytes`. The length is checked after the other rules, so a long response that one of the shared-cache rules leaves out first, such as one with `Set-Cookie`, is counted under that rule's reason instead.
+
+A route that serves static files answers from its own file server and does not use the response cache, so `max-size-bytes` has no effect on it.
 
 ## Property Naming
 
