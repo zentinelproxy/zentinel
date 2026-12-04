@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_5](#26125---2026-12-04) | 0.6.72 | 2026-12-04 | Frames an agent allowed before its WebSocket close are forwarded; an agent's close is sent in a frame clients accept; bundle pins ZentinelSec 0.6.4 |
 | [26.12_4](#26124---2026-12-03) | 0.6.71 | 2026-12-03 | **Security fix: requests with `Upgrade: websocket` on WebSocket routes no longer skip body inspection** |
 | [26.12_3](#26123---2026-12-03) | 0.6.70 | 2026-12-03 | **The bundle pins agents built on protocol 0.6.69**, with ModSecurity 0.4.5 and ZentinelSec 0.6.3 faster under load; routes with response body agents accept WebSocket upgrades |
 | [26.12_2](#26122---2026-12-02) | 0.6.69 | 2026-12-02 | **Agents handle the calls on one connection concurrently** (rebuild agents against this protocol crate to get it); `connections` on agent blocks; agent WebSocket closes reach the client cleanly; config checks in deploy tooling use `zentinel test` |
@@ -111,9 +112,26 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_5] - 2026-12-04
+
+**Crate version:** 0.6.72
+
+### Fixed
+- **Frames an agent allowed before its WebSocket close are forwarded.** When an
+  agent closed a connection on a frame, the frames before it in the same read,
+  which the agents had allowed, were dropped with it. They are now forwarded
+  first, as before a frame that cannot be decoded. `ProcessResult::Close` in
+  `zentinel_proxy::websocket` is now a struct variant with the frames to
+  forward. (#932)
+- **An agent's WebSocket close is sent in a frame clients accept.** A status a
+  client does not accept in a close frame (such as 1005, 1006 or 1015) is sent
+  as 1008, and a reason longer than 123 bytes is cut at a character boundary.
+  Clients failed the connection on such a frame instead of reporting the
+  agent's close. The proxy logs a warning when it changes either. (#933)
+
 ### Changed
 - **The bundle pins ZentinelSec 0.6.4**, built on zentinel-modsec 0.14.2. Rule
-  matching is unchanged.
+  matching is unchanged. (#934)
 
 ## [26.12_4] - 2026-12-03
 
