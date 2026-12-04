@@ -111,6 +111,10 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins ZentinelSec 0.6.4**, built on zentinel-modsec 0.14.2. Rule
+  matching is unchanged.
+
 ## [26.12_4] - 2026-12-03
 
 **Crate version:** 0.6.71
