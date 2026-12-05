@@ -113,6 +113,12 @@ for details.
 ## [Unreleased]
 
 ### Changed
+- **The bundle pins ZentinelSec 0.7.0**, built on zentinel-modsec 0.15.0. Body
+  directives in its rule files that used to be ignored now take effect:
+  `SecRequestBodyAccess Off` turns body inspection off, and
+  `SecRequestBodyLimit` applies (set `SecRequestBodyLimitAction` with it; the
+  agent warns at load when it is missing). `block-oversized-body` also covers
+  that limit. See the agent's "Upgrading to 0.7.0" notes.
 - **The bundle pins ZentinelSec 0.6.5**, which adds `block-oversized-body`: a
   body larger than the agent's `max-body-size` can be refused with 413 instead
   of passed on uninspected. Off by default.
