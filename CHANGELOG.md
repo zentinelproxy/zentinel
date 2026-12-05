@@ -129,8 +129,12 @@ for details.
   model). A request without a known key gets `401` before any upstream is
   contacted (`zentinel_blocked_requests_total{reason="inference_unknown_key"}`),
   unless `unknown-key "pass"`, meant for migrations, forwards it with its own
-  credential. A route with keys whose fallback or model routing names another
-  provider is refused at load. See the inference docs, "Virtual keys".
+  credential. A provider's `401` to a key's credential reaches the client as
+  `502` without the provider's challenge
+  (`zentinel_blocked_requests_total{reason="inference_upstream_unauthorized"}`,
+  #943), since the client's key was fine. A route with keys whose fallback or
+  model routing names another provider is refused at load. See the inference
+  docs, "Virtual keys".
 
 ### Changed
 - **The bundle pins ZentinelSec 0.7.0**, built on zentinel-modsec 0.15.0. Body

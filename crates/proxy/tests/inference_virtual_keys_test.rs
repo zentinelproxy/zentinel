@@ -96,7 +96,20 @@ fn spawn_provider() -> (u16, Arc<Provider>) {
                     .unwrap_or(0);
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
+                let refused = head.starts_with("POST /openai/v1/refused ");
                 provider.heads.lock().unwrap().push(head);
+                if refused {
+                    // The provider refuses the credential it was sent.
+                    let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                         WWW-Authenticate: Bearer realm=\"provider\"\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    return;
+                }
                 // No `usage`: the token limit keeps counting the estimate.
                 let reply = serde_json::json!({
                     "id": "chatcmpl-1",
@@ -699,4 +712,23 @@ routes {{
         "{text}"
     );
     assert!(text.contains("bearer-file"), "{text}");
+}
+
+/// A provider that refuses the key's credential answers 401; the client gets
+/// 502 without the provider's challenge, since its own key was fine (#943).
+#[test]
+fn a_provider_401_for_a_valid_key_is_a_bad_gateway() {
+    let setup = setup();
+    let prompt = chat("gpt-4o", "hello");
+    let auth = bearer(KEY_SEARCH);
+    let r = send(
+        setup.port,
+        "/openai/v1/refused",
+        Some(&prompt),
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.header("www-authenticate"), None);
+    assert_eq!(setup.provider.heads_to("/openai/v1/refused").len(), 1);
+    assert_no_secret_in_output(&setup);
 }

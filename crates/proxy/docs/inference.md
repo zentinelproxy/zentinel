@@ -323,6 +323,15 @@ before its body is read and before any upstream is contacted. It is counted
 in `zentinel_blocked_requests_total{reason="inference_unknown_key"}` and
 audited as `Blocked`.
 
+**The provider refuses the key's credential.** A provider that answers `401`
+to a request sent with a key's credential is refusing the credential the proxy
+holds, not the client's key, which was checked and replaced. The client gets
+`502 Bad Gateway` without the provider's `WWW-Authenticate`, the proxy logs a
+warning naming the route, the key and where its credential was read from
+(never the credential), and the response is counted in
+`zentinel_blocked_requests_total{reason="inference_upstream_unauthorized"}`.
+Check the credential source the warning names.
+
 With `unknown-key "pass"`, such a request is forwarded as if the route had no
 keys: the client's own credential goes upstream unchanged, and the route's
 limits count it by client address. This is meant only for moving clients to

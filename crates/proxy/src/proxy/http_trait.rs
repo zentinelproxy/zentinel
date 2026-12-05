@@ -3426,6 +3426,7 @@ impl ProxyHttp for ZentinelProxy {
         }
         if upstream_response.status.as_u16() == 401 {
             self.handle_mcp_upstream_401(upstream_response, ctx)?;
+            self.handle_inference_key_upstream_401(upstream_response, ctx)?;
         }
         if let Some(config) = ctx.config.as_ref().map(std::sync::Arc::clone) {
             super::filters::finalize_compression(session, upstream_response, ctx, &config);
@@ -6299,6 +6300,39 @@ impl ZentinelProxy {
         );
         self.metrics
             .record_blocked_request("mcp_upstream_unauthorized");
+        upstream_response.set_status(502)?;
+        upstream_response.remove_header("www-authenticate");
+        Ok(())
+    }
+
+    /// A provider answered `401` to a request the proxy sent with a virtual
+    /// key's credential (#943).
+    ///
+    /// The client's own key was checked and replaced, so the refusal is about
+    /// the credential the proxy holds for the key, not the client's. It goes
+    /// to the client as `502 Bad Gateway` without the provider's
+    /// `WWW-Authenticate`, as for MCP upstreams that refuse the proxy's
+    /// credential: a `401` would tell the client its key is wrong. A request
+    /// without a virtual key (`unknown-key "pass"`) is passed through
+    /// unchanged.
+    fn handle_inference_key_upstream_401(
+        &self,
+        upstream_response: &mut ResponseHeader,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let Some(key) = ctx.inference_virtual_key.as_ref() else {
+            return Ok(());
+        };
+        warn!(
+            correlation_id = %ctx.trace_id,
+            route_id = ctx.route_id.as_deref().unwrap_or_default(),
+            upstream = ctx.upstream.as_deref().unwrap_or_default(),
+            key = %key.name(),
+            credential = %key.source(),
+            "Provider refused a virtual key's credential with 401; answering 502"
+        );
+        self.metrics
+            .record_blocked_request("inference_upstream_unauthorized");
         upstream_response.set_status(502)?;
         upstream_response.remove_header("www-authenticate");
         Ok(())
