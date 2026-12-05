@@ -112,6 +112,11 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins ZentinelSec 0.6.5**, which adds `block-oversized-body`: a
+  body larger than the agent's `max-body-size` can be refused with 413 instead
+  of passed on uninspected. Off by default.
+
 ## [26.12_5] - 2026-12-04
 
 **Crate version:** 0.6.72
