@@ -542,7 +542,9 @@ mod tests {
         ] {
             assert!(!is_acceptable_trace_id(id), "{id:?}");
         }
-        assert!(is_acceptable_trace_id(&"a".repeat(MAX_INCOMING_TRACE_ID_LEN)));
+        assert!(is_acceptable_trace_id(
+            &"a".repeat(MAX_INCOMING_TRACE_ID_LEN)
+        ));
     }
 
     // Trace ID generation tests are in crate::trace_id module.
