@@ -300,15 +300,16 @@ impl ZentinelProxy {
         ))));
         mcp_auth.reconcile(&config);
 
-        // The credentials of MCP upstreams. One that cannot be read stops
-        // startup, as a geo database that does not open does. Tokens of
-        // `client-credentials` grants are requested when first needed.
+        // The credentials of MCP upstreams and of the virtual keys of
+        // inference routes. One that cannot be read stops startup, as a geo
+        // database that does not open does. Tokens of `client-credentials`
+        // grants are requested when first needed.
         let mcp_credentials = Arc::new(
             crate::agentic::credentials::UpstreamCredentials::from_config(
                 &config,
                 Some(Arc::clone(&metrics)),
             )
-            .context("MCP upstream credentials")?,
+            .context("Upstream credentials (MCP upstreams, inference keys)")?,
         );
 
         // Setup configuration reload subscription

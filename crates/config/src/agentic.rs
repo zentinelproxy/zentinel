@@ -320,7 +320,7 @@ fn credential_url(ctx: &str, name: &str, value: &str, fetched: bool) -> Result<(
 }
 
 /// Check the name of an environment variable a secret is read from.
-fn check_env_name(setting: &str, var: &str) -> Result<(), String> {
+pub(crate) fn check_env_name(setting: &str, var: &str) -> Result<(), String> {
     if var.is_empty() {
         Err(format!("{setting} names no variable"))
     } else if var.contains('=') || var.contains('\0') {

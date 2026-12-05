@@ -270,6 +270,128 @@ route "/v1/chat/completions" {
 - `max-tenants` bounds the number of keys a budget holds; a rate limit holds
   at most 100000 buckets.
 
+### Virtual keys
+
+A route can issue its own keys (#940). Each `key` maps a key clients present
+to a tenant (its name), the provider credential the proxy sends upstream in
+its place, and what that tenant may do. Clients never hold a provider key.
+
+```kdl
+route "openai" {
+    matches { path-prefix "/v1/" }
+    upstream "openai"
+    service-type "inference"
+    inference {
+        provider "openai"
+        rate-limit { tokens-per-minute 200000 }   // for keys without their own
+        keys {
+            key "team-search" hash="sha256:<64 hex>" {
+                credential { bearer-env "OPENAI_KEY_SEARCH" }   // or bearer-file "/path"
+                models "gpt-4o-mini" "gpt-4o"                  // optional allowlist
+                rate-limit { tokens-per-minute 50000 }          // optional
+                budget { limit 5000000; period "monthly"; }     // optional
+            }
+            key "team-chat" hash="sha256:<64 hex>" {
+                credential { bearer-file "/run/secrets/openai-chat" }
+            }
+        }
+        unknown-key "reject"   // the default
+    }
+}
+```
+
+The configuration holds a hash of each key, never the key. To issue a key,
+generate a random one, give it to the client, and write its hash:
+
+```sh
+KEY="zk-$(openssl rand -hex 24)"
+printf %s "$KEY" | shasum -a 256     # sha256sum on Linux
+# hash="sha256:<the 64 hex digits printed>"
+```
+
+**The client's key.** It is read from `Authorization: Bearer <key>`, else
+from `x-api-key` (Anthropic clients), else from `api-key` (Azure OpenAI
+clients). It is hashed with SHA-256 and looked up among the route's hashes.
+It is never stored, logged, audited or echoed; logs, metrics and audit
+records name the key by its `name`.
+
+**No known key.** With `unknown-key "reject"` (the default), a request that
+presents no key, or one the route does not list, is answered `401` with
+`WWW-Authenticate: Bearer` and the body
+`{"error":{"type":"invalid_api_key","message":"Missing or unknown API key"}}`,
+before its body is read and before any upstream is contacted. It is counted
+in `zentinel_blocked_requests_total{reason="inference_unknown_key"}` and
+audited as `Blocked`.
+
+**The provider refuses the key's credential.** A provider that answers `401`
+to a request sent with a key's credential is refusing the credential the proxy
+holds, not the client's key, which was checked and replaced. The client gets
+`502 Bad Gateway` without the provider's `WWW-Authenticate`, the proxy logs a
+warning naming the route, the key and where its credential was read from
+(never the credential), and the response is counted in
+`zentinel_blocked_requests_total{reason="inference_upstream_unauthorized"}`.
+Check the credential source the warning names.
+
+With `unknown-key "pass"`, such a request is forwarded as if the route had no
+keys: the client's own credential goes upstream unchanged, and the route's
+limits count it by client address. This is meant only for moving clients to
+virtual keys; it lets any client that holds a provider key use the route.
+The proxy logs a warning for it at load.
+
+**The credential.** A request with a known key has every client credential
+header (`Authorization`, `x-api-key`, `api-key`) removed as soon as the key
+is found, so the route's agents never see it, and the key's credential set on
+every attempt to the upstream, after the route's header policy and filters:
+
+| `provider` | Sent as |
+|------------|---------|
+| `openai`, `generic` | `Authorization: Bearer <token>` |
+| `anthropic` | `x-api-key: <token>` |
+| any, with `credential { header "api-key" }` (Azure OpenAI) | `api-key: <token>` |
+
+`header` names any other header; the token is sent as it is, except in
+`Authorization`, where it follows `Bearer `. The token is read from
+`bearer-env` or `bearer-file` when the configuration is loaded and on every
+reload, by the same code as an MCP upstream's `credentials`: an unset
+variable, or a file that cannot be read or is empty, stops startup and
+rejects a reload (the running configuration stays). A rotated file or
+variable is picked up by `SIGHUP`. The token is never logged.
+
+Retries and fallbacks send the same credential. A fallback goes to an
+upstream of the same provider; a route with `keys` whose `fallback-upstream`
+or `model-routing` rule names another `provider` is refused at load, because
+the key's credential is for the route's provider. A credential per provider
+is future work. A shadowed request is sent without the credential.
+
+**The tenant.** The key's name is the tenant. The route's token rate limit,
+budget and cost attribution count a request with a key against its name: a
+key with its own `rate-limit` or `budget` is counted by that, in place of the
+route's; a key without is counted by the route's, apart from every other key.
+With `keys`, `key` and `missing-key` cannot be set in the route's `rate-limit`
+or `budget`, nor in a key's: the key already names the tenant. With cost
+attribution, each key's cost and tokens are counted in
+`zentinel_inference_key_cost_total{route, key, currency}` and
+`zentinel_inference_key_tokens_total{route, key, direction}`.
+
+**Models.** With `models`, every model the request names must be listed, by
+exact name: the `x-model` / `x-model-id` header (what model routing reads
+first) and the `model` of the body (what the provider reads). Otherwise the
+request is answered `403` with
+`{"error":{"type":"model_not_allowed","message":"The model is not allowed for this API key"}}`
+before any upstream is contacted, and counted in
+`zentinel_blocked_requests_total{reason="inference_model_not_allowed"}`. A
+request with a body that names no model the proxy can read (no `model`, not
+JSON, or a `Content-Encoding`) is refused too, as it cannot be checked; one
+without a body and without a model header (`GET /v1/models`) is not. The body
+is read for this as for the token limits (see [Request body](#request-body)).
+
+**Checked at load.** `hash` is `sha256:` and 64 lowercase hex digits; key
+names and hashes are unique on the route; a credential has exactly one of
+`bearer-env` and `bearer-file`; `keys` and `unknown-key` are only taken on an
+inference route, and `unknown-key` only with `keys`. Every error names the
+route and the key. The keys are held in a table built from the configuration;
+nothing a client sends is added to it.
+
 ### Tenant Bounds
 
 Per-tenant budget state is bounded by `max-tenants` (default `10000`).
@@ -766,6 +888,12 @@ zentinel_inference_tokens_per_request{route="chat", model="gpt-4", quantile="0.5
 
 # Cost
 zentinel_inference_cost_dollars_total{route="chat", model="gpt-4"}
+
+# Virtual keys
+zentinel_blocked_requests_total{reason="inference_unknown_key"}
+zentinel_blocked_requests_total{reason="inference_model_not_allowed"}
+zentinel_inference_key_cost_total{route="chat", key="team-search", currency="USD"}
+zentinel_inference_key_tokens_total{route="chat", key="team-search", direction="input"}
 
 # Guardrails
 zentinel_blocked_requests_total{reason="prompt_injection"}

@@ -47,6 +47,7 @@ use zentinel_common::observability::RequestMetrics;
 use zentinel_config::agentic::McpCredentials;
 use zentinel_config::Config;
 
+use crate::inference::RouteKeys;
 use grant::TokenSource;
 pub use grant::Unavailable;
 
@@ -213,7 +214,7 @@ fn client_secret(raw: &str) -> Result<grant::Secret, &'static str> {
     Ok(grant::Secret::new(secret.to_string()))
 }
 
-fn read_env(var: &str) -> Result<String, String> {
+pub(crate) fn read_env(var: &str) -> Result<String, String> {
     match std::env::var(var) {
         Ok(value) => Ok(value),
         Err(std::env::VarError::NotPresent) => {
@@ -225,7 +226,7 @@ fn read_env(var: &str) -> Result<String, String> {
     }
 }
 
-fn read_file(path: &Path) -> Result<String, String> {
+pub(crate) fn read_file(path: &Path) -> Result<String, String> {
     let unreadable =
         |e: std::io::Error| format!("credentials file '{}' cannot be read: {e}", path.display());
     let metadata = std::fs::metadata(path).map_err(unreadable)?;
@@ -237,7 +238,7 @@ fn read_file(path: &Path) -> Result<String, String> {
             warn!(
                 path = %path.display(),
                 mode = format!("{mode:o}"),
-                "MCP credentials file has overly permissive permissions (should be 0600 or 0400)"
+                "Credentials file has overly permissive permissions (should be 0600 or 0400)"
             );
         }
     }
@@ -253,6 +254,17 @@ fn read_file(path: &Path) -> Result<String, String> {
 /// (RFC 6750 §2.1), and a value that has them is most likely `Bearer x`
 /// written into the secret, which would go out as `Bearer Bearer x`.
 fn bearer_value(raw: &str) -> Result<HeaderValue, &'static str> {
+    let token = static_token(raw)?;
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "not a header value")?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// A token read from a source, trimmed of surrounding whitespace (a file's
+/// trailing newline), that must be one run of visible ASCII: no spaces
+/// (RFC 6750 §2.1), nothing a header cannot carry.
+pub(crate) fn static_token(raw: &str) -> Result<&str, &'static str> {
     let token = raw.trim();
     if token.is_empty() {
         return Err("the credential is empty");
@@ -263,10 +275,7 @@ fn bearer_value(raw: &str) -> Result<HeaderValue, &'static str> {
              cannot carry (write the token alone, without 'Bearer ')",
         );
     }
-    let mut value =
-        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "not a header value")?;
-    value.set_sensitive(true);
-    Ok(value)
+    Ok(token)
 }
 
 /// Every credential of one configuration, read.
@@ -277,6 +286,9 @@ pub struct Prepared {
     /// A multiplexing route's credential for one upstream, by route id and
     /// the entry's prefix.
     upstreams: HashMap<(String, String), Arc<Credential>>,
+    /// An inference route's virtual keys, with their provider credentials,
+    /// by route id.
+    inference: HashMap<String, Arc<RouteKeys>>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -285,6 +297,7 @@ impl std::fmt::Debug for Prepared {
         f.debug_struct("Prepared")
             .field("routes", &self.routes)
             .field("upstreams", &self.upstreams)
+            .field("inference", &self.inference)
             .finish()
     }
 }
@@ -292,7 +305,9 @@ impl std::fmt::Debug for Prepared {
 impl Prepared {
     /// How many credentials were read.
     pub fn len(&self) -> usize {
-        self.routes.len() + self.upstreams.len()
+        self.routes.len()
+            + self.upstreams.len()
+            + self.inference.values().map(|k| k.len()).sum::<usize>()
     }
 
     /// Whether there are none.
@@ -367,11 +382,26 @@ impl UpstreamCredentials {
                 }
             }
         }
+        for route in &config.routes {
+            let Some(inference) = route.inference.as_ref().filter(|i| !i.keys.is_empty()) else {
+                continue;
+            };
+            match RouteKeys::load(inference) {
+                Ok(keys) => {
+                    prepared.inference.insert(route.id.clone(), Arc::new(keys));
+                }
+                Err(errors) => failures.extend(
+                    errors
+                        .into_iter()
+                        .map(|e| format!("route '{}' inference {e}", route.id)),
+                ),
+            }
+        }
         if failures.is_empty() {
             Ok(prepared)
         } else {
             Err(anyhow::anyhow!(
-                "MCP upstream credentials could not be read: {}",
+                "Upstream credentials could not be read: {}",
                 failures.join("; ")
             ))
         }
@@ -418,7 +448,7 @@ impl UpstreamCredentials {
         if !prepared.is_empty() {
             info!(
                 credentials = prepared.len(),
-                "MCP upstream credentials loaded"
+                "Upstream credentials loaded (MCP upstreams, inference keys)"
             );
         }
         self.table.store(Arc::new(prepared));
@@ -427,6 +457,11 @@ impl UpstreamCredentials {
     /// The credential of plain route `route_id`, if it has one.
     pub fn for_route(&self, route_id: &str) -> Option<Arc<Credential>> {
         self.table.load().routes.get(route_id).cloned()
+    }
+
+    /// The virtual keys of inference route `route_id`, if it has any.
+    pub fn inference_keys(&self, route_id: &str) -> Option<Arc<RouteKeys>> {
+        self.table.load().inference.get(route_id).cloned()
     }
 
     /// The credential multiplexing route `route_id` sends the upstream whose

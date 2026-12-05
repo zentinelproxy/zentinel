@@ -466,6 +466,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     mcp_audit_warnings(config);
     mcp_credentials_warnings(config);
 
+    // Virtual keys of inference routes
+    trace!("Validating inference keys");
+    validate_inference_keys(config, &mut errors);
+
     // Validate namespaces and services
     trace!("Validating namespaces");
     let ctx = ValidationContext::from_config(config);
@@ -584,6 +588,79 @@ pub(crate) fn mcp_credentials_warnings(config: &Config) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// Check the virtual `keys` of every inference route, in every scope
+/// ([`crate::InferenceConfig::validate_keys`]), and where they may be used.
+///
+/// - `keys` and `unknown-key` are only taken on a route with
+///   `service-type "inference"`.
+/// - A key's credential is for the route's provider. A route with keys whose
+///   `fallback` upstreams or `model-routing` rules name another provider is
+///   refused: that upstream would be sent a credential for a different
+///   provider, in that provider's header.
+///
+/// Warns about `unknown-key "pass"`, which forwards clients' own
+/// credentials. The KDL parser reads the same blocks; these checks are shared
+/// with JSON and TOML configurations.
+fn validate_inference_keys(config: &Config, errors: &mut Vec<String>) {
+    for (place, route) in routes_in_every_scope(config) {
+        let Some(inference) = route.inference.as_ref() else {
+            continue;
+        };
+        let has_keys = !inference.keys.is_empty();
+        if (has_keys || inference.unknown_key != crate::UnknownKeyAction::default())
+            && route.service_type != ServiceType::Inference
+        {
+            errors.push(format!(
+                "{place} has inference 'keys' but is not an inference route: set \
+                 service-type \"inference\""
+            ));
+            continue;
+        }
+        for e in inference.validate_keys() {
+            errors.push(format!("{place}: {e}"));
+        }
+        if !has_keys {
+            continue;
+        }
+        let provider = inference.provider;
+        let fallback_providers = route
+            .fallback
+            .iter()
+            .flat_map(|f| f.upstreams.iter())
+            .filter_map(|u| {
+                u.provider
+                    .map(|p| ("fallback-upstream", u.upstream.as_str(), p))
+            });
+        let model_providers = inference
+            .model_routing
+            .iter()
+            .flat_map(|m| m.mappings.iter())
+            .filter_map(|m| {
+                m.provider
+                    .map(|p| ("model-routing", m.upstream.as_str(), p))
+            });
+        for (block, upstream, other) in fallback_providers.chain(model_providers) {
+            if other != provider {
+                errors.push(format!(
+                    "{place} has inference 'keys' and its {block} '{upstream}' speaks provider \
+                     '{}', not the route's '{}': a key's credential is for the route's \
+                     provider and would be sent there. Per-provider key credentials are not \
+                     supported yet; use a separate route for that provider",
+                    other.as_str(),
+                    provider.as_str()
+                ));
+            }
+        }
+        if inference.unknown_key == crate::UnknownKeyAction::Pass {
+            warn!(
+                "{place} has inference 'unknown-key \"pass\"': a request without one of its \
+                 keys is forwarded with the client's own credential. Use it only while \
+                 moving clients to virtual keys"
+            );
+        }
+    }
 }
 
 /// Check the `authorization` block, the `grant` entries and the

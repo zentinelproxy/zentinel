@@ -735,6 +735,296 @@ pub struct InferenceConfig {
 
     /// Semantic guardrails configuration (prompt injection, PII detection)
     pub guardrails: Option<GuardrailsConfig>,
+
+    /// Virtual keys: the keys clients present to this route instead of a
+    /// provider key, each with the provider credential it is replaced by.
+    /// See [`InferenceKey`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<InferenceKey>,
+
+    /// What happens to a request without a key `keys` lists. Only allowed
+    /// with `keys`.
+    #[serde(default, skip_serializing_if = "UnknownKeyAction::is_default")]
+    pub unknown_key: UnknownKeyAction,
+}
+
+// ============================================================================
+// Virtual keys
+// ============================================================================
+
+/// A virtual key of an inference route (#940).
+///
+/// A client presents the key in `Authorization: Bearer <key>`, `x-api-key`
+/// or `api-key`. The proxy hashes it with SHA-256 and looks the digest up
+/// among the route's keys; the key itself is never stored. A request with a
+/// known key is sent upstream with the key's provider credential in place of
+/// whatever credential the client sent, and is counted against the key's
+/// name by the route's token rate limit, budget and cost attribution.
+///
+/// This holds only the hash and where the provider credential is read from,
+/// never a secret, so it can be logged and serialized like the rest of the
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceKey {
+    /// The key's name: the tenant its requests are counted against, in
+    /// metrics, logs and audit records.
+    pub name: String,
+
+    /// `sha256:` and the 64 lowercase hex digits of the SHA-256 of the key.
+    pub hash: String,
+
+    /// The provider credential sent upstream for this key's requests.
+    pub credential: InferenceKeyCredential,
+
+    /// The models this key may request, by exact name. Empty allows every
+    /// model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+
+    /// The key's own token rate limit, in place of the route's. Its `key`
+    /// and `missing-key` must be left unset: the key is the tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<TokenRateLimit>,
+
+    /// The key's own token budget, in place of the route's. Its `key` and
+    /// `missing-key` must be left unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TokenBudgetConfig>,
+}
+
+/// Where the provider credential of a virtual key is read from: exactly one
+/// of `bearer_env` and `bearer_file`. Read when the configuration is loaded
+/// and on every reload, as an MCP upstream's static credential is.
+///
+/// It is sent as the route's provider expects: `Authorization: Bearer
+/// <token>` for `openai` and `generic`, `x-api-key: <token>` for
+/// `anthropic`. `header` names another header (`api-key` for Azure
+/// OpenAI); the token is then sent as it is, except in `Authorization`,
+/// where it follows `Bearer `.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceKeyCredential {
+    /// The environment variable holding the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// The file holding the token. Surrounding whitespace (a trailing
+    /// newline) is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_file: Option<PathBuf>,
+    /// The header the token is sent in, instead of the provider's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+}
+
+impl InferenceKeyCredential {
+    /// Where the token is read from, for messages: `bearer-env "X"` or
+    /// `bearer-file "/p"`. Never the token.
+    pub fn source(&self) -> String {
+        match (&self.bearer_env, &self.bearer_file) {
+            (Some(var), _) => format!("bearer-env \"{var}\""),
+            (_, Some(path)) => format!("bearer-file \"{}\"", path.display()),
+            _ => "no source".to_string(),
+        }
+    }
+
+    /// The header the token is sent in for `provider`, in lowercase.
+    pub fn header_for(&self, provider: InferenceProvider) -> String {
+        match &self.header {
+            Some(header) => header.to_ascii_lowercase(),
+            None => match provider {
+                InferenceProvider::Anthropic => "x-api-key".to_string(),
+                InferenceProvider::OpenAi | InferenceProvider::Generic => {
+                    "authorization".to_string()
+                }
+            },
+        }
+    }
+}
+
+/// What happens to a request on a route with `keys` that presents no key,
+/// or one the route does not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownKeyAction {
+    /// Refuse it with `401 Unauthorized`, before any upstream is contacted.
+    #[default]
+    Reject,
+    /// Forward it as if the route had no keys, with the client's own
+    /// credential. Meant only for migrating clients to virtual keys.
+    Pass,
+}
+
+impl UnknownKeyAction {
+    /// How it is written in configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Pass => "pass",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Longest virtual key name accepted.
+pub const MAX_INFERENCE_KEY_NAME_LEN: usize = 64;
+
+/// Whether `value` is an RFC 9110 header name (a token).
+fn is_header_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// The 32 bytes of a `sha256:<64 lowercase hex>` key hash, or why it is not
+/// one.
+pub fn parse_inference_key_hash(hash: &str) -> Result<[u8; 32], String> {
+    let malformed = || {
+        "hash must be 'sha256:' followed by 64 lowercase hex digits (printf %s \"$KEY\" | \
+         shasum -a 256)"
+            .to_string()
+    };
+    let hex = hash.strip_prefix("sha256:").ok_or_else(malformed)?;
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(malformed());
+    }
+    let mut digest = [0u8; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| malformed())?;
+    }
+    Ok(digest)
+}
+
+/// Whether a `rate-limit` or `budget` keys its requests by something other
+/// than the client address (`key` or `missing-key` set).
+fn names_a_tenant(key: &InferenceLimitKey, missing: MissingKeyAction) -> bool {
+    *key != InferenceLimitKey::ClientIp || missing != MissingKeyAction::ClientIp
+}
+
+impl InferenceConfig {
+    /// Check `keys` and `unknown-key`, whatever format the configuration was
+    /// read from. Returns every problem found, each naming the key.
+    ///
+    /// - every key has a usable name (unique on the route), a well-formed
+    ///   hash (unique on the route) and exactly one credential source;
+    /// - a key's own `rate-limit` or `budget` sets no `key` or `missing-key`
+    ///   (the key is the tenant);
+    /// - with keys, the route's own `rate-limit` and `budget` set no `key` or
+    ///   `missing-key` either: both would name the tenant;
+    /// - `unknown-key` is only set with `keys`.
+    pub fn validate_keys(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.keys.is_empty() {
+            if self.unknown_key != UnknownKeyAction::default() {
+                errors.push(format!(
+                    "inference 'unknown-key \"{}\"' has no effect without 'keys'",
+                    self.unknown_key.as_str()
+                ));
+            }
+            return errors;
+        }
+        let route_limits = [
+            (
+                "rate-limit",
+                self.rate_limit.as_ref().map(|r| (&r.key, r.missing_key)),
+            ),
+            (
+                "budget",
+                self.budget.as_ref().map(|b| (&b.key, b.missing_key)),
+            ),
+        ];
+        for (block, limit_key) in route_limits {
+            if limit_key.is_some_and(|(key, missing)| names_a_tenant(key, missing)) {
+                errors.push(format!(
+                    "inference {block} sets 'key' or 'missing-key', but the route has 'keys': \
+                     a request with a virtual key is counted against the key's name, so the \
+                     tenant would be named twice. Remove 'key' and 'missing-key' from the \
+                     {block} block"
+                ));
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut hashes: HashMap<[u8; 32], &str> = HashMap::new();
+        for key in &self.keys {
+            let name = key.name.as_str();
+            let place = format!("inference key '{name}'");
+            if name.is_empty() {
+                errors.push("inference key has an empty name".to_string());
+            } else if name.len() > MAX_INFERENCE_KEY_NAME_LEN
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            {
+                errors.push(format!(
+                    "{place}: a key name is at most {MAX_INFERENCE_KEY_NAME_LEN} characters of \
+                     letters, digits, '-', '_', '.' and ':'"
+                ));
+            }
+            if !names.insert(name) {
+                errors.push(format!("{place} is listed twice"));
+            }
+            match parse_inference_key_hash(&key.hash) {
+                Ok(digest) => {
+                    if let Some(first) = hashes.insert(digest, name) {
+                        errors.push(format!(
+                            "{place} has the same hash as key '{first}': one key cannot belong \
+                             to two tenants"
+                        ));
+                    }
+                }
+                Err(e) => errors.push(format!("{place}: {e}")),
+            }
+            let credential = &key.credential;
+            match (&credential.bearer_env, &credential.bearer_file) {
+                (Some(_), Some(_)) | (None, None) => errors.push(format!(
+                    "{place}: credential takes exactly one of bearer-env and bearer-file"
+                )),
+                (Some(var), None) => {
+                    if let Err(e) = crate::agentic::check_env_name("credential bearer-env", var) {
+                        errors.push(format!("{place}: {e}"));
+                    }
+                }
+                (None, Some(path)) => {
+                    if path.as_os_str().is_empty() {
+                        errors.push(format!("{place}: credential bearer-file names no file"));
+                    }
+                }
+            }
+            if let Some(header) = &credential.header {
+                if !is_header_name(header) {
+                    errors.push(format!(
+                        "{place}: credential header '{header}' is not a valid header name"
+                    ));
+                }
+            }
+            if key.models.iter().any(|m| m.trim().is_empty()) {
+                errors.push(format!("{place}: models lists an empty name"));
+            }
+            let key_limits = [
+                (
+                    "rate-limit",
+                    key.rate_limit.as_ref().map(|r| (&r.key, r.missing_key)),
+                ),
+                (
+                    "budget",
+                    key.budget.as_ref().map(|b| (&b.key, b.missing_key)),
+                ),
+            ];
+            for (block, limit_key) in key_limits {
+                if limit_key.is_some_and(|(key, missing)| names_a_tenant(key, missing)) {
+                    errors.push(format!(
+                        "{place}: its {block} cannot set 'key' or 'missing-key': it is counted \
+                         against the key's name"
+                    ));
+                }
+            }
+        }
+        errors
+    }
 }
 
 /// Inference provider type (determines token counting strategy)
