@@ -41,15 +41,25 @@ fn http1_backend(listener: TcpListener) {
 
 /// One request over HTTP/1.x on `port`; the status code of the answer.
 fn http1_get(port: u16, version: &str, target: &str) -> Option<u16> {
+    http1_get_with_headers(port, version, target, &[])
+}
+
+/// As `http1_get`, with `headers` added to the request.
+fn http1_get_with_headers(
+    port: u16,
+    version: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+) -> Option<u16> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(
-        stream,
-        "GET {target} {version}\r\nHost: a.example\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    write!(stream, "GET {target} {version}\r\nHost: a.example\r\n").unwrap();
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
+    }
+    write!(stream, "Connection: close\r\n\r\n").unwrap();
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     response.split_whitespace().nth(1)?.parse().ok()
@@ -302,5 +312,54 @@ fn combined_access_log_leaves_out_the_query_when_the_field_is_off() {
     assert!(
         !lines.iter().any(|line| line.contains("a.example")),
         "the query string was logged with `query #false`: {lines:?}"
+    );
+}
+
+#[test]
+fn combined_access_log_escapes_quotes_and_backslashes_of_the_request() {
+    let proxy = run_proxy("combined");
+    assert_eq!(
+        http1_get_with_headers(
+            proxy.http,
+            "HTTP/1.1",
+            "/a\"b\\c?q=\\1",
+            &[
+                ("User-Agent", "ua/1.0 (a \"b\"\tc)"),
+                ("Referer", "https://a.example/\"x\"\\"),
+            ],
+        ),
+        Some(200)
+    );
+
+    let lines = access_log_lines(&proxy.access_log, 1);
+    let line = lines
+        .iter()
+        .find(|line| line.contains("\"GET /a"))
+        .unwrap_or_else(|| panic!("no line for /a: {lines:?}"));
+    // Three quoted columns, six quotes: none of the values closes its column.
+    assert_eq!(line.matches('"').count(), 6, "{line}");
+    assert!(
+        line.contains("\"GET /a\\x22b\\x5Cc?q=\\x5C1 HTTP/1.1\" 200 "),
+        "{line}"
+    );
+    assert!(
+        line.contains(" \"https://a.example/\\x22x\\x22\\x5C\" \"ua/1.0 (a \\x22b\\x22\\x09c)\" "),
+        "{line}"
+    );
+}
+
+#[test]
+fn combined_access_log_escapes_non_ascii_bytes_of_the_path() {
+    let proxy = run_proxy("combined");
+    assert_eq!(
+        http1_get(proxy.http, "HTTP/1.1", "/caf\u{e9}?q=1"),
+        Some(200)
+    );
+
+    let lines = access_log_lines(&proxy.access_log, 1);
+    assert_eq!(
+        request_line(&lines, "/caf"),
+        "GET /caf\\xC3\\xA9?q=1 HTTP/1.1",
+        "{lines:?}"
     );
 }
