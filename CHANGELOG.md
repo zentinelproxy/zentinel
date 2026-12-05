@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_6](#26126---2026-12-05) | 0.6.73 | 2026-12-05 | **Virtual keys on inference routes**: Zentinel-issued keys mapped to a tenant, a provider credential, a model allowlist and its own limits; bundle pins ZentinelSec 0.7.0 (**read its upgrade notes**: body directives in rule files now take effect) |
 | [26.12_5](#26125---2026-12-04) | 0.6.72 | 2026-12-04 | Frames an agent allowed before its WebSocket close are forwarded; an agent's close is sent in a frame clients accept; bundle pins ZentinelSec 0.6.4 |
 | [26.12_4](#26124---2026-12-03) | 0.6.71 | 2026-12-03 | **Security fix: requests with `Upgrade: websocket` on WebSocket routes no longer skip body inspection** |
 | [26.12_3](#26123---2026-12-03) | 0.6.70 | 2026-12-03 | **The bundle pins agents built on protocol 0.6.69**, with ModSecurity 0.4.5 and ZentinelSec 0.6.3 faster under load; routes with response body agents accept WebSocket upgrades |
@@ -112,6 +113,18 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_6] - 2026-12-05
+
+**Crate version:** 0.6.73
+
+### Upgrade notes
+- **ZentinelSec 0.7.0 applies body directives that 0.6.x ignored.** If its rule
+  files set `SecRequestBodyAccess Off`, request bodies are no longer inspected;
+  a `SecRequestBodyLimit` now applies, and without a
+  `SecRequestBodyLimitAction` a larger body is not inspected (the agent warns
+  at load). Check the rule files before upgrading, and see the agent's
+  "Upgrading to 0.7.0" notes.
+
 ### Added
 - **Virtual keys on inference routes** (#940). `inference { keys { key
   "<name>" hash="sha256:<hex>" { credential { bearer-env "VAR" } } } }` issues
@@ -142,10 +155,10 @@ for details.
   `SecRequestBodyAccess Off` turns body inspection off, and
   `SecRequestBodyLimit` applies (set `SecRequestBodyLimitAction` with it; the
   agent warns at load when it is missing). `block-oversized-body` also covers
-  that limit. See the agent's "Upgrading to 0.7.0" notes.
-- **The bundle pins ZentinelSec 0.6.5**, which adds `block-oversized-body`: a
-  body larger than the agent's `max-body-size` can be refused with 413 instead
-  of passed on uninspected. Off by default.
+  that limit. 0.7.0 also includes `block-oversized-body` (from 0.6.5): a body
+  larger than the agent's `max-body-size` can be refused with 413 instead of
+  passed on uninspected; off by default. See the agent's "Upgrading to 0.7.0"
+  notes. (#938, #939)
 
 ## [26.12_5] - 2026-12-04
 
