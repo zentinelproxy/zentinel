@@ -2070,11 +2070,25 @@ impl ProxyHttp for ZentinelProxy {
             }
         }
 
+        // The virtual key of an inference route with `keys`: a request
+        // without one of them is refused here, before its body is read or
+        // any upstream is contacted, and the client's credential of one
+        // with a known key is removed.
+        if self.check_inference_key(session, ctx).await? {
+            return Ok(true);
+        }
+
         // The body of an inference route whose token limits, budget, cost
-        // attribution or model routing need it is read here, once the checks
-        // that can refuse a request without reading one are done, and before
-        // an upstream is chosen.
+        // attribution, model routing or key model allowlist need it is read
+        // here, once the checks that can refuse a request without reading
+        // one are done, and before an upstream is chosen.
         self.read_inference_request_body(session, ctx).await?;
+
+        // The models a virtual key may request, on the model the request
+        // names.
+        if self.check_inference_key_model(session, ctx).await? {
+            return Ok(true);
+        }
 
         // Token rate limit and budget of an inference route, on the estimate
         // of that body.
@@ -3304,6 +3318,10 @@ impl ProxyHttp for ZentinelProxy {
             .apply_mcp_upstream_credential(upstream_request, ctx)
             .await?;
 
+        // The provider credential of the request's virtual key, in place of
+        // the client's.
+        let key_credential_header = self.apply_inference_key_credential(upstream_request, ctx)?;
+
         // === Traffic Mirroring / Shadowing ===
         // Check if this route has shadow configuration
         if let Some(ref route_config) = ctx.route_config {
@@ -3341,6 +3359,10 @@ impl ProxyHttp for ZentinelProxy {
                     let mut shadow_headers = upstream_request.clone();
                     if credential_sent {
                         shadow_headers.remove_header(crate::agentic::credentials::HEADER);
+                    }
+                    // Nor is a virtual key's provider credential.
+                    if let Some(header) = &key_credential_header {
+                        shadow_headers.remove_header(header);
                     }
 
                     // Create request context for shadow (simplified from proxy context)
@@ -5316,6 +5338,16 @@ impl ProxyHttp for ZentinelProxy {
                                 ctx.inference_request_cost = Some(cost_result.total_cost);
                                 if let Some(metrics) = crate::inference::get_inference_metrics() {
                                     metrics.record_cost(route_id, &cost_result, &ctx.scope());
+                                    // The cost of a virtual key's request, by
+                                    // the key's name.
+                                    if let Some(key) = ctx.inference_virtual_key.as_ref() {
+                                        metrics.record_key_cost(
+                                            route_id,
+                                            key.name(),
+                                            &cost_result,
+                                            &ctx.scope(),
+                                        );
+                                    }
                                 }
 
                                 trace!(
@@ -5473,6 +5505,24 @@ fn rate_limit_refusal<'a>(
         default_content_type: "text/plain; charset=utf-8",
         headers,
         ..handlers::ProxyError::text(status, body)
+    }
+}
+
+/// A refusal of an inference request with a short JSON body, in the shape
+/// OpenAI-style clients read: `{"error":{"type":..,"message":..}}`.
+fn json_refusal(
+    status: u16,
+    kind: &'static str,
+    message: &'static str,
+    headers: Vec<(&'static str, String)>,
+) -> handlers::ProxyError<'static> {
+    let body = serde_json::json!({ "error": { "type": kind, "message": message } }).to_string();
+    handlers::ProxyError {
+        status,
+        message: Some(message),
+        default_body: Bytes::from(body),
+        default_content_type: "application/json",
+        headers,
     }
 }
 
@@ -8691,7 +8741,18 @@ impl ZentinelProxy {
                 route_balances_by_tokens(&config, route_config)
             })
             .map(|i| i.provider);
-        if !counts_tokens && !routes_by_body && !maps_models && queue_provider.is_none() {
+        // A virtual key with a model allowlist is checked on the body's
+        // `model` as well as on a model header.
+        let checks_key_model = ctx
+            .inference_virtual_key
+            .as_ref()
+            .is_some_and(|key| key.restricts_models());
+        if !counts_tokens
+            && !routes_by_body
+            && !maps_models
+            && !checks_key_model
+            && queue_provider.is_none()
+        {
             return Ok(());
         }
         // A body with a `Content-Encoding` is not decompressed here, so its
@@ -8728,6 +8789,212 @@ impl ZentinelProxy {
         );
         ctx.validated_request_body = Some(body);
         Ok(())
+    }
+
+    /// The virtual key of a request on an inference route with `keys`
+    /// (#940).
+    ///
+    /// The key the client presents (`Authorization: Bearer`, else
+    /// `x-api-key`, else `api-key`) is hashed and looked up among the
+    /// route's keys. A known key is kept on the context, as the tenant and
+    /// the provider credential to send upstream, and every client credential
+    /// header is removed from the request, so nothing after this (agents,
+    /// the upstream) sees the client's key. A request without a known key
+    /// is refused with `401` under `unknown-key "reject"`, and forwarded
+    /// unchanged under `unknown-key "pass"`.
+    ///
+    /// A route whose keys are not loaded (only between a reload storing a
+    /// route and its keys being loaded) is refused with `503`.
+    ///
+    /// Returns `Ok(true)` when the response has been written and the request
+    /// must not be forwarded.
+    async fn check_inference_key(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        let Some(route_config) = ctx.route_config.clone() else {
+            return Ok(false);
+        };
+        let Some(inference) = route_config
+            .inference
+            .as_ref()
+            .filter(|inference| !inference.keys.is_empty())
+        else {
+            return Ok(false);
+        };
+        if route_config.service_type != zentinel_config::ServiceType::Inference {
+            return Ok(false);
+        }
+        let route_id = ctx.route_id.clone().unwrap_or_default();
+        let Some(keys) = self.mcp_credentials.inference_keys(&route_id) else {
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                "Inference route has keys configured but none loaded; refusing"
+            );
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(503),
+                "Inference keys are not loaded",
+            ));
+        };
+        let presented = crate::inference::presented_key(&session.req_header().headers);
+        let found = presented.and_then(|key| keys.lookup(key));
+        let presented = presented.is_some();
+        if let Some(key) = found {
+            let req_header = session.req_header_mut();
+            for name in crate::inference::CLIENT_CREDENTIAL_HEADERS {
+                req_header.remove_header(name);
+            }
+            // The response belongs to the key's tenant: the response cache
+            // treats it as an answer to an authenticated request, whichever
+            // header the key came in.
+            ctx.client_authorization = crate::cache_policy::RequestAuthorization::Present;
+            trace!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                key = %key.name(),
+                "Inference request with a virtual key"
+            );
+            ctx.inference_virtual_key = Some(key);
+            return Ok(false);
+        }
+        if inference.unknown_key == zentinel_config::UnknownKeyAction::Pass {
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                presented,
+                "Inference request without a known virtual key passed on (unknown-key \"pass\")"
+            );
+            return Ok(false);
+        }
+        warn!(
+            correlation_id = %ctx.trace_id,
+            route_id = %route_id,
+            client_ip = %ctx.client_ip,
+            presented,
+            "Inference request without a known virtual key"
+        );
+        self.metrics.record_blocked_request("inference_unknown_key");
+        let reason = if presented {
+            "Unknown inference key"
+        } else {
+            "No inference key presented"
+        };
+        let audit_entry = AuditLogEntry::new(
+            &ctx.trace_id,
+            AuditEventType::Blocked,
+            &ctx.method,
+            &ctx.path,
+            &ctx.client_ip,
+        )
+        .with_route_id(&route_id)
+        .with_status_code(401)
+        .with_reason(reason.to_string());
+        self.log_manager.log_audit(&audit_entry);
+        let refusal = json_refusal(
+            401,
+            "invalid_api_key",
+            "Missing or unknown API key",
+            vec![("WWW-Authenticate", "Bearer".to_string())],
+        );
+        self.write_proxy_error(session, ctx, refusal).await?;
+        Ok(true)
+    }
+
+    /// The models a virtual key may request (its `models`), checked before
+    /// any upstream is contacted.
+    ///
+    /// Every model the request names must be one of them: the one of an
+    /// `x-model` / `x-model-id` header (what model routing reads first) and
+    /// the body's `model` (what the provider reads). A request with a body
+    /// that names no model the proxy can read (no `model`, not JSON, or a
+    /// `Content-Encoding`) is refused too, as it cannot be checked; one
+    /// without a body or a model header (`GET /v1/models`) is not.
+    ///
+    /// Returns `Ok(true)` when the response (`403`) has been written and
+    /// the request must not be forwarded.
+    async fn check_inference_key_model(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<bool, Box<Error>> {
+        let Some(key) = ctx
+            .inference_virtual_key
+            .clone()
+            .filter(|key| key.restricts_models())
+        else {
+            return Ok(false);
+        };
+        let header_model = model_routing::extract_model_from_headers(&session.req_header().headers);
+        let body_model = ctx.inference_body_model.clone();
+        let has_body = ctx
+            .validated_request_body
+            .as_ref()
+            .is_some_and(|body| !body.is_empty());
+        let refused: Option<String> = match (&header_model, &body_model) {
+            (Some(model), _) if !key.allows_model(model) => Some(format!("model '{model}'")),
+            (_, Some(model)) if !key.allows_model(model) => Some(format!("model '{model}'")),
+            (_, None) if has_body => Some("a body that names no readable model".to_string()),
+            _ => None,
+        };
+        let Some(refused) = refused else {
+            return Ok(false);
+        };
+        let route_id = ctx.route_id.clone().unwrap_or_default();
+        warn!(
+            correlation_id = %ctx.trace_id,
+            route_id = %route_id,
+            key = %key.name(),
+            refused = %log_prefix(&refused),
+            "Inference request for a model its virtual key does not allow"
+        );
+        self.metrics
+            .record_blocked_request("inference_model_not_allowed");
+        let audit_entry = AuditLogEntry::new(
+            &ctx.trace_id,
+            AuditEventType::Blocked,
+            &ctx.method,
+            &ctx.path,
+            &ctx.client_ip,
+        )
+        .with_route_id(&route_id)
+        .with_status_code(403)
+        .with_reason(format!(
+            "Inference key '{}' does not allow {}",
+            key.name(),
+            log_prefix(&refused)
+        ));
+        self.log_manager.log_audit(&audit_entry);
+        let refusal = json_refusal(
+            403,
+            "model_not_allowed",
+            "The model is not allowed for this API key",
+            Vec::new(),
+        );
+        self.write_proxy_error(session, ctx, refusal).await?;
+        Ok(true)
+    }
+
+    /// Set the provider credential of the request's virtual key, replacing
+    /// every client credential header, on each attempt (retries and
+    /// fallbacks send the same one). Last, so that it also replaces any
+    /// credential the route's header policy or filters set.
+    ///
+    /// Returns the header it was sent in, if any.
+    fn apply_inference_key_credential(
+        &self,
+        upstream_request: &mut pingora::http::RequestHeader,
+        ctx: &RequestContext,
+    ) -> Result<Option<http::HeaderName>> {
+        let Some(key) = ctx.inference_virtual_key.as_ref() else {
+            return Ok(None);
+        };
+        for name in crate::inference::CLIENT_CREDENTIAL_HEADERS {
+            upstream_request.remove_header(name);
+        }
+        upstream_request.insert_header(key.header().clone(), key.value().clone())?;
+        Ok(Some(key.header().clone()))
     }
 
     /// Refuse a request without the header its route's token rate limit or
@@ -8795,23 +9062,25 @@ impl ZentinelProxy {
                     // per-client limit) or, with `key "header:<name>"`, a hash
                     // of that header's value. The same keys record the actual
                     // usage once the response is in.
+                    // A request with a virtual key is counted against the
+                    // key's name.
                     let client_key = self.rate_limit_manager.client_key(&ctx.client_ip);
-                    let keys =
-                        match self
-                            .inference_rate_limit_manager
-                            .keys(route_id, &client_key, headers)
-                        {
-                            Some(Ok(keys)) => keys,
-                            Some(Err(missing)) => {
-                                let route_id = route_id.to_string();
-                                self.refuse_missing_inference_key(
-                                    session, ctx, &route_id, &missing,
-                                )
+                    let virtual_key = ctx.inference_virtual_key.as_ref().map(|key| key.name());
+                    let keys = match self.inference_rate_limit_manager.keys(
+                        route_id,
+                        &client_key,
+                        headers,
+                        virtual_key,
+                    ) {
+                        Some(Ok(keys)) => keys,
+                        Some(Err(missing)) => {
+                            let route_id = route_id.to_string();
+                            self.refuse_missing_inference_key(session, ctx, &route_id, &missing)
                                 .await?;
-                                return Ok(true);
-                            }
-                            None => return Ok(false),
-                        };
+                            return Ok(true);
+                        }
+                        None => return Ok(false),
+                    };
                     let rate_limit_key: &str = &keys.rate_limit;
                     let budget_key: &str = &keys.budget;
 

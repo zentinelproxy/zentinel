@@ -5,20 +5,39 @@
 
 use dashmap::DashMap;
 use http::HeaderMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
 use zentinel_common::budget::{
     BudgetAlert, BudgetCheckResult, CostResult, InferenceLimitKey, MissingKeyAction,
 };
-use zentinel_config::{InferenceConfig, InferenceProvider, TokenEstimation};
+use zentinel_config::{InferenceConfig, InferenceKey, InferenceProvider, TokenEstimation};
 
 use super::budget::TokenBudgetTracker;
 use super::cost::CostCalculator;
 use super::providers::create_provider;
 use super::rate_limit::{TokenRateLimitResult, TokenRateLimiter};
 use super::tokens::{TokenCounter, TokenEstimate, TokenSource};
+use super::virtual_keys::{tenant_key, TENANT_PREFIX};
+
+/// The token rate limit and budget a virtual key has of its own, in place of
+/// the route's.
+struct KeyLimits {
+    /// The key's own rate limiter, kept across a reload that leaves it as
+    /// it is, like the route's.
+    rate_limiter: Option<Arc<TokenRateLimiter>>,
+    /// The token counter of the key's own rate limit (its estimation
+    /// method), when it has one.
+    token_counter: Option<TokenCounter>,
+    /// The key's own budget tracker, kept like the rate limiter.
+    budget_tracker: Option<Arc<TokenBudgetTracker>>,
+}
+
+/// Whether a virtual key has a token rate limit or budget of its own.
+fn has_own_limits(key: &InferenceKey) -> bool {
+    key.rate_limit.is_some() || key.budget.is_some()
+}
 
 /// Per-route inference state with rate limiter, budget, and cost tracking.
 struct RouteInferenceState {
@@ -39,6 +58,9 @@ struct RouteInferenceState {
     rate_limit_key: (InferenceLimitKey, MissingKeyAction),
     /// What the budget counts a request against
     budget_key: (InferenceLimitKey, MissingKeyAction),
+    /// The limits of the virtual keys that have their own, by key name.
+    /// Built from the configuration only.
+    keys: HashMap<String, KeyLimits>,
 }
 
 impl RouteInferenceState {
@@ -56,6 +78,56 @@ impl RouteInferenceState {
                 == config.budget.as_ref()
             && self.cost_calculator.as_ref().map(CostCalculator::config)
                 == config.cost_attribution.as_ref()
+            && self.keys.len() == config.keys.iter().filter(|k| has_own_limits(k)).count()
+            && config.keys.iter().filter(|k| has_own_limits(k)).all(|key| {
+                self.keys.get(&key.name).is_some_and(|limits| {
+                    limits.rate_limiter.as_deref().map(TokenRateLimiter::config)
+                        == key.rate_limit.as_ref()
+                        && limits
+                            .budget_tracker
+                            .as_deref()
+                            .map(TokenBudgetTracker::config)
+                            == key.budget.as_ref()
+                })
+            })
+    }
+
+    /// The limits of the tenant `key`, when it is a virtual key with limits
+    /// of its own.
+    fn key_limits(&self, key: &str) -> Option<&KeyLimits> {
+        self.keys.get(key.strip_prefix(TENANT_PREFIX)?)
+    }
+
+    /// The rate limiter `key` is counted by: its virtual key's own, else the
+    /// route's.
+    fn rate_limiter_for(&self, key: &str) -> Option<&Arc<TokenRateLimiter>> {
+        match self.key_limits(key) {
+            Some(limits) if limits.rate_limiter.is_some() => limits.rate_limiter.as_ref(),
+            _ => self.rate_limiter.as_ref(),
+        }
+    }
+
+    /// The token counter that estimates the requests of `key`.
+    fn token_counter_for(&self, key: &str) -> &TokenCounter {
+        self.key_limits(key)
+            .and_then(|limits| limits.token_counter.as_ref())
+            .unwrap_or(&self.token_counter)
+    }
+
+    /// The budget tracker `key` is counted by: its virtual key's own, else
+    /// the route's.
+    fn budget_tracker_for(&self, key: &str) -> Option<&Arc<TokenBudgetTracker>> {
+        match self.key_limits(key) {
+            Some(limits) if limits.budget_tracker.is_some() => limits.budget_tracker.as_ref(),
+            _ => self.budget_tracker.as_ref(),
+        }
+    }
+
+    /// Every rate limiter: the route's and the keys' own.
+    fn rate_limiters(&self) -> impl Iterator<Item = &Arc<TokenRateLimiter>> {
+        self.rate_limiter
+            .iter()
+            .chain(self.keys.values().filter_map(|k| k.rate_limiter.as_ref()))
     }
 }
 
@@ -265,6 +337,7 @@ impl InferenceRateLimitManager {
         if config.rate_limit.is_none()
             && config.budget.is_none()
             && config.cost_attribution.is_none()
+            && !config.keys.iter().any(has_own_limits)
         {
             return self.unregister(route_id);
         }
@@ -353,6 +426,62 @@ impl InferenceRateLimitManager {
             .as_ref()
             .map(|budget| (budget.key.clone(), budget.missing_key))
             .unwrap_or_default();
+        // The limits of the virtual keys that have their own, each kept
+        // across a reload that leaves it as it is.
+        let previous_key = |name: &str| {
+            previous
+                .as_ref()
+                .and_then(|previous| previous.keys.get(name))
+        };
+        let keys = config
+            .keys
+            .iter()
+            .filter(|key| has_own_limits(key))
+            .map(|key| {
+                let kept = previous_key(&key.name);
+                let rate_limiter = key.rate_limit.as_ref().map(|rl| {
+                    kept.and_then(|k| k.rate_limiter.as_ref())
+                        .filter(|limiter| limiter.config() == rl)
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| {
+                            info!(
+                                route_id = route_id,
+                                key = %key.name,
+                                tokens_per_minute = rl.tokens_per_minute,
+                                "Registered inference rate limiter of a virtual key"
+                            );
+                            Arc::new(TokenRateLimiter::new(rl.clone()))
+                        })
+                });
+                let budget_tracker = key.budget.as_ref().map(|budget| {
+                    kept.and_then(|k| k.budget_tracker.as_ref())
+                        .filter(|tracker| tracker.config() == budget)
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| {
+                            info!(
+                                route_id = route_id,
+                                key = %key.name,
+                                period = ?budget.period,
+                                limit = budget.limit,
+                                "Registered token budget tracker of a virtual key"
+                            );
+                            Arc::new(TokenBudgetTracker::new(budget.clone(), route_id))
+                        })
+                });
+                let token_counter = key.rate_limit.as_ref().map(|rl| {
+                    TokenCounter::new(create_provider(&config.provider), rl.estimation_method)
+                });
+                (
+                    key.name.clone(),
+                    KeyLimits {
+                        rate_limiter,
+                        token_counter,
+                        budget_tracker,
+                    },
+                )
+            })
+            .collect();
+
         let state = RouteInferenceState {
             provider: config.provider,
             rate_limiter,
@@ -361,6 +490,7 @@ impl InferenceRateLimitManager {
             token_counter,
             rate_limit_key,
             budget_key,
+            keys,
         };
 
         self.routes.insert(route_id.to_string(), Arc::new(state));
@@ -386,11 +516,14 @@ impl InferenceRateLimitManager {
         self.routes.contains_key(route_id)
     }
 
-    /// Check if a route has budget tracking enabled.
+    /// Check if a route has budget tracking enabled: a budget of its own, or
+    /// one of its virtual keys'.
     pub fn has_budget(&self, route_id: &str) -> bool {
         self.routes
             .get(route_id)
-            .map(|s| s.budget_tracker.is_some())
+            .map(|s| {
+                s.budget_tracker.is_some() || s.keys.values().any(|k| k.budget_tracker.is_some())
+            })
             .unwrap_or(false)
     }
 
@@ -411,6 +544,9 @@ impl InferenceRateLimitManager {
     /// and budget, from its client key (the client address, an IPv6 client
     /// by its network) and its headers.
     ///
+    /// A request that presented a virtual key (`virtual_key`, its name) is
+    /// counted against the key's name by both: the key is the tenant.
+    ///
     /// Returns `Err` for a request without the header a block is keyed by
     /// under `missing-key "reject"` (the rate limit is looked at first), and
     /// `None` for a route that is not registered.
@@ -419,8 +555,16 @@ impl InferenceRateLimitManager {
         route_id: &str,
         client_key: &str,
         headers: &HeaderMap,
+        virtual_key: Option<&str>,
     ) -> Option<Result<InferenceKeys, MissingInferenceKey>> {
         let state = self.routes.get(route_id)?;
+        if let Some(name) = virtual_key {
+            let tenant = tenant_key(name);
+            return Some(Ok(InferenceKeys {
+                rate_limit: tenant.clone(),
+                budget: tenant,
+            }));
+        }
         let keys = || -> Result<InferenceKeys, MissingInferenceKey> {
             let rate_limit = match state.rate_limiter {
                 Some(_) => limit_key("rate-limit", &state.rate_limit_key, client_key, headers)?,
@@ -448,7 +592,7 @@ impl InferenceRateLimitManager {
         let state = self.routes.get(route_id)?;
 
         // Estimate tokens for the request
-        let estimate = state.token_counter.estimate_request(headers, body);
+        let estimate = state.token_counter_for(key).estimate_request(headers, body);
 
         trace!(
             route_id = route_id,
@@ -459,7 +603,7 @@ impl InferenceRateLimitManager {
         );
 
         // Check rate limit if configured
-        let rate_limit_result = if let Some(ref rate_limiter) = state.rate_limiter {
+        let rate_limit_result = if let Some(rate_limiter) = state.rate_limiter_for(key) {
             rate_limiter.check(key, estimate.tokens)
         } else {
             TokenRateLimitResult::Allowed
@@ -482,7 +626,7 @@ impl InferenceRateLimitManager {
         estimated_tokens: u64,
     ) -> Option<BudgetCheckResult> {
         let state = self.routes.get(route_id)?;
-        let budget_tracker = state.budget_tracker.as_ref()?;
+        let budget_tracker = state.budget_tracker_for(tenant)?;
 
         Some(budget_tracker.check(tenant, estimated_tokens))
     }
@@ -497,7 +641,7 @@ impl InferenceRateLimitManager {
         actual_tokens: u64,
     ) -> Vec<BudgetAlert> {
         if let Some(state) = self.routes.get(route_id) {
-            if let Some(ref budget_tracker) = state.budget_tracker {
+            if let Some(budget_tracker) = state.budget_tracker_for(tenant) {
                 return budget_tracker.record(tenant, actual_tokens);
             }
         }
@@ -511,7 +655,7 @@ impl InferenceRateLimitManager {
         tenant: &str,
     ) -> Option<zentinel_common::budget::TenantBudgetStatus> {
         let state = self.routes.get(route_id)?;
-        let budget_tracker = state.budget_tracker.as_ref()?;
+        let budget_tracker = state.budget_tracker_for(tenant)?;
         Some(budget_tracker.status(tenant))
     }
 
@@ -563,7 +707,7 @@ impl InferenceRateLimitManager {
         // Only record if we got actual tokens
         if actual.tokens > 0 && actual.source != TokenSource::Estimated {
             // Update rate limiter if configured
-            if let Some(ref rate_limiter) = state.rate_limiter {
+            if let Some(rate_limiter) = state.rate_limiter_for(key) {
                 rate_limiter.record_actual(key, actual.tokens, estimated_tokens);
             }
 
@@ -622,7 +766,12 @@ impl InferenceRateLimitManager {
         let removed: usize = self
             .routes
             .iter()
-            .filter_map(|state| state.rate_limiter.as_ref().map(|l| l.remove_idle()))
+            .map(|state| {
+                state
+                    .rate_limiters()
+                    .map(|l| l.remove_idle())
+                    .sum::<usize>()
+            })
             .sum();
         trace!(removed, "Inference rate limit cleanup");
         removed
@@ -697,6 +846,8 @@ mod tests {
             routing: None,
             model_routing: None,
             guardrails: None,
+            keys: Vec::new(),
+            unknown_key: Default::default(),
         }
     }
 
@@ -767,6 +918,8 @@ mod tests {
             routing: None,
             model_routing: None,
             guardrails: None,
+            keys: Vec::new(),
+            unknown_key: Default::default(),
         };
         manager.register_route("no-limit-route", &config);
 
@@ -798,6 +951,8 @@ mod tests {
             routing: None,
             model_routing: None,
             guardrails: None,
+            keys: Vec::new(),
+            unknown_key: Default::default(),
         };
         manager.register_route("budget-route", &config);
 
@@ -837,13 +992,13 @@ mod tests {
         let manager = InferenceRateLimitManager::new();
         manager.register_route("r", &test_inference_config());
         let keys = manager
-            .keys("r", "10.0.0.1", &headers(&[("x-api-key", "secret")]))
+            .keys("r", "10.0.0.1", &headers(&[("x-api-key", "secret")]), None)
             .unwrap()
             .unwrap();
         assert_eq!(keys.rate_limit, "10.0.0.1");
         assert_eq!(keys.budget, "10.0.0.1");
         assert!(manager
-            .keys("other", "10.0.0.1", &HeaderMap::new())
+            .keys("other", "10.0.0.1", &HeaderMap::new(), None)
             .is_none());
     }
 
@@ -855,6 +1010,7 @@ mod tests {
                 "keyed",
                 "10.0.0.1",
                 &headers(&[("x-api-key", "sk-secret-1"), ("x-org-id", "acme")]),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -869,6 +1025,7 @@ mod tests {
                 "keyed",
                 "10.0.0.2",
                 &headers(&[("x-api-key", "sk-secret-1")]),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -878,6 +1035,7 @@ mod tests {
                 "keyed",
                 "10.0.0.1",
                 &headers(&[("x-api-key", "sk-secret-2")]),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -892,12 +1050,13 @@ mod tests {
                 "keyed",
                 "10.0.0.1",
                 &headers(&[("x-api-key", "first"), ("x-api-key", "second")]),
+                None,
             )
             .unwrap()
             .unwrap();
         assert_eq!(keys.rate_limit, hashed_key(b"first"));
         let keys = manager
-            .keys("keyed", "10.0.0.1", &headers(&[("x-api-key", "")]))
+            .keys("keyed", "10.0.0.1", &headers(&[("x-api-key", "")]), None)
             .unwrap()
             .unwrap();
         assert_eq!(keys.rate_limit, "10.0.0.1");
@@ -909,7 +1068,7 @@ mod tests {
     fn a_missing_key_is_refused_with_reject() {
         let manager = keyed_manager(MissingKeyAction::Reject);
         let refused = manager
-            .keys("keyed", "10.0.0.1", &headers(&[("x-org-id", "acme")]))
+            .keys("keyed", "10.0.0.1", &headers(&[("x-org-id", "acme")]), None)
             .unwrap()
             .unwrap_err();
         assert_eq!(
@@ -924,6 +1083,7 @@ mod tests {
                 "keyed",
                 "10.0.0.1",
                 &headers(&[("x-api-key", "k"), ("x-org-id", " ")]),
+                None,
             )
             .unwrap()
             .unwrap_err();
@@ -987,6 +1147,8 @@ mod tests {
             routing: None,
             model_routing: None,
             guardrails: None,
+            keys: Vec::new(),
+            unknown_key: Default::default(),
         }
     }
 
@@ -1160,5 +1322,130 @@ mod tests {
             manager.budget_status("r", "tenant").map(|s| s.tokens_used),
             Some(0)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Virtual keys
+    // -----------------------------------------------------------------------
+
+    /// A virtual key named `name`, with its own `rate-limit` and `budget`.
+    fn virtual_key(
+        name: &str,
+        rate_limit: Option<TokenRateLimit>,
+        budget: Option<zentinel_common::budget::TokenBudgetConfig>,
+    ) -> InferenceKey {
+        InferenceKey {
+            name: name.to_string(),
+            hash: format!("sha256:{}", "0".repeat(64)),
+            credential: zentinel_config::InferenceKeyCredential {
+                bearer_env: Some("UNUSED".to_string()),
+                bearer_file: None,
+                header: None,
+            },
+            models: Vec::new(),
+            rate_limit,
+            budget,
+        }
+    }
+
+    /// The tenant of a request with a virtual key is the key, whatever its
+    /// address or headers.
+    #[test]
+    fn a_virtual_key_is_the_tenant_of_both_blocks() {
+        let manager = InferenceRateLimitManager::new();
+        manager.register_route(
+            "r",
+            &inference(Some(rate_limit(600)), Some(budget(500)), None),
+        );
+        let keys = manager
+            .keys(
+                "r",
+                "10.0.0.1",
+                &headers(&[("x-api-key", "x")]),
+                Some("team-a"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(keys.rate_limit, "vkey:team-a");
+        assert_eq!(keys.budget, "vkey:team-a");
+    }
+
+    /// Keys without limits of their own are counted by the route's, apart
+    /// from each other; a key with its own is counted by that instead.
+    #[test]
+    fn keys_are_counted_apart_and_a_keys_own_limit_replaces_the_routes() {
+        let mut config = inference(Some(rate_limit(100)), Some(budget(500)), None);
+        let own_limit = TokenRateLimit {
+            burst_tokens: 1000,
+            ..rate_limit(1000)
+        };
+        config.keys = vec![
+            virtual_key("a", None, None),
+            virtual_key("b", None, None),
+            virtual_key("own", Some(own_limit), Some(budget(50))),
+        ];
+        let manager = InferenceRateLimitManager::new();
+        manager.register_route("r", &config);
+        let body = format!(r#"{{"messages":[{{"content":"{}"}}]}}"#, "a".repeat(371));
+        let allowed = |key: &str| {
+            manager
+                .check("r", key, &HeaderMap::new(), body.as_bytes())
+                .unwrap()
+                .is_allowed()
+        };
+        // The route's bucket holds one request of 100 tokens per key.
+        assert!(allowed("vkey:a"));
+        assert!(!allowed("vkey:a"));
+        assert!(allowed("vkey:b"));
+        // The key's own bucket of 1000 holds many more.
+        for _ in 0..5 {
+            assert!(allowed("vkey:own"));
+        }
+        // Its own budget of 50 replaces the route's of 500.
+        manager.record_budget("r", "vkey:own", 60);
+        assert!(!manager
+            .check_budget("r", "vkey:own", 1)
+            .unwrap()
+            .is_allowed());
+        manager.record_budget("r", "vkey:a", 60);
+        assert!(manager.check_budget("r", "vkey:a", 1).unwrap().is_allowed());
+    }
+
+    /// A route whose only limits are its keys' own is registered, and a
+    /// reload that leaves a key's limit as it is keeps its bucket.
+    #[test]
+    fn a_keys_own_limit_registers_the_route_and_survives_an_unchanged_reload() {
+        let mut config = inference(None, None, None);
+        config.keys = vec![virtual_key("own", Some(rate_limit(100)), None)];
+        let manager = InferenceRateLimitManager::new();
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&config))]),
+            reconcile(1, 0, 0, 0)
+        );
+        let body = format!(r#"{{"messages":[{{"content":"{}"}}]}}"#, "a".repeat(371));
+        let allowed = |key: &str| {
+            manager
+                .check("r", key, &HeaderMap::new(), body.as_bytes())
+                .unwrap()
+                .is_allowed()
+        };
+        assert!(allowed("vkey:own"));
+        assert!(!allowed("vkey:own"));
+        // A request without a key has no limit on this route.
+        assert!(allowed("10.0.0.1"));
+        assert!(allowed("10.0.0.1"));
+
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&config))]),
+            reconcile(0, 0, 0, 1)
+        );
+        assert!(!allowed("vkey:own"), "the bucket was kept");
+
+        config.keys = vec![virtual_key("own", Some(rate_limit(200)), None)];
+        assert_eq!(
+            manager.add_listed(&[("r", Some(&config))]),
+            reconcile(0, 1, 0, 0)
+        );
+        assert!(allowed("vkey:own"), "a changed limit starts new");
     }
 }

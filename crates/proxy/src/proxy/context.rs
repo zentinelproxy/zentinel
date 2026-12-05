@@ -627,6 +627,10 @@ pub struct RequestContext {
     pub(crate) trace_context: Option<crate::otel::TraceContext>,
 
     // === Inference Rate Limiting ===
+    /// The virtual key the request presented, on an inference route with
+    /// `keys`: its tenant and the provider credential sent upstream in place
+    /// of the client's (see `check_inference_key`). Never the key itself.
+    pub(crate) inference_virtual_key: Option<std::sync::Arc<crate::inference::VirtualKey>>,
     /// Whether inference rate limiting is enabled for this route
     pub(crate) inference_rate_limit_enabled: bool,
     /// Estimated tokens for this request (used for rate limiting)
@@ -890,6 +894,7 @@ impl RequestContext {
             response_body_inspection_agents: Vec::new(),
             otel_span: None,
             trace_context: None,
+            inference_virtual_key: None,
             inference_rate_limit_enabled: false,
             inference_estimated_tokens: 0,
             inference_rate_limit_key: None,

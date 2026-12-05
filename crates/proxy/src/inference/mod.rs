@@ -53,6 +53,7 @@ mod rate_limit;
 mod streaming;
 mod tiktoken;
 mod tokens;
+mod virtual_keys;
 
 pub use budget::TokenBudgetTracker;
 pub use cost::CostCalculator;
@@ -72,6 +73,9 @@ pub use streaming::{
 };
 pub use tiktoken::{tiktoken_manager, TiktokenEncoding, TiktokenManager};
 pub use tokens::{usage_from_body, TokenCounter, TokenEstimate, TokenSource};
+pub use virtual_keys::{
+    presented_key, tenant_key, RouteKeys, VirtualKey, CLIENT_CREDENTIAL_HEADERS,
+};
 
 use zentinel_config::InferenceConfig;
 

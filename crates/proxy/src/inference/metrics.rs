@@ -60,6 +60,13 @@ pub struct InferenceMetrics {
     output_tokens_total: IntCounterVec,
     /// Request cost histogram (histogram)
     cost_per_request: HistogramVec,
+
+    // Virtual key metrics. The key label is a key name from the
+    // configuration, never a value a client sent.
+    /// Total cost by virtual key (counter)
+    key_cost_total: CounterVec,
+    /// Tokens by virtual key and direction (counter)
+    key_tokens_total: IntCounterVec,
 }
 
 impl InferenceMetrics {
@@ -134,6 +141,20 @@ impl InferenceMetrics {
         )
         .context("Failed to register inference_cost_per_request metric")?;
 
+        let key_cost_total = register_counter_vec!(
+            "zentinel_inference_key_cost_total",
+            "Total cost of inference requests per virtual key",
+            &["namespace", "service", "route", "key", "currency"]
+        )
+        .context("Failed to register inference_key_cost_total metric")?;
+
+        let key_tokens_total = register_int_counter_vec!(
+            "zentinel_inference_key_tokens_total",
+            "Tokens of inference requests per virtual key, by direction (input or output)",
+            &["namespace", "service", "route", "key", "direction"]
+        )
+        .context("Failed to register inference_key_tokens_total metric")?;
+
         Ok(Self {
             budget_limit,
             budget_used,
@@ -144,6 +165,8 @@ impl InferenceMetrics {
             input_tokens_total,
             output_tokens_total,
             cost_per_request,
+            key_cost_total,
+            key_tokens_total,
         })
     }
 
@@ -211,6 +234,20 @@ impl InferenceMetrics {
         self.budget_alerts
             .with_label_values(&[namespace, service, route, &alert.tenant, &threshold_str])
             .inc();
+    }
+
+    /// Record the cost of a request made with the virtual key named `key`.
+    pub fn record_key_cost(&self, route: &str, key: &str, cost: &CostResult, scope: &Scope) {
+        let (namespace, service) = Self::scope_labels(scope);
+        self.key_cost_total
+            .with_label_values(&[namespace, service, route, key, &cost.currency])
+            .inc_by(cost.total_cost);
+        self.key_tokens_total
+            .with_label_values(&[namespace, service, route, key, "input"])
+            .inc_by(cost.input_tokens);
+        self.key_tokens_total
+            .with_label_values(&[namespace, service, route, key, "output"])
+            .inc_by(cost.output_tokens);
     }
 
     /// Record a cost result.
