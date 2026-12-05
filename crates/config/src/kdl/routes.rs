@@ -1997,6 +1997,8 @@ pub(crate) const RECOGNIZED_INFERENCE_KEYS: &[&str] = &[
     "cost-attribution",
     "model-routing",
     "guardrails",
+    "keys",
+    "unknown-key",
 ];
 
 /// Every child node `parse_token_rate_limit` reads.
@@ -2502,6 +2504,24 @@ fn parse_inference_config(node: &kdl::KdlNode) -> Result<InferenceConfig> {
     // Parse guardrails block if present
     let guardrails = parse_guardrails_config_opt(node)?;
 
+    // Virtual keys
+    let keys = match node.children() {
+        Some(children) => match get_unique(children, "keys")? {
+            Some(keys_node) => parse_inference_keys(keys_node)?,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let unknown_key = match get_string_entry(node, "unknown-key")?.as_deref() {
+        None | Some("reject") => UnknownKeyAction::Reject,
+        Some("pass") => UnknownKeyAction::Pass,
+        Some(other) => {
+            return Err(anyhow::anyhow!(
+                "inference: unknown unknown-key '{other}'. Valid values: reject, pass"
+            ));
+        }
+    };
+
     Ok(InferenceConfig {
         provider,
         model_header,
@@ -2511,6 +2531,147 @@ fn parse_inference_config(node: &kdl::KdlNode) -> Result<InferenceConfig> {
         routing,
         model_routing,
         guardrails,
+        keys,
+        unknown_key,
+    })
+}
+
+/// Settings a `keys { key "<name>" { } }` entry takes.
+const INFERENCE_KEY_KEYS: &[&str] = &["credential", "models", "rate-limit", "budget"];
+
+/// Settings a key's `credential { }` block takes.
+const INFERENCE_KEY_CREDENTIAL_KEYS: &[&str] = &["bearer-env", "bearer-file", "header"];
+
+/// Parse the `keys` block of an inference block.
+///
+/// ```kdl
+/// keys {
+///     key "team-search" hash="sha256:<64 hex>" {
+///         credential { bearer-env "OPENAI_KEY_SEARCH" }  // or bearer-file "/path"
+///         models "gpt-4o-mini" "gpt-4o"                 // optional
+///         rate-limit { tokens-per-minute 50000 }         // optional
+///         budget { limit 5000000; period "monthly" }     // optional
+///     }
+/// }
+/// ```
+///
+/// Every value is checked by [`InferenceConfig::validate_keys`] when the
+/// configuration is validated, as for JSON and TOML; only the shape is
+/// checked here.
+fn parse_inference_keys(node: &kdl::KdlNode) -> Result<Vec<InferenceKey>> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "inference keys take a block of 'key' entries: keys {{ key \"<name>\" hash=... {{ }} }}"
+        ));
+    }
+    let mut keys = Vec::new();
+    let Some(children) = node.children() else {
+        return Ok(keys);
+    };
+    for child in children.nodes() {
+        if child.name().value() != "key" {
+            return Err(anyhow::anyhow!(
+                "Unknown setting '{}' in inference keys block. Valid settings: key",
+                child.name().value()
+            ));
+        }
+        keys.push(parse_inference_key(child)?);
+    }
+    Ok(keys)
+}
+
+/// Parse one `key "<name>" hash="sha256:..." { ... }` entry.
+fn parse_inference_key(node: &kdl::KdlNode) -> Result<InferenceKey> {
+    let name = string_arg_at(node, 0)?
+        .filter(|_| node.entries()[0].name().is_none())
+        .ok_or_else(|| {
+            anyhow::anyhow!("inference key needs a name: key \"<name>\" hash=\"sha256:...\" {{ }}")
+        })?;
+    for entry in node.entries().iter().skip(1) {
+        match entry.name().map(|n| n.value()) {
+            Some("hash") => {}
+            Some(other) => {
+                return Err(anyhow::anyhow!(
+                    "inference key '{name}': unknown property '{other}'. Valid properties: hash"
+                ))
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                    "inference key '{name}' takes one name; write hash=\"sha256:...\""
+                ))
+            }
+        }
+    }
+    let hash = property_string(node, "hash")?
+        .ok_or_else(|| anyhow::anyhow!("inference key '{name}' needs hash=\"sha256:<64 hex>\""))?;
+
+    let Some(children) = node.children() else {
+        return Err(anyhow::anyhow!(
+            "inference key '{name}' needs a credential {{ bearer-env \"VAR\" }} block"
+        ));
+    };
+    for child in children.nodes() {
+        let setting = child.name().value();
+        if !INFERENCE_KEY_KEYS.contains(&setting) {
+            return Err(anyhow::anyhow!(
+                "Unknown setting '{setting}' in inference key '{name}'. Valid settings: {}",
+                INFERENCE_KEY_KEYS.join(", ")
+            ));
+        }
+    }
+    let credential_node = get_unique(children, "credential")?.ok_or_else(|| {
+        anyhow::anyhow!("inference key '{name}' needs a credential {{ bearer-env \"VAR\" }} block")
+    })?;
+    let credential = parse_inference_key_credential(credential_node, &name)?;
+    let models = match get_unique(children, "models")? {
+        Some(models) => string_args(models)?,
+        None => Vec::new(),
+    };
+    let rate_limit = match get_unique(children, "rate-limit")? {
+        Some(rl) => Some(parse_token_rate_limit(rl)?),
+        None => None,
+    };
+    let budget = match get_unique(children, "budget")? {
+        Some(budget) => Some(parse_token_budget(budget)?),
+        None => None,
+    };
+    Ok(InferenceKey {
+        name,
+        hash,
+        credential,
+        models,
+        rate_limit,
+        budget,
+    })
+}
+
+/// Parse a key's `credential { bearer-env "VAR" }` block.
+fn parse_inference_key_credential(
+    node: &kdl::KdlNode,
+    name: &str,
+) -> Result<InferenceKeyCredential> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "inference key '{name}': credential takes a block of settings, not values on the \
+             same line: credential {{ bearer-env \"VAR\" }}"
+        ));
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let setting = child.name().value();
+            if !INFERENCE_KEY_CREDENTIAL_KEYS.contains(&setting) {
+                return Err(anyhow::anyhow!(
+                    "Unknown setting '{setting}' in the credential of inference key '{name}'. \
+                     Valid settings: {}",
+                    INFERENCE_KEY_CREDENTIAL_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(InferenceKeyCredential {
+        bearer_env: get_string_entry(node, "bearer-env")?,
+        bearer_file: get_string_entry(node, "bearer-file")?.map(PathBuf::from),
+        header: get_string_entry(node, "header")?,
     })
 }
 
@@ -5253,6 +5414,386 @@ mod tests {
                 config_with(r#"missing-key "allow""#, "").unwrap_err()
             );
             assert!(error.contains("unknown missing-key 'allow'"), "{error}");
+        }
+    }
+
+    /// Virtual keys of an inference route (#940): `keys` and `unknown-key`,
+    /// read from KDL, JSON and TOML, and checked when validated.
+    mod inference_keys {
+        use crate::{Config, UnknownKeyAction};
+        use std::path::PathBuf;
+
+        const HASH_A: &str =
+            "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+        const HASH_B: &str =
+            "sha256:fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9";
+
+        fn config_with(route_extra: &str, inference: &str) -> anyhow::Result<Config> {
+            Config::from_kdl(&format!(
+                r#"
+                system {{ worker-threads 2 }}
+                listeners {{
+                    listener "http" {{
+                        address "127.0.0.1:8080"
+                        protocol "http"
+                    }}
+                }}
+                upstreams {{
+                    upstream "backend" {{ target "127.0.0.1:9000" }}
+                    upstream "other" {{ target "127.0.0.1:9001" }}
+                }}
+                routes {{
+                    route "chat" {{
+                        matches {{ path-prefix "/chat" }}
+                        upstream "backend"
+                        {route_extra}
+                        inference {{
+                            provider "openai"
+                            {inference}
+                        }}
+                    }}
+                }}
+                "#
+            ))
+        }
+
+        fn two_keys() -> String {
+            format!(
+                r#"
+                keys {{
+                    key "team-search" hash="{HASH_A}" {{
+                        credential {{ bearer-env "OPENAI_KEY_SEARCH" }}
+                        models "gpt-4o-mini" "gpt-4o"
+                        rate-limit {{ tokens-per-minute 50000 }}
+                        budget {{ limit 5000000; period "monthly"; }}
+                    }}
+                    key "team-chat" hash="{HASH_B}" {{
+                        credential {{
+                            bearer-file "/run/secrets/openai"
+                            header "api-key"
+                        }}
+                    }}
+                }}
+                unknown-key "pass"
+                "#
+            )
+        }
+
+        /// The error of validating a configuration that parses.
+        fn validation_error(route_extra: &str, inference: &str) -> String {
+            config_with(route_extra, inference)
+                .expect("parses")
+                .validate()
+                .expect_err("is refused")
+                .to_string()
+        }
+
+        #[test]
+        fn keys_are_read_with_their_credential_models_and_limits() {
+            let config = config_with(r#"service-type "inference""#, &two_keys()).unwrap();
+            config.validate().expect("valid");
+            let inference = config.routes[0].inference.as_ref().unwrap();
+            assert_eq!(inference.unknown_key, UnknownKeyAction::Pass);
+            assert_eq!(inference.keys.len(), 2);
+            let search = &inference.keys[0];
+            assert_eq!(search.name, "team-search");
+            assert_eq!(search.hash, HASH_A);
+            assert_eq!(
+                search.credential.bearer_env.as_deref(),
+                Some("OPENAI_KEY_SEARCH")
+            );
+            assert_eq!(search.models, vec!["gpt-4o-mini", "gpt-4o"]);
+            assert_eq!(search.rate_limit.as_ref().unwrap().tokens_per_minute, 50000);
+            let budget = search.budget.as_ref().unwrap();
+            assert_eq!(budget.limit, 5_000_000);
+            assert_eq!(
+                budget.period,
+                zentinel_common::budget::BudgetPeriod::Monthly
+            );
+            let chat = &inference.keys[1];
+            assert_eq!(
+                chat.credential.bearer_file,
+                Some(PathBuf::from("/run/secrets/openai"))
+            );
+            assert_eq!(chat.credential.header.as_deref(), Some("api-key"));
+            assert!(chat.models.is_empty() && chat.rate_limit.is_none() && chat.budget.is_none());
+        }
+
+        #[test]
+        fn unknown_key_defaults_to_reject() {
+            let config = config_with(
+                r#"service-type "inference""#,
+                &format!(
+                    r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }} }}"#
+                ),
+            )
+            .unwrap();
+            config.validate().unwrap();
+            let inference = config.routes[0].inference.as_ref().unwrap();
+            assert_eq!(inference.unknown_key, UnknownKeyAction::Reject);
+        }
+
+        #[test]
+        fn the_shape_is_checked_when_parsed() {
+            for (inference, expected) in [
+                (
+                    format!(r#"keys {{ key "a" hash="{HASH_A}" }}"#),
+                    "needs a credential",
+                ),
+                (
+                    r#"keys { key "a" { credential { bearer-env "K" } } }"#.to_string(),
+                    "needs hash=",
+                ),
+                (
+                    format!(
+                        r#"keys {{ key hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }} }}"#
+                    ),
+                    "needs a name",
+                ),
+                (
+                    format!(
+                        r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }}; tenant "x" }} }}"#
+                    ),
+                    "Unknown setting 'tenant' in inference key 'a'",
+                ),
+                (
+                    format!(
+                        r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ token "K" }} }} }}"#
+                    ),
+                    "Unknown setting 'token' in the credential of inference key 'a'",
+                ),
+                (
+                    r#"keys { route "a" }"#.to_string(),
+                    "Unknown setting 'route' in inference keys block",
+                ),
+                (
+                    format!(
+                        r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }} }}
+                        unknown-key "allow""#
+                    ),
+                    "unknown unknown-key 'allow'",
+                ),
+            ] {
+                let error = format!(
+                    "{:#}",
+                    config_with(r#"service-type "inference""#, &inference).unwrap_err()
+                );
+                assert!(error.contains(expected), "{expected}: {error}");
+            }
+        }
+
+        #[test]
+        fn hashes_names_and_credentials_are_validated_naming_the_route_and_key() {
+            let key = |name: &str, hash: &str, credential: &str| {
+                format!(r#"key "{name}" hash="{hash}" {{ credential {{ {credential} }} }}"#)
+            };
+            let env = r#"bearer-env "K""#;
+            let cases = [
+                (
+                    key("a", "2c26b46b", env),
+                    "inference key 'a': hash must be 'sha256:'",
+                ),
+                (
+                    key("a", &HASH_A.to_uppercase().replace("SHA256", "sha256"), env),
+                    "64 lowercase hex digits",
+                ),
+                (
+                    key("a", &format!("{HASH_A}00"), env),
+                    "64 lowercase hex digits",
+                ),
+                (
+                    format!("{}; {}", key("a", HASH_A, env), key("a", HASH_B, env)),
+                    "inference key 'a' is listed twice",
+                ),
+                (
+                    format!("{}; {}", key("a", HASH_A, env), key("b", HASH_A, env)),
+                    "inference key 'b' has the same hash as key 'a'",
+                ),
+                (
+                    key("a", HASH_A, r#"bearer-env "K"; bearer-file "/f""#),
+                    "exactly one of bearer-env and bearer-file",
+                ),
+                (
+                    key("a", HASH_A, ""),
+                    "exactly one of bearer-env and bearer-file",
+                ),
+                (
+                    key("a", HASH_A, r#"bearer-env "K"; header "bad header""#),
+                    "is not a valid header name",
+                ),
+                (
+                    key("a b", HASH_A, env),
+                    "a key name is at most 64 characters",
+                ),
+            ];
+            for (keys, expected) in cases {
+                let error =
+                    validation_error(r#"service-type "inference""#, &format!("keys {{ {keys} }}"));
+                assert!(error.contains("Route 'chat'"), "{error}");
+                assert!(error.contains(expected), "{expected}: {error}");
+            }
+        }
+
+        /// In KDL a route with an `inference` block is an inference route; a
+        /// JSON one can say otherwise.
+        #[test]
+        fn keys_need_an_inference_route() {
+            let keys = format!(
+                r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }} }}"#
+            );
+            let config = config_with(r#"service-type "inference""#, &keys).unwrap();
+            let mut value = serde_json::to_value(&config).unwrap();
+            value["routes"][0]["service_type"] = "web".into();
+            let error = Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("keys on a web route are refused")
+                .to_string();
+            assert!(
+                error.contains("Route 'chat' has inference 'keys' but is not an inference route"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn unknown_key_without_keys_is_an_error() {
+            let error = validation_error(r#"service-type "inference""#, r#"unknown-key "pass""#);
+            assert!(error.contains("has no effect without 'keys'"), "{error}");
+        }
+
+        /// The tenant of a request with a key is the key: a route
+        /// `rate-limit` or `budget` keyed by a header as well is ambiguous,
+        /// and so is a key's own block naming a `key`.
+        #[test]
+        fn a_header_tenant_with_keys_is_an_error() {
+            let key = format!(r#"key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }}"#);
+            let error = validation_error(
+                r#"service-type "inference""#,
+                &format!(
+                    r#"keys {{ {key} }}
+                    rate-limit {{ tokens-per-minute 100; key "header:X-Team" }}"#
+                ),
+            );
+            assert!(
+                error.contains("inference rate-limit sets 'key' or 'missing-key'"),
+                "{error}"
+            );
+            let error = validation_error(
+                r#"service-type "inference""#,
+                &format!(
+                    r#"keys {{ key "a" hash="{HASH_A}" {{
+                        credential {{ bearer-env "K" }}
+                        budget {{ limit 10; key "header:X-Team" }}
+                    }} }}"#
+                ),
+            );
+            assert!(
+                error.contains("inference key 'a': its budget cannot set 'key'"),
+                "{error}"
+            );
+            // Keyed by the client address (the default), it is fine.
+            config_with(
+                r#"service-type "inference""#,
+                &format!(
+                    r#"keys {{ {key} }}; rate-limit {{ tokens-per-minute 100; key "client-ip" }}"#
+                ),
+            )
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+
+        #[test]
+        fn a_fallback_to_another_provider_is_an_error() {
+            let key = format!(
+                r#"keys {{ key "a" hash="{HASH_A}" {{ credential {{ bearer-env "K" }} }} }}"#
+            );
+            let error = validation_error(
+                r#"service-type "inference"
+                fallback { fallback-upstream "other" { provider "anthropic" } }"#,
+                &key,
+            );
+            assert!(
+                error.contains("fallback-upstream 'other' speaks provider 'anthropic'"),
+                "{error}"
+            );
+            let error = validation_error(
+                r#"service-type "inference""#,
+                &format!(
+                    r#"{key}
+                    model-routing {{ model "claude-*" upstream="other" provider="anthropic" }}"#
+                ),
+            );
+            assert!(
+                error.contains("model-routing 'other' speaks provider 'anthropic'"),
+                "{error}"
+            );
+            // A fallback to an upstream of the same provider keeps the key's
+            // credential.
+            config_with(
+                r#"service-type "inference"
+                fallback { fallback-upstream "other" { provider "openai" } }"#,
+                &key,
+            )
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+
+        /// JSON and TOML read the same blocks, and get the same checks.
+        #[test]
+        fn json_and_toml_read_keys_and_are_validated() {
+            let config = config_with(r#"service-type "inference""#, &two_keys()).unwrap();
+            let value = serde_json::to_value(&config).unwrap();
+            let keys = &value["routes"][0]["inference"]["keys"];
+            assert_eq!(keys[0]["name"], "team-search");
+            assert_eq!(keys[0]["hash"], HASH_A);
+            assert_eq!(keys[1]["credential"]["header"], "api-key");
+            assert_eq!(value["routes"][0]["inference"]["unknown_key"], "pass");
+
+            let from_json = Config::from_json(&value.to_string()).expect("json loads");
+            from_json.validate().expect("json is valid");
+            assert_eq!(
+                from_json.routes[0].inference.as_ref().unwrap().keys,
+                config.routes[0].inference.as_ref().unwrap().keys
+            );
+
+            let toml = toml::to_string(&config).expect("serializes to toml");
+            let from_toml = Config::from_toml(&toml).expect("toml loads");
+            from_toml.validate().expect("toml is valid");
+            assert_eq!(
+                from_toml.routes[0].inference.as_ref().unwrap().keys,
+                config.routes[0].inference.as_ref().unwrap().keys
+            );
+
+            let mut bad = value.clone();
+            bad["routes"][0]["inference"]["keys"][1]["hash"] = HASH_A.into();
+            let error = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a repeated hash is refused")
+                .to_string();
+            assert!(
+                error.contains("has the same hash as key 'team-search'"),
+                "{error}"
+            );
+
+            let mut bad = value.clone();
+            bad["routes"][0]["inference"]["keys"][0]["rate_limit"]["key"] =
+                serde_json::json!({ "header": "x-team" });
+            let error = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a key's rate limit keyed by a header is refused")
+                .to_string();
+            assert!(error.contains("its rate-limit cannot set 'key'"), "{error}");
+
+            let mut bad = value;
+            bad["routes"][0]["inference"]["keys"][0]["credential"]["token"] = "x".into();
+            assert!(
+                Config::from_json(&bad.to_string()).is_err(),
+                "an unknown credential field is refused"
+            );
         }
     }
 }

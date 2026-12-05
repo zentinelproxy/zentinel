@@ -104,11 +104,11 @@ pub use routes::{
     ApiSchemaConfig, BuiltinHandler, CacheBackend, CacheStorageConfig, ErrorFormat, ErrorPage,
     ErrorPageConfig, FailureMode, FallbackConfig, FallbackTriggers, FallbackUpstream,
     GuardrailAction, GuardrailFailureMode, GuardrailsConfig, HeaderModifications, InferenceConfig,
-    InferenceProvider, InferenceRouting, InferenceRoutingStrategy, MatchCondition,
-    ModelRoutingConfig, ModelUpstreamMapping, PiiAction, PiiDetectionConfig, PromptInjectionConfig,
-    RateLimitPolicy, RouteCacheConfig, RouteConfig, RoutePolicies, ServiceType, StaticFileConfig,
-    TokenEstimation, TokenRateLimit, DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
-    MAX_WEBSOCKET_MAX_FRAME_SIZE,
+    InferenceKey, InferenceKeyCredential, InferenceProvider, InferenceRouting,
+    InferenceRoutingStrategy, MatchCondition, ModelRoutingConfig, ModelUpstreamMapping, PiiAction,
+    PiiDetectionConfig, PromptInjectionConfig, RateLimitPolicy, RouteCacheConfig, RouteConfig,
+    RoutePolicies, ServiceType, StaticFileConfig, TokenEstimation, TokenRateLimit,
+    UnknownKeyAction, DEFAULT_WEBSOCKET_MAX_FRAME_SIZE, MAX_WEBSOCKET_MAX_FRAME_SIZE,
 };
 
 // Server
