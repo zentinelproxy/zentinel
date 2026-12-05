@@ -113,6 +113,13 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins ZentinelSec 0.8.0**, built on zentinel-modsec 0.16.0. Stock
+  CRS behaves as before; custom rules may not: `t:md5` and `t:sha1` give the
+  raw digest (add `t:hexEncode` to compare with hex), and
+  `SecRuleUpdateTargetByTag`/`SecRuleUpdateTargetByMsg` now take effect. See
+  the agent's "Upgrading to 0.8.0" notes.
+
 ## [26.12_6] - 2026-12-05
 
 **Crate version:** 0.6.73
