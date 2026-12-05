@@ -34,7 +34,7 @@ waf = "0.5.1"
 denylist = "0.4.1"
 
 # Security agents
-zentinelsec = "0.6.4"
+zentinelsec = "0.6.5"
 modsec = "0.4.5"
 ip-reputation = "0.5.1"
 bot-management = "0.5.1"
