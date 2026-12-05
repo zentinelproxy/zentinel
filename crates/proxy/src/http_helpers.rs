@@ -136,7 +136,9 @@ pub fn extract_request_info(session: &Session) -> OwnedRequestInfo {
 /// 2. `X-Correlation-Id`
 /// 3. `X-Request-Id`
 ///
-/// If none are found, generates a new TinyFlake trace ID (11 chars).
+/// A header's value is taken only if [`is_acceptable_trace_id`] accepts it;
+/// one that does not is skipped and the next header tried. If none is found,
+/// generates a new trace ID in the configured format.
 /// See [`crate::trace_id`] module for TinyFlake format details.
 ///
 /// # Example
@@ -154,8 +156,16 @@ pub fn get_or_create_trace_id(session: &Session, format: TraceIdFormat) -> Strin
     for header_name in &TRACE_HEADERS {
         if let Some(value) = req_header.headers.get(*header_name) {
             if let Ok(id) = value.to_str() {
-                if !id.is_empty() {
+                if is_acceptable_trace_id(id) {
                     return id.to_string();
+                }
+                if !id.is_empty() {
+                    tracing::debug!(
+                        header = header_name,
+                        length = id.len(),
+                        "Ignoring an incoming trace ID that is too long or has characters \
+                         outside [A-Za-z0-9-._:+/=@]"
+                    );
                 }
             }
         }
@@ -163,6 +173,25 @@ pub fn get_or_create_trace_id(session: &Session, format: TraceIdFormat) -> Strin
 
     // Generate new trace ID using configured format
     generate_for_format(format)
+}
+
+/// The longest incoming trace ID the proxy takes over, in bytes.
+pub const MAX_INCOMING_TRACE_ID_LEN: usize = 128;
+
+/// Whether a client's trace ID may be used as the request's trace ID.
+///
+/// The trace ID is written unquoted into the `combined` access log, sent back
+/// in `X-Correlation-Id`, and passed to agents and audit events, so it is
+/// taken over only when it is 1 to [`MAX_INCOMING_TRACE_ID_LEN`] bytes of
+/// ASCII letters, digits and `-._:+/=@`. That covers UUIDs, W3C trace and
+/// span IDs, TinyFlake IDs, base64 and the usual vendor formats, and keeps
+/// out spaces, quotes, backslashes and control characters, which could
+/// otherwise shift the columns of a log line.
+pub fn is_acceptable_trace_id(id: &str) -> bool {
+    (1..=MAX_INCOMING_TRACE_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:+/=@".contains(&b))
 }
 
 /// Extract or generate a trace ID (convenience function using TinyFlake default)
@@ -479,6 +508,41 @@ mod tests {
         ] {
             assert_eq!(protocol_label(version), format!("{version:?}"));
         }
+    }
+
+    #[test]
+    fn common_trace_id_formats_are_acceptable() {
+        for id in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "fTWzEZmv58m",
+            "1-5759e988-bd862e3fe1be46a994272793",
+            "dGVzdA==",
+            "req_01HZX+abc/def",
+            "svc@host:1234",
+        ] {
+            assert!(is_acceptable_trace_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn trace_ids_that_could_shift_a_log_line_are_not_acceptable() {
+        let too_long = "a".repeat(MAX_INCOMING_TRACE_ID_LEN + 1);
+        for id in [
+            "",
+            "a b",
+            "a\"b",
+            "a\\b",
+            "a\tb",
+            "caf\u{e9}",
+            "a;b",
+            "<script>",
+            too_long.as_str(),
+        ] {
+            assert!(!is_acceptable_trace_id(id), "{id:?}");
+        }
+        assert!(is_acceptable_trace_id(&"a".repeat(MAX_INCOMING_TRACE_ID_LEN)));
     }
 
     // Trace ID generation tests are in crate::trace_id module.
