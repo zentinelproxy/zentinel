@@ -375,6 +375,8 @@ Responses to requests with `Authorization` (unless `Cache-Control` has `public`,
 | `routing` | `InferenceRouting` | - | Not applied ([details](#accepted-but-not-applied)). No upstream is chosen by it; an upstream's strategy is its `load-balancing` |
 | `model-routing` | `ModelRoutingConfig` | - | Model-based upstream routing: `model "<pattern>" upstream="<id>"` rules and `default-upstream "<id>"`, written directly in the block (a `mappings { mapping ... }` block is not read). The model is the `x-model` or `x-model-id` request header; when neither is sent, the `model` field of the JSON request body |
 | `guardrails` | `GuardrailsConfig` | - | Semantic guardrails |
+| `keys` | `[InferenceKey]` | - | Virtual keys: the keys clients present instead of a provider key, each mapped to a tenant and a provider credential. Only on a route with `service-type "inference"` |
+| `unknown-key` | `string` | `"reject"` | A request without one of the `keys` (none presented, or one not listed): `reject` answers `401`; `pass` forwards it as if the route had no keys, with the client's own credential (for migrations only). Only with `keys` |
 
 On a route with a `rate-limit`, a `budget` or `cost-attribution` (and
 `service-type "inference"`), and on a route with `model-routing` when no
@@ -417,6 +419,51 @@ does after a restart. See
 | `max-tenants` | `usize` | `10000` | Max distinct tenants (keys) tracked in memory; expired tenants are evicted at the cap (see `zentinel_inference_budget_tenants` / `zentinel_inference_budget_tenant_evictions_total` metrics) |
 | `key` | `string` | `"client-ip"` | What a request is counted against: `client-ip` (the client address, IPv6 by network prefix) or `header:<name>` (the first value of that header, held as a SHA-256 hash, never raw). An empty header name is an error |
 | `missing-key` | `string` | `"client-ip"` | A request without the `key` header (or with an empty value): `client-ip` counts it against its client address, `reject` refuses it with `401` |
+
+### InferenceKey
+
+One `key "<name>" hash="sha256:<hex>" { ... }` entry of an inference block's
+`keys`. See [Virtual keys](../../proxy/docs/inference.md#virtual-keys).
+
+```kdl
+keys {
+    key "team-search" hash="sha256:<64 hex>" {
+        credential { bearer-env "OPENAI_KEY_SEARCH" }
+        models "gpt-4o-mini" "gpt-4o"
+        rate-limit { tokens-per-minute 50000 }
+        budget { limit 5000000; period "monthly"; }
+    }
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| name (argument) | `string` | **required** | The tenant the key's requests are counted against, in limits, metrics, logs and audit records. Up to 64 letters, digits, `-`, `_`, `.` and `:`; unique on the route |
+| `hash` | `string` | **required** | `sha256:` and the 64 lowercase hex digits of the SHA-256 of the key (`printf %s "$KEY" \| shasum -a 256`). Unique on the route. The key itself is never written to the configuration |
+| `credential` | `InferenceKeyCredential` | **required** | The provider credential sent upstream for this key |
+| `models` | `[string]` | - | The models the key may request, by exact name. Without it, any model |
+| `rate-limit` | `TokenRateLimit` | - | The key's own token rate limit, in place of the route's. `key` and `missing-key` cannot be set in it |
+| `budget` | `TokenBudgetConfig` | - | The key's own token budget, in place of the route's. `key` and `missing-key` cannot be set in it |
+
+A key without its own `rate-limit` or `budget` is counted by the route's,
+under its own name. With `keys`, the route's `rate-limit` and `budget` cannot
+set `key` or `missing-key` either: the key already names the tenant. A route
+with `keys` whose `fallback` upstreams or `model-routing` rules name another
+`provider` than the route's is refused: a key's credential is for the route's
+provider.
+
+### InferenceKeyCredential
+
+Exactly one of `bearer-env` and `bearer-file`. Read when the configuration is
+loaded and on every reload, as an MCP upstream's `credentials` are: an unset
+variable, or a file that cannot be read or is empty, stops startup and
+rejects a reload.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `bearer-env` | `string` | - | The environment variable holding the provider token |
+| `bearer-file` | `string` | - | The file holding the provider token (surrounding whitespace is ignored) |
+| `header` | `string` | provider's | The header the token is sent in. By default `Authorization: Bearer <token>` for `openai` and `generic`, `x-api-key: <token>` for `anthropic`. Another header (`api-key` for Azure OpenAI) gets the token as it is; `Authorization` gets `Bearer <token>` |
 
 ### GuardrailsConfig
 

@@ -112,6 +112,30 @@ for details.
 
 ## [Unreleased]
 
+### Added
+- **Virtual keys on inference routes** (#940). `inference { keys { key
+  "<name>" hash="sha256:<hex>" { credential { bearer-env "VAR" } } } }` issues
+  keys the proxy checks in place of provider keys. A client presents its key
+  in `Authorization: Bearer`, `x-api-key` or `api-key`; the proxy keeps only
+  its SHA-256 hash. A request with a known key goes upstream with the key's
+  provider credential instead of the client's (`Authorization: Bearer` for
+  OpenAI and generic, `x-api-key` for Anthropic, or the header `credential {
+  header }` names, such as `api-key` for Azure OpenAI), read from the
+  environment or a file at startup and on reload like MCP upstream
+  credentials. The key's name is the tenant of the route's token rate limit,
+  budget and cost attribution (`zentinel_inference_key_cost_total`,
+  `zentinel_inference_key_tokens_total`); a key can have its own
+  `rate-limit` and `budget`, and a `models` allowlist (`403` for another
+  model). A request without a known key gets `401` before any upstream is
+  contacted (`zentinel_blocked_requests_total{reason="inference_unknown_key"}`),
+  unless `unknown-key "pass"`, meant for migrations, forwards it with its own
+  credential. A provider's `401` to a key's credential reaches the client as
+  `502` without the provider's challenge
+  (`zentinel_blocked_requests_total{reason="inference_upstream_unauthorized"}`,
+  #943), since the client's key was fine. A route with keys whose fallback or
+  model routing names another provider is refused at load. See the inference
+  docs, "Virtual keys".
+
 ### Changed
 - **The bundle pins ZentinelSec 0.7.0**, built on zentinel-modsec 0.15.0. Body
   directives in its rule files that used to be ignored now take effect:

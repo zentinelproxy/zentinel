@@ -630,10 +630,7 @@ fn a_multiplexed_route_sends_each_upstream_its_own_credential() {
     };
     assert!(audit.contains("c.search"), "{audit}");
     let output = s.proxy.output();
-    assert!(
-        output.contains("MCP upstream credentials loaded"),
-        "{output}"
-    );
+    assert!(output.contains("Upstream credentials loaded"), "{output}");
     for secret in [PLAIN_SECRET, A_SECRET, B_SECRET] {
         assert!(!output.contains(secret), "{secret} in the proxy's output");
         assert!(!audit.contains(secret), "{secret} in the audit log");
