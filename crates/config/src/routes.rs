@@ -754,6 +754,130 @@ pub struct InferenceConfig {
     /// with `keys`.
     #[serde(default, skip_serializing_if = "UnknownKeyAction::is_default")]
     pub unknown_key: UnknownKeyAction,
+
+    /// Exact-match response caching (#941). Off unless set. See
+    /// [`InferenceResponseCacheConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_cache: Option<InferenceResponseCacheConfig>,
+}
+
+// ============================================================================
+// Exact-match response caching
+// ============================================================================
+
+/// Default `ttl-seconds` of an inference `response-cache`: 5 minutes.
+pub const DEFAULT_INFERENCE_CACHE_TTL_SECS: u64 = 300;
+
+/// Largest `ttl-seconds` of an inference `response-cache`: 30 days.
+pub const MAX_INFERENCE_CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Default `max-entry-bytes` of an inference `response-cache`: 1 MiB.
+pub const DEFAULT_INFERENCE_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// Default `max-size-bytes` of the top-level `inference-cache`: 64 MiB.
+pub const DEFAULT_INFERENCE_CACHE_MAX_SIZE_BYTES: usize = 64 * 1024 * 1024;
+
+fn default_inference_cache_ttl_secs() -> u64 {
+    DEFAULT_INFERENCE_CACHE_TTL_SECS
+}
+
+fn default_inference_cache_max_entry_bytes() -> usize {
+    DEFAULT_INFERENCE_CACHE_MAX_ENTRY_BYTES
+}
+
+fn default_inference_cache_max_size_bytes() -> usize {
+    DEFAULT_INFERENCE_CACHE_MAX_SIZE_BYTES
+}
+
+/// The `response-cache` block of an inference route (#941): a response to a
+/// request identical to an earlier one is answered from memory, without the
+/// provider.
+///
+/// Identical means the same route, provider, request path, requested model,
+/// tenant (the virtual key's name; without one, the client address and a hash
+/// of the credential the client presented), the provider's response-affecting
+/// request headers and request body,
+/// compared with JSON object keys sorted and whitespace removed. Tenants never
+/// share an entry. Only non-streamed requests with `temperature` set to `0`
+/// are cached, unless `cache_sampled` is set; only `200` JSON responses that
+/// are not streamed are stored. All routes share one store, sized by the
+/// top-level [`InferenceCacheConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceResponseCacheConfig {
+    /// How long a stored response is served, in seconds. At most
+    /// [`MAX_INFERENCE_CACHE_TTL_SECS`].
+    #[serde(default = "default_inference_cache_ttl_secs")]
+    pub ttl_seconds: u64,
+
+    /// The largest response body stored, in bytes. A larger response is
+    /// passed on and not stored.
+    #[serde(default = "default_inference_cache_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+
+    /// Also cache requests that sample: `temperature` above `0`, or unset
+    /// (the providers' default is above `0`). Off by default: such a
+    /// request is not meant to give the same answer twice.
+    #[serde(default)]
+    pub cache_sampled: bool,
+}
+
+impl InferenceResponseCacheConfig {
+    /// Check the values, whatever format the configuration was read from.
+    /// Returns every problem found.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.ttl_seconds == 0 {
+            errors.push(
+                "inference response-cache 'ttl-seconds' is 0: no response would be served from \
+                 the cache. Remove the response-cache block to turn caching off"
+                    .to_string(),
+            );
+        }
+        if self.ttl_seconds > MAX_INFERENCE_CACHE_TTL_SECS {
+            errors.push(format!(
+                "inference response-cache 'ttl-seconds' is {}: at most \
+                 {MAX_INFERENCE_CACHE_TTL_SECS} (30 days)",
+                self.ttl_seconds
+            ));
+        }
+        if self.max_entry_bytes == 0 {
+            errors.push(
+                "inference response-cache 'max-entry-bytes' is 0: no response would be stored"
+                    .to_string(),
+            );
+        }
+        errors
+    }
+}
+
+impl Default for InferenceResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: DEFAULT_INFERENCE_CACHE_TTL_SECS,
+            max_entry_bytes: DEFAULT_INFERENCE_CACHE_MAX_ENTRY_BYTES,
+            cache_sampled: false,
+        }
+    }
+}
+
+/// The top-level `inference-cache` block: the one store the `response-cache`
+/// of every inference route uses (#941).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceCacheConfig {
+    /// The most bytes the stored responses take, together. The least
+    /// recently used are evicted to make room.
+    #[serde(default = "default_inference_cache_max_size_bytes")]
+    pub max_size_bytes: usize,
+}
+
+impl Default for InferenceCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_size_bytes: DEFAULT_INFERENCE_CACHE_MAX_SIZE_BYTES,
+        }
+    }
 }
 
 // ============================================================================

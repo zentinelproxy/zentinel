@@ -264,6 +264,7 @@ pub fn create_default_config() -> Config {
         observability,
         rate_limits: GlobalRateLimitConfig::default(),
         cache: None,
+        inference_cache: None,
         default_upstream: None,
     }
 }

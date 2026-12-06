@@ -254,6 +254,7 @@ mod tests {
             guardrails: None,
             keys,
             unknown_key: UnknownKeyAction::Reject,
+            response_cache: None,
         }
     }
 

@@ -92,6 +92,7 @@ fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
     let mut observability = None;
     let mut rate_limits = None;
     let mut cache = None;
+    let mut inference_cache = None;
 
     for node in doc.nodes() {
         let node_name = node.name().value();
@@ -230,6 +231,11 @@ fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
                 cache = Some(parse_cache_config(node)?);
                 trace!("Parsed cache configuration");
             }
+            "inference-cache" => {
+                warn_if_repeated(inference_cache.is_some(), "inference-cache");
+                inference_cache = Some(parse_inference_cache_config(node)?);
+                trace!("Parsed inference-cache configuration");
+            }
             "include" => {
                 return Err(anyhow::anyhow!(
                     "The 'include' directive is not supported when parsing raw KDL strings.\n\
@@ -251,6 +257,7 @@ fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
                     "observability",
                     "rate-limits",
                     "cache",
+                    "inference-cache",
                     "include",
                 ];
                 let suggestion = helpers::did_you_mean(other, VALID_BLOCKS)
@@ -318,6 +325,7 @@ fn parse_document(doc: &kdl::KdlDocument) -> Result<Config> {
         observability: observability.unwrap_or_default(),
         rate_limits: rate_limits.unwrap_or_default(),
         cache,
+        inference_cache,
         default_upstream: None,
     })
 }
@@ -1411,6 +1419,39 @@ pub fn parse_cache_config(node: &kdl::KdlNode) -> Result<CacheStorageConfig> {
         ));
     }
 
+    Ok(config)
+}
+
+/// Every setting the top-level `inference-cache` block takes.
+pub(crate) const RECOGNIZED_INFERENCE_CACHE_KEYS: &[&str] = &["max-size-bytes"];
+
+/// Parse the top-level `inference-cache` block: the store of the inference
+/// routes' `response-cache` (#941).
+///
+/// ```kdl
+/// inference-cache { max-size-bytes 67108864 }  // default 64 MiB
+/// ```
+pub fn parse_inference_cache_config(
+    node: &kdl::KdlNode,
+) -> Result<crate::routes::InferenceCacheConfig> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "inference-cache takes a block of settings: inference-cache {{ max-size-bytes <n> }}"
+        ));
+    }
+    for child in node.children().into_iter().flat_map(|c| c.nodes()) {
+        let setting = child.name().value();
+        if !RECOGNIZED_INFERENCE_CACHE_KEYS.contains(&setting) {
+            return Err(anyhow::anyhow!(
+                "Unknown setting '{setting}' in inference-cache. Valid settings: {}",
+                RECOGNIZED_INFERENCE_CACHE_KEYS.join(", ")
+            ));
+        }
+    }
+    let mut config = crate::routes::InferenceCacheConfig::default();
+    if let Some(v) = get_usize_entry(node, "max-size-bytes")? {
+        config.max_size_bytes = v;
+    }
     Ok(config)
 }
 
