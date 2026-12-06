@@ -134,6 +134,13 @@ for details.
   `too_large`. (#937)
 
 ### Changed
+- **An incoming trace ID is used only if it is 1 to 128 bytes of ASCII
+  letters, digits and `-._:+/=@`** (#947). The `X-Trace-Id`,
+  `X-Correlation-Id` or `X-Request-Id` a client sends became the request's
+  trace ID as it was, and is written unquoted in the `combined` access log, so
+  a space in it added a column to the line. A value with any other character,
+  or longer, is now ignored (the next header is tried) and the proxy generates
+  one. UUIDs, W3C trace IDs, TinyFlake IDs and base64 values are unaffected.
 - **The bundle pins ZentinelSec 0.8.0**, built on zentinel-modsec 0.16.0. Stock
   CRS behaves as before; custom rules may not: `t:md5` and `t:sha1` give the
   raw digest (add `t:hexEncode` to compare with hex), and
