@@ -662,7 +662,7 @@ feature for both kinds of route.
          │          │                               │
          │          │ (all requests fast-fail)      │
          │          │                               │
-         │          │ after timeout_secs            │
+         │          │ after timeout_seconds         │
          │          ▼                               │
          │   ┌────────────┐                         │
          │   │ HALF-OPEN  │                         │
@@ -688,7 +688,7 @@ feature for both kinds of route.
   Configuration:
   - failure_threshold: 5 (consecutive failures to open)
   - success_threshold: 2 (consecutive successes to close)
-  - timeout_secs: 30 (time in open state before half-open)
+  - timeout_seconds: 30 (time in open state before half-open)
   - half_open_max_requests: 1 (trial requests let through in half-open)
 ```
 
@@ -745,9 +745,9 @@ or half-open it receives no shadow traffic.
 
 If a trial is lost altogether (the request was dropped before it could report
 or give its slot back), the half-open period does not wait for it forever.
-When the period began (or last started over) at least `timeout_secs` ago and
+When the period began (or last started over) at least `timeout_seconds` ago and
 every slot is still taken, the next request starts it over and is let through
-as a new trial. No setting controls this; it reuses `timeout_secs`.
+as a new trial. No setting controls this; it reuses `timeout_seconds`.
 
 ## Scoped Configuration
 
