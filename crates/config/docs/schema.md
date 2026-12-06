@@ -197,7 +197,6 @@ Request routing configuration.
 | `filters` | `[string]` | `[]` | Filter IDs to apply |
 | `builtin-handler` | `string` | - | Built-in handler (for `builtin` service type) |
 | `waf-enabled` | `bool` | `false` | Not applied ([details](#accepted-but-not-applied)). It does not change how requests are handled; a route's traffic is inspected by the agents its `filters` list |
-| `circuit-breaker` | `CircuitBreakerConfig` | - | Circuit breaker settings |
 | `retry-policy` | `RetryPolicy` | - | Retry policy |
 | `static-files` | `StaticFileConfig` | - | Static file config (for `static` type) |
 | `api-schema` | `ApiSchemaConfig` | - | API schema validation |
@@ -499,9 +498,10 @@ proxied MCP tool call is not checked.
 
 With `action "block"`, checked on the request body before an upstream is
 chosen, read and taken apart as for `prompt-injection` (after it, on the same
-body). Under either action, a streamed (SSE) response of a route with
-`rate-limit`, `budget` or `cost-attribution` is checked after it was sent,
-and a detection is only logged and counted. See
+body). Under either action, a streamed (SSE) response of a route with an
+enabled `pii-detection` is checked after it was sent (whether or not the route
+has a `rate-limit`, `budget` or `cost-attribution`), and a detection is only
+logged and counted. See
 [PII check](../../proxy/docs/inference.md#pii-check).
 
 | Property | Type | Default | Description |
@@ -1235,6 +1235,7 @@ Backend server pool configuration.
 | `discovery` | `UpstreamDiscovery` | - | Service discovery source for targets |
 | `load-balancing` | `string` | `"round-robin"` | Load balancing algorithm |
 | `health-check` | `HealthCheck` | - | Health check configuration |
+| `circuit-breaker` | `CircuitBreakerConfig` | - | Circuit breaker settings ([CircuitBreakerConfig](#circuitbreakerconfig)), applied to each target of the upstream; an upstream without the block has the defaults. A `circuit-breaker` block in a route is not read |
 | `connection-pool` | `ConnectionPoolConfig` | `{}` | Connection pool settings |
 | `timeouts` | `UpstreamTimeouts` | `{}` | Timeout settings |
 | `tls` | `UpstreamTlsConfig` | - | TLS configuration. `ca-cert` inside it is not applied ([details](#accepted-but-not-applied)) |
@@ -1298,18 +1299,64 @@ Intervals are in seconds and must be greater than zero.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `type` | `string` | **required** | Check type: `tcp`, `http`, `https`, `grpc`, `inference`, `mcp`, `a2a` |
-| `path` | `string` | - | HTTP path (for http/https) |
+| `type` | `string` | `"tcp"` | Check type: `tcp`, `http`, `grpc`, `inference`, `mcp`, `a2a`. A value that is not one of these is checked over TCP, and `zentinel lint` reports it. The settings of a type are children of its `type` node, as below |
 | `interval-secs` | `u64` | `10` | Check interval |
 | `timeout-secs` | `u64` | `5` | Check timeout |
 | `healthy-threshold` | `u32` | `2` | Successes to mark healthy |
 | `unhealthy-threshold` | `u32` | `3` | Failures to mark unhealthy |
+
+Each type reads its own settings from inside its `type` node, never from
+`health-check` itself (a `path` beside `type` is ignored):
+
+```kdl
+health-check {
+    type "http" {
+        path "/health"
+        expected-status 200
+    }
+    interval-secs 10
+}
+```
+
+| `type` | Settings (inside the `type` node) |
+|--------|-----------------------------------|
+| `http` | `path` (default `/health`), `expected-status` (default `200`), `host` |
+| `grpc` | `service` (default `grpc.health.v1.Health`) |
+| `inference` | `endpoint` (default `/v1/models`), `expected-models`, `readiness` (read, but not used by the active check; see below) |
+| `mcp` | `path` (default `/`), `expected-tools` |
+| `a2a` | `path`, `expected-skills`, as below |
+| `tcp` | none |
+
+`readiness` of `type "inference"` is read when the configuration is loaded, but
+the active health check does not use it: it queries `endpoint` and checks
+`expected-models`, and sends no completion probe. See
+[Inference Health Checks](../../proxy/docs/inference.md#inference-health-checks).
 
 `type "a2a" { path "<path>" expected-skills "<id>" ... }` fetches the agent
 card (`path` defaults to `/.well-known/agent-card.json`) and requires `200`
 with a JSON object carrying a `name` and a `skills` array, and with
 `expected-skills` set, a skill of each listed `id`. It sends no JSON-RPC call,
 so it costs the agent no work.
+
+### CircuitBreakerConfig
+
+The `circuit-breaker` block of an upstream or an agent. These four are its only
+keys; any other key is refused when the configuration is loaded, and each value
+must be a non-zero integer.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `failure-threshold` | `u32` | `5` | Consecutive failures that open the breaker |
+| `success-threshold` | `u32` | `2` | Consecutive successes, while half-open, that close it |
+| `timeout-seconds` | `u64` | `30` | How long it stays open before a trial request is let through |
+| `half-open-max-requests` | `u32` | `1` | Trial requests let through while half-open, besides the request that ends the open period |
+
+What counts as a failure is not configurable. For an upstream it is an error
+from the upstream side, or a status of 500 or more; see
+[Circuit Breakers](../../proxy/docs/rate-limiting.md#circuit-breakers). For an
+agent it is a call that returns an error or times out. A call the agent answers
+is a success, whatever decision it returns, and a call that finds no free call
+slot within its timeout (`max-concurrent-calls`) is not counted at all.
 
 ### ConnectionPoolConfig
 
@@ -1421,7 +1468,7 @@ External processing agent configuration.
 |----------|------|---------|-------------|
 | `id` | `string` | **required** | Unique agent identifier |
 | `type` | `string` | **required** | Agent type: `waf`, `auth`, `rate-limit`, `custom` |
-| `transport` | `AgentTransport` | **required** | Transport configuration |
+| `unix-socket`, `grpc`, `http` | `AgentTransport` | one is **required** | Transport, written directly in the agent block (see [AgentTransport](#agenttransport)) |
 | `events` | `[string]` | **required** | Events to handle |
 | `timeout-ms` | `u64` | `1000` | Call timeout (must be > 0) |
 | `connect-timeout-ms` | `u64` | `5000` | Longest a new connection waits for the agent to accept it and answer the handshake (must be > 0). An agent that does not answer is not used and is reconnected in the background; its filters follow their `failure-mode` |
@@ -1438,25 +1485,28 @@ External processing agent configuration.
 
 ### AgentTransport
 
+One of these is written directly in the agent block. A `transport { ... }`
+block around it is not read, and the agent is refused with `requires a
+transport`. `tls` takes `ca-cert`, `client-cert` and `client-key`, and only
+with an `https://` address.
+
 ```kdl
 // Unix socket
-transport {
-    unix-socket "/var/run/agent.sock"
-}
+unix-socket "/var/run/agent.sock"
 
 // gRPC
-transport {
-    grpc {
-        address "localhost:50051"
-        tls { ... }
+grpc {
+    address "https://localhost:50051"
+    tls {
+        ca-cert "/etc/ssl/certs/ca.crt"
     }
 }
 
 // HTTP
-transport {
-    http {
-        url "http://localhost:8080/agent"
-        tls { ... }
+http {
+    url "https://localhost:8080/agent"
+    tls {
+        ca-cert "/etc/ssl/certs/ca.crt"
     }
 }
 ```
