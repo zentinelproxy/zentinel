@@ -1398,6 +1398,19 @@ Reusable filter definitions.
 | `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
+#### redirect
+
+Answers the request with an HTTP redirect (Gateway API's `RequestRedirect`); a route with this filter needs no upstream. What is not set is taken from the request, and the request's query string is not part of the `Location`.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `status-code` | `u16` | `302` | Redirect status (100 to 599) |
+| `scheme` | `string` | - | `http` or `https`; any other string is written as given and has no well-known port. Unset: `https` when the client's connection to the listener is TLS, else `http`. Only the connection decides; `X-Forwarded-Proto` and an HTTP/2 `:scheme` are not used, so behind a load balancer that ends TLS (a plain connection) write `scheme "https"` |
+| `hostname` | `string` | - | Unset: the host of the request's authority (HTTP/2 `:authority`, else the `Host` header), without its port; an IPv6 literal keeps its brackets. `localhost` when the request has no authority, and also when it does not parse (a `Host` with a space, a `/` or two `:`) |
+| `port` | `u16` | - | Unset: the well-known port of `scheme` when that is set (a scheme with none, such as `ws`, keeps the authority's port), else the port in the request's authority (none: the scheme's default). The proxy may listen on another port than the one clients use (NAT, a published container port, a Gateway listener mapped to a container port); the port the client used is the one in its authority. Left out of the `Location` when it is the well-known port of its scheme (80 for `http`, 443 for `https`) |
+| `replace-full-path` | `string` | - | The `Location` path. Wins over `replace-prefix-match` when both are set |
+| `replace-prefix-match` | `string` | - | Replaces the route's matched `path-prefix` and keeps the rest of the path. Neither set: the request path |
+
 #### agent
 
 | Property | Type | Default | Description |

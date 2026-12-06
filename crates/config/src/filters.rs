@@ -1271,11 +1271,18 @@ mod tests {
 
 /// Responds to the request with an HTTP redirect.
 ///
-/// Used to implement Gateway API's `RequestRedirect` filter.
+/// Used to implement Gateway API's `RequestRedirect` filter. A part that is
+/// set here is used as written; one that is not is taken from the request as
+/// described on each field. The request's query string is not part of the
+/// `Location`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedirectFilter {
     /// Hostname to use in the `Location` header.
-    /// When empty, the hostname from the request is preserved.
+    /// When empty, the host of the request's authority is used (HTTP/2
+    /// `:authority`, else the `Host` header), without its port; an IPv6
+    /// literal keeps its brackets. A request with no authority gets
+    /// `localhost`, and so does one whose authority does not parse (a `Host`
+    /// with a space, a `/` or two `:`).
     #[serde(default)]
     pub hostname: Option<String>,
 
@@ -1283,13 +1290,25 @@ pub struct RedirectFilter {
     #[serde(default = "default_redirect_status", rename = "status-code")]
     pub status_code: u16,
 
-    /// Scheme to use in the `Location` header ("http" or "https").
-    /// When empty, the scheme from the request is preserved.
+    /// Scheme to use in the `Location` header: `http` or `https`; any other
+    /// string is written as given (it has no well-known port).
+    /// When empty, `https` if the client's connection to the listener is TLS,
+    /// else `http`. Only the connection decides: a scheme the client wrote
+    /// (`X-Forwarded-Proto`, an HTTP/2 `:scheme`) is not used, so behind a
+    /// load balancer that ends TLS (a plain connection) set `scheme` to
+    /// `https` here.
     #[serde(default)]
     pub scheme: Option<String>,
 
     /// Port to use in the `Location` header.
-    /// When empty, derived from the scheme or the listener port.
+    /// When empty: the well-known port of `scheme` if that is set (a scheme
+    /// with none, such as `ws`, keeps the authority's port), else the port in
+    /// the request's authority (none: the scheme's default). The proxy may
+    /// listen on another port than the one clients use (NAT, a published
+    /// container port, a Gateway listener mapped to a container port); the
+    /// port the client used is the one in its authority. The port is left out
+    /// of the `Location` when it is the well-known port of the `Location`'s
+    /// scheme (80 for `http`, 443 for `https`).
     #[serde(default)]
     pub port: Option<u16>,
 

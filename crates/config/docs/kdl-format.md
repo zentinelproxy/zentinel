@@ -615,6 +615,14 @@ filters {
         timeout-ms 100
         failure-mode "closed"
     }
+
+    // Redirect filter: scheme, hostname and port that are not set are taken
+    // from the request (see the schema reference)
+    filter "to-https" {
+        type "redirect"
+        status-code 301
+        scheme "https"
+    }
 }
 ```
 
