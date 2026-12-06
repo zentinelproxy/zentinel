@@ -347,12 +347,23 @@ namespace "admin" {
     }
 
     routes {
+        // A purge names the URL of its own request, path and query as sent:
+        // `PURGE /products/42?lang=en` purges that entry and not
+        // `/products/42`; with `X-Purge-Wildcard: true`, `PURGE /products/*`
+        // purges every entry that glob matches. No prefix is removed, so the
+        // route matches every path.
+        //
+        // A purge is not scoped by host or route: `PURGE /**` with the
+        // wildcard header purges every entry. That is why this route is in
+        // the "admin" namespace, whose listener is on loopback, and must not
+        // be copied into the top-level `routes` block, which serves the
+        // public listener.
         route "cache-purge" {
             priority "critical"
 
             matches {
-                path-prefix "/_cache/purge"
-                method "POST" "DELETE"
+                path-prefix "/"
+                method "PURGE"
             }
 
             builtin-handler "cache-purge"

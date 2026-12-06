@@ -128,6 +128,31 @@ for details.
   upstream as plain `GET`s, so a response over the limit is now fetched in
   full from the upstream for each of them (the client still gets its `206` or
   `304`), where it used to be stored once.
+- **A cache purge now applies for the life of the process.** It used to be
+  dropped after 60 seconds, and only an entry requested within that time was
+  affected. Now every entry created before the purge is fetched again when it
+  is next requested, whenever that is. Purges are kept in memory only (10,000
+  exact and 256 wildcard ones), so a restart loses them, and each proxy
+  needs its own `PURGE`.
+- **Past those limits, every entry created before the newest dropped purge is
+  fetched again, whatever its URL.** One sweep of more than 10,000 `PURGE`
+  requests makes every entry older than the sweep a miss at its next request,
+  the entries it did not name included, so the upstream sees a burst of
+  refetches. Purge a glob (`X-Purge-Wildcard: true`) for a sweep that large.
+  The log line `Cache purges dropped at the limit` and the counter
+  `zentinel_cache_purges_dropped_total` show it happening.
+- **The example purge route changed.** A purge names the URL of its own
+  request, with its query, and no route prefix is removed, so the example's
+  `path-prefix "/_cache/purge"` with `POST`/`DELETE` could only purge URLs
+  under `/_cache/purge/`. It is now `path-prefix "/"` with `method "PURGE"`.
+  Purges are not scoped by host or route: the route must be on an
+  admin-only listener or namespace, as in the example. A route that answers
+  the public listener lets any client purge every tenant's entries.
+- **`CacheManager::should_invalidate` takes `(url, created_at)`.** It took a
+  key string. `url` is the path and query of the request, and `created_at` is
+  `CacheMeta::created()`. `purge` takes the same URL, and `invalidation_reason`
+  is new. A purge URL or glob over 4 KiB is refused with 414, and a glob that
+  compiles to more than 256 KiB with 400.
 
 ### Fixed
 - **A route's `cache { max-size-bytes }` is applied.** A response whose
@@ -136,6 +161,18 @@ for details.
   `Content-Length` is not counted against it. Responses left out for their size
   are counted in `zentinel_cache_not_stored_total` under the new reason
   `too_large`. (#937)
+- **A cache purge can name a URL with a query, and it applies to every entry
+  that was created before it.** `PURGE /p?x=1` purged `/p`, so no request could
+  name the entry of `/p?x=1`; a host with a `:` (an IPv6 literal) broke the
+  match; and a purge was dropped after 60 seconds, so an entry not requested
+  within a minute was served again, while one requested within it was fetched
+  again by every request. Now `PURGE /p` purges `/p` only, `PURGE /p?x=1`
+  that query only, and a glob matches the path and the path with its query. A
+  purged entry is fetched in full, not revalidated, so an upstream cannot
+  answer 304 and keep the purged body. `zentinel_cache_purges_recorded_total`,
+  `zentinel_cache_purges_dropped_total` and
+  `zentinel_cache_hits_invalidated_total` count the purges and the hits they
+  invalidate. (#956)
 
 ### Changed
 - **An incoming trace ID is used only if it is 1 to 128 bytes of ASCII

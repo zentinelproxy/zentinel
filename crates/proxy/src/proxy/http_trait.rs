@@ -427,6 +427,24 @@ impl ZentinelProxy {
     }
 }
 
+/// How a cache hit that a purge covers is taken out of service.
+///
+/// A client request treats the entry as absent (`ForceMiss`): the response is
+/// fetched in full, without the validators of the stored one. A background
+/// subrequest, which Pingora starts to refresh a stale entry that may still be
+/// served (stale-while-revalidate), keeps `ForceExpired`: the request that
+/// started it passed its cache write lock on to the subrequest, and only the
+/// stale-entry path hands that lock back to it. With `ForceMiss` the
+/// subrequest would wait for a lock it holds itself, and so would the client
+/// requests for the entry, until the lock times out.
+fn purged_entry_freshness(is_background_subrequest: bool) -> ForcedFreshness {
+    if is_background_subrequest {
+        ForcedFreshness::ForceExpired
+    } else {
+        ForcedFreshness::ForceMiss
+    }
+}
+
 /// One RFC 9211 `Cache-Status` List member describing what this cache did.
 ///
 /// Callers append this rather than replacing the field: the header carries one
@@ -4114,7 +4132,7 @@ impl ProxyHttp for ZentinelProxy {
     async fn cache_hit_filter(
         &self,
         session: &mut Session,
-        _meta: &CacheMeta,
+        meta: &CacheMeta,
         hit_handler: &mut HitHandler,
         is_fresh: bool,
         ctx: &mut Self::CTX,
@@ -4122,26 +4140,32 @@ impl ProxyHttp for ZentinelProxy {
     where
         Self::CTX: Send + Sync,
     {
-        // Check if this cache entry should be invalidated due to a purge request
-        let req_header = session.req_header();
-        let method = req_header.method.as_str();
-        let path = req_header.uri.path();
-        let host = req_header.uri.host().unwrap_or("localhost");
-        let query = req_header.uri.query();
+        // A purge applies to an entry that was created before it. The entry
+        // is for the URL of this request, whatever the host or method. A
+        // revalidation (304) does not change `created`, so an entry that
+        // was revalidated after a purge is still purged.
+        let url = crate::cache::request_url(&session.req_header().uri);
 
-        // Generate the cache key for this request
-        let cache_key = crate::cache::CacheManager::generate_cache_key(method, host, path, query);
-
-        // Check if this key should be invalidated
-        if self.cache_manager.should_invalidate(&cache_key) {
-            info!(
+        if let Some(reason) = self.cache_manager.invalidation_reason(url, meta.created()) {
+            // Counted, and logged at `debug`: after the limit on purges
+            // kept is passed, every cached entry is invalidated once.
+            self.cache_manager.record_invalidated_hit(reason);
+            debug!(
                 correlation_id = %ctx.trace_id,
                 route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                cache_key = %cache_key,
-                "Cache entry invalidated by purge request"
+                url = %url,
+                reason = reason.as_str(),
+                "Cache entry invalidated by purge"
             );
-            // Force expiration so the entry is refetched from upstream
-            return Ok(Some(ForcedFreshness::ForceExpired));
+            // A client request fetches the response in full, and requests
+            // for the same entry wait on the cache lock for that fetch, as
+            // they do for any miss. A stale-while-revalidate refresh, which
+            // is a background subrequest, revalidates instead: it may get a
+            // 304, which leaves `created` as it was, so the next client
+            // request still finds the entry purged and fetches it in full.
+            return Ok(Some(purged_entry_freshness(
+                session.subrequest_ctx.is_some(),
+            )));
         }
 
         // Track cache hit statistics
@@ -11094,5 +11118,21 @@ mod media_type_essence_tests {
             media_type_essence(b"TEXT/EVENT-STREAM;charset=caf\xc3\xa9"),
             "text/event-stream"
         );
+    }
+}
+
+#[cfg(test)]
+mod purged_entry_tests {
+    use super::purged_entry_freshness;
+    use pingora_cache::ForcedFreshness;
+
+    #[test]
+    fn a_client_request_treats_a_purged_entry_as_absent() {
+        assert_eq!(purged_entry_freshness(false), ForcedFreshness::ForceMiss);
+    }
+
+    #[test]
+    fn a_background_refresh_revalidates_a_purged_entry() {
+        assert_eq!(purged_entry_freshness(true), ForcedFreshness::ForceExpired);
     }
 }
