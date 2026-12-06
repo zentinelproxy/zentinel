@@ -267,7 +267,15 @@ pub struct RouteCacheConfig {
     #[serde(default = "default_cache_ttl")]
     pub default_ttl_secs: u64,
 
-    /// Maximum cacheable response size in bytes
+    /// Largest response the route stores, in bytes (`max-size-bytes`; 10 MiB
+    /// when the `cache` block does not set it). A response whose
+    /// `Content-Length` is larger is sent to the client and not stored; one
+    /// without a `Content-Length` when it reaches the cache, such as a chunked
+    /// one or one the route's `compress` filter compresses, is not counted
+    /// against the limit and is stored.
+    ///
+    /// This is the limit of one response. The size of the cache storage is
+    /// [`CacheStorageConfig::max_size_bytes`].
     #[serde(default = "default_max_cache_size")]
     pub max_size_bytes: usize,
 

@@ -16,6 +16,10 @@
 //!
 //! The rules look at header maps only, so they are unit-testable without a
 //! running proxy. [`record_not_stored`] counts the responses they refuse.
+//!
+//! The same counter takes the responses left out for their size, which are
+//! not a shared-cache rule: [`record_too_large`] counts a response longer than
+//! its route's `max-size-bytes`.
 
 use std::sync::LazyLock;
 
@@ -81,7 +85,8 @@ pub enum NotStorable {
 
 impl NotStorable {
     /// A short, stable name: the `reason` label of the not-stored counter, the
-    /// log field and the cache's no-cache reason. A fixed set of four values.
+    /// log field and the cache's no-cache reason. A fixed set of four values;
+    /// the counter has a fifth, [`TOO_LARGE`], that is not a shared-cache rule.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -93,11 +98,15 @@ impl NotStorable {
     }
 }
 
-/// Responses refused under these rules, by route and reason.
+/// The `reason` label of a response that is longer than its route's
+/// `max-size-bytes`.
+pub const TOO_LARGE: &str = "too_large";
+
+/// Responses refused under these rules or for their size, by route and reason.
 static NOT_STORED: LazyLock<Option<IntCounterVec>> = LazyLock::new(|| {
     register_int_counter_vec!(
         "zentinel_cache_not_stored_total",
-        "Responses the response cache did not store under the shared-cache rules, by reason",
+        "Responses the response cache did not store, by reason: the shared-cache rules, or a length over the route's max-size-bytes",
         &["route", "reason"]
     )
     .map_err(|e| warn!(error = %e, "Failed to register zentinel_cache_not_stored_total"))
@@ -106,13 +115,25 @@ static NOT_STORED: LazyLock<Option<IntCounterVec>> = LazyLock::new(|| {
 
 /// Count a response that was not stored, for `route_id`.
 ///
-/// The `reason` label takes one of four fixed values (see
-/// [`NotStorable::as_str`]); the `route` label is a configured route ID.
+/// The `reason` label takes one of five fixed values: the four of
+/// [`NotStorable::as_str`], and [`TOO_LARGE`] (see [`record_too_large`]). The
+/// `route` label is a configured route ID.
 pub fn record_not_stored(route_id: &str, reason: NotStorable) {
+    count_not_stored(route_id, reason.as_str());
+}
+
+/// Count a response that was not stored because it is longer than the
+/// route's `max-size-bytes`, for `route_id`, under the reason [`TOO_LARGE`].
+///
+/// This is not a rule of [`check_storable`], which looks at header maps only
+/// and does not know the route's limit.
+pub fn record_too_large(route_id: &str) {
+    count_not_stored(route_id, TOO_LARGE);
+}
+
+fn count_not_stored(route_id: &str, reason: &str) {
     if let Some(counter) = NOT_STORED.as_ref() {
-        counter
-            .with_label_values(&[route_id, reason.as_str()])
-            .inc();
+        counter.with_label_values(&[route_id, reason]).inc();
     }
 }
 
@@ -438,6 +459,26 @@ mod tests {
     // Not-stored counter
     // ------------------------------------------------------------------
 
+    /// The value of the not-stored counter for `route` and `reason`, if it has
+    /// been counted.
+    fn counted(route: &str, reason: &str) -> Option<f64> {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.name() == "zentinel_cache_not_stored_total")
+            .flat_map(|family| family.get_metric())
+            .find(|metric| {
+                let label = |name: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value())
+                };
+                label("route") == Some(route) && label("reason") == Some(reason)
+            })
+            .map(|metric| metric.get_counter().value())
+    }
+
     #[test]
     fn not_stored_responses_are_counted_by_route_and_reason() {
         let route = "counter-test-route.example";
@@ -445,26 +486,21 @@ mod tests {
         record_not_stored(route, NotStorable::SetCookie);
         record_not_stored(route, NotStorable::Authorization);
 
-        let counted = |reason: &str| -> Option<f64> {
-            prometheus::gather()
-                .iter()
-                .filter(|family| family.name() == "zentinel_cache_not_stored_total")
-                .flat_map(|family| family.get_metric())
-                .find(|metric| {
-                    let label = |name: &str| {
-                        metric
-                            .get_label()
-                            .iter()
-                            .find(|l| l.name() == name)
-                            .map(|l| l.value())
-                    };
-                    label("route") == Some(route) && label("reason") == Some(reason)
-                })
-                .map(|metric| metric.get_counter().value())
-        };
-        assert_eq!(counted("set_cookie"), Some(2.0));
-        assert_eq!(counted("authorization"), Some(1.0));
-        assert_eq!(counted("vary_any"), None);
+        assert_eq!(counted(route, "set_cookie"), Some(2.0));
+        assert_eq!(counted(route, "authorization"), Some(1.0));
+        assert_eq!(counted(route, "vary_any"), None);
+        assert_eq!(counted(route, "too_large"), None);
+    }
+
+    #[test]
+    fn a_response_over_the_size_limit_is_counted_as_too_large() {
+        let route = "too-large-test-route.example";
+        record_too_large(route);
+        record_too_large(route);
+
+        assert_eq!(counted(route, "too_large"), Some(2.0));
+        assert_eq!(counted(route, "authorization"), None);
+        assert_eq!(counted(route, "set_cookie"), None);
     }
 
     #[test]
@@ -480,6 +516,8 @@ mod tests {
             names,
             ["authorization", "set_cookie", "vary_any", "vary_invalid"]
         );
+        assert_eq!(TOO_LARGE, "too_large");
+        assert!(!names.contains(&TOO_LARGE));
     }
 
     // ------------------------------------------------------------------

@@ -276,7 +276,9 @@ upstreams {
         target "10.0.0.2:8080"
 
         health-check {
-            path "/health"
+            type "http" {
+                path "/health"
+            }
             interval-secs 5
             timeout-secs 2
             unhealthy-threshold 3
