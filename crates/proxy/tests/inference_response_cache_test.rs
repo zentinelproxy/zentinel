@@ -3,8 +3,11 @@
 //! `x-zentinel-cache: hit`, without contacting the provider and without
 //! being counted against the token rate limit; tenants (virtual keys) never
 //! share an entry; requests that sample or stream bypass the cache; the
-//! prompt guardrail still refuses a body the cache holds an answer for; and
-//! a reload empties the cache.
+//! prompt guardrail and an `inspect-first` body agent still refuse a body
+//! the cache holds an answer for; without a virtual key the presented
+//! credential is part of the tenant; a coded entry needs the client's
+//! `Accept-Encoding`; a fallback's response is not stored; and a reload
+//! empties the cache.
 //!
 //! Runs the real binary against a fake provider that counts the requests it
 //! is sent and numbers its answers, with an in-test guardrail agent (v2, over
@@ -22,12 +25,15 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::io::{BufReader as AsyncBufReader, BufWriter};
 use tokio::net::{UnixListener, UnixStream};
+use zentinel_agent_protocol::v2::server::AgentHandlerV2;
 use zentinel_agent_protocol::v2::uds::{
     read_message, write_message, MessageType, UdsCapabilities, UdsEncoding, UdsHandshakeResponse,
 };
+use zentinel_agent_protocol::v2::uds_server::UdsAgentServerV2;
 use zentinel_agent_protocol::v2::{AgentCapabilities, HandshakeResponse};
 use zentinel_agent_protocol::{
-    AgentResponse, GuardrailDetection, GuardrailInspectEvent, GuardrailResponse,
+    AgentResponse, EventType, GuardrailDetection, GuardrailInspectEvent, GuardrailResponse,
+    RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
 mod support;
@@ -37,6 +43,9 @@ const KEY_A: &str = "zk-cache-team-a-41d9";
 const KEY_B: &str = "zk-cache-team-b-7c02";
 const ENV_A: &str = "ZENTINEL_TEST_CACHE_KEY_A";
 const ENV_B: &str = "ZENTINEL_TEST_CACHE_KEY_B";
+
+/// The credential `send` presents when the test names none.
+const CLIENT_AUTH: &str = "Bearer sk-client-default";
 
 /// How long to wait for a reload to be applied.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -109,6 +118,22 @@ fn spawn_provider() -> (u16, Arc<Provider>) {
                     }],
                 })
                 .to_string();
+                if head.split(' ').nth(1).is_some_and(|p| p.contains("/gz/")) {
+                    // A gzip-coded answer.
+                    use flate2::{write::GzEncoder, Compression};
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(reply.as_bytes()).unwrap();
+                    let coded = encoder.finish().unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Encoding: gzip\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        coded.len()
+                    );
+                    let _ = stream.write_all(&coded);
+                    return;
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -214,6 +239,39 @@ async fn guard_connection(stream: UnixStream, guard: Arc<Guard>) -> Option<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Body agent (inspect-first)
+// ---------------------------------------------------------------------------
+
+/// Refuses every request body while `block` is set.
+#[derive(Clone, Default)]
+struct Judge {
+    block: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl AgentHandlerV2 for Judge {
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::new("judge", "Judge", "0.1.0")
+            .with_event(EventType::RequestHeaders)
+            .with_event(EventType::RequestBodyChunk)
+    }
+
+    async fn on_request_headers(&self, _event: RequestHeadersEvent) -> AgentResponse {
+        AgentResponse::default_allow()
+    }
+
+    async fn on_request_body_chunk(&self, _event: RequestBodyChunkEvent) -> AgentResponse {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.block.load(Ordering::SeqCst) {
+            AgentResponse::block(403, Some("refused by judge".to_string()))
+        } else {
+            AgentResponse::default_allow()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
 
@@ -225,6 +283,9 @@ struct Setup {
     provider_port: u16,
     guard: Arc<Guard>,
     guard_socket: PathBuf,
+    judge: Judge,
+    judge_socket: PathBuf,
+    dead_port: u16,
     access_log: PathBuf,
     dir: tempfile::TempDir,
     _rt: tokio::runtime::Runtime,
@@ -238,6 +299,8 @@ fn config(
     metrics_port: u16,
     provider_port: u16,
     guard_socket: &str,
+    judge_socket: &str,
+    dead_port: u16,
     access_log: &str,
     generation: u32,
 ) -> String {
@@ -253,12 +316,27 @@ listeners {{
 }}
 upstreams {{
     upstream "provider" {{ target "127.0.0.1:{provider_port}" }}
+    // Nothing listens here: every request to it fails to connect.
+    upstream "dead" {{ target "127.0.0.1:{dead_port}" }}
 }}
 agents {{
     agent "guard" type="custom" {{
         unix-socket "{guard_socket}"
         events "guardrail"
         timeout-ms 2000
+    }}
+    agent "judge" type="custom" {{
+        unix-socket "{judge_socket}"
+        events "request_headers" "request_body"
+        request-body-mode "inspect-first"
+        timeout-ms 2000
+    }}
+}}
+filters {{
+    filter "judge" {{
+        type "agent"
+        agent "judge"
+        failure-mode "closed"
     }}
 }}
 routes {{
@@ -310,6 +388,11 @@ routes {{
         service-type "inference"
         inference {{
             provider "openai"
+            rate-limit {{
+                tokens-per-minute 600
+                burst-tokens 500
+                estimation-method "chars"
+            }}
             guardrails {{
                 prompt-injection {{
                     enabled #true
@@ -321,6 +404,52 @@ routes {{
                 }}
             }}
             response-cache
+        }}
+    }}
+    // The same checks without a response-cache: limits before guardrails.
+    route "guarded-uncached" {{
+        matches {{ path-prefix "/guarded-uncached/" }}
+        upstream "provider"
+        service-type "inference"
+        inference {{
+            provider "openai"
+            rate-limit {{
+                tokens-per-minute 600
+                burst-tokens 500
+                estimation-method "chars"
+            }}
+            guardrails {{
+                prompt-injection {{
+                    enabled #true
+                    agent "guard"
+                    action "block"
+                    block-status 422
+                    timeout-ms 2000
+                    failure-mode "closed"
+                }}
+            }}
+        }}
+    }}
+    route "judged" {{
+        matches {{ path-prefix "/judged/" }}
+        upstream "provider"
+        service-type "inference"
+        filters "judge"
+        inference {{
+            provider "openai"
+            response-cache
+        }}
+    }}
+    route "fallback" {{
+        matches {{ path-prefix "/fallback/" }}
+        upstream "dead"
+        service-type "inference"
+        inference {{
+            provider "openai"
+            response-cache
+        }}
+        fallback {{
+            fallback-upstream "provider" {{ }}
         }}
     }}
     route "uncached" {{
@@ -361,16 +490,43 @@ fn setup() -> Setup {
         assert!(Instant::now() < deadline, "the guard agent never listened");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let judge = Judge::default();
+    let judge_socket = dir.path().join("judge.sock");
+    let server = UdsAgentServerV2::new("judge", judge_socket.clone(), Box::new(judge.clone()));
+    rt.spawn(async move {
+        let _ = server.run().await;
+    });
+    while !judge_socket.exists() {
+        assert!(Instant::now() < deadline, "the judge agent never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (provider_port, provider) = spawn_provider();
+    let dead_port = {
+        let (listener, port) = listen_local();
+        drop(listener);
+        port
+    };
     let access_log = dir.path().join("access.log");
-    let (socket, log) = (
+    let (socket, judge_path, log) = (
         guard_socket.display().to_string(),
+        judge_socket.display().to_string(),
         access_log.display().to_string(),
     );
     let (proxy, ports) = start_proxy_with(
         dir.path(),
         2,
-        |ports| config(ports[0], ports[1], provider_port, &socket, &log, 0),
+        |ports| {
+            config(
+                ports[0],
+                ports[1],
+                provider_port,
+                &socket,
+                &judge_path,
+                dead_port,
+                &log,
+                0,
+            )
+        },
         |command| {
             command
                 .env(ENV_A, "sk-provider-a")
@@ -385,6 +541,9 @@ fn setup() -> Setup {
         provider_port,
         guard,
         guard_socket,
+        judge,
+        judge_socket,
+        dead_port,
         access_log,
         dir,
         _rt: rt,
@@ -401,6 +560,8 @@ impl Setup {
             self.metrics_port,
             self.provider_port,
             &self.guard_socket.display().to_string(),
+            &self.judge_socket.display().to_string(),
+            self.dead_port,
             &self.access_log.display().to_string(),
             generation,
         );
@@ -449,8 +610,25 @@ impl Response {
     }
 }
 
-/// A POST of `body` (a GET without one) with more request headers.
+/// [`send_raw`], with `Authorization: CLIENT_AUTH` unless `headers` has a
+/// credential header of its own: without a virtual key, a request is only
+/// cached with a credential.
 fn send(port: u16, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> Response {
+    let has_credential = headers.iter().any(|(name, _)| {
+        ["authorization", "x-api-key", "api-key"]
+            .iter()
+            .any(|c| name.eq_ignore_ascii_case(c))
+    });
+    if has_credential {
+        return send_raw(port, path, body, headers);
+    }
+    let mut all = vec![("Authorization", CLIENT_AUTH)];
+    all.extend_from_slice(headers);
+    send_raw(port, path, body, &all)
+}
+
+/// A POST of `body` (a GET without one) with more request headers.
+fn send_raw(port: u16, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> Response {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -778,4 +956,155 @@ fn a_reload_empties_the_cache() {
     let r = send(setup.port, "/chat/completions", Some(&body), &[]);
     assert_eq!(r.cache(), Some("hit"));
     assert_eq!(setup.provider.count(), 2);
+}
+
+/// Without a virtual key the tenant is the client address and the
+/// credential it presented: one address with two provider keys gets two
+/// entries, and a request presenting no credential is not cached.
+#[test]
+fn the_presented_credential_is_part_of_the_tenant() {
+    let setup = setup();
+    let body = chat("Shared address");
+    let a = [("Authorization", "Bearer sk-client-a")];
+    let b = [("Authorization", "Bearer sk-client-b")];
+
+    let r = send(setup.port, "/chat/creds", Some(&body), &a);
+    assert_eq!((r.status, r.cache()), (200, Some("miss")), "{}", r.body);
+    let r = send(setup.port, "/chat/creds", Some(&body), &a);
+    assert_eq!(r.cache(), Some("hit"));
+    assert!(r.body.contains("chatcmpl-1"), "{}", r.body);
+
+    let r = send(setup.port, "/chat/creds", Some(&body), &b);
+    assert_eq!(r.cache(), Some("miss"), "another credential, same address");
+    assert!(r.body.contains("chatcmpl-2"), "{}", r.body);
+    let r = send(
+        setup.port,
+        "/chat/creds",
+        Some(&body),
+        &[("x-api-key", "sk-client-a")],
+    );
+    assert_eq!(r.cache(), Some("miss"), "the same token in another header");
+    assert_eq!(setup.provider.count(), 3);
+
+    for _ in 0..2 {
+        let r = send_raw(setup.port, "/chat/creds", Some(&body), &[]);
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.cache(), Some("bypass"), "no credential");
+    }
+    assert_eq!(setup.provider.count(), 5);
+}
+
+/// A gzip-coded entry is served only to a client that accepts gzip; for
+/// another the request is a miss.
+#[test]
+fn a_coded_entry_needs_the_clients_accept_encoding() {
+    let setup = setup();
+    let body = chat("Compressed please");
+    let gzip = [("Accept-Encoding", "gzip")];
+    let first = send(setup.port, "/chat/gz/c", Some(&body), &gzip);
+    assert_eq!((first.status, first.cache()), (200, Some("miss")));
+    assert_eq!(first.header("content-encoding"), Some("gzip"));
+    let hit = send(setup.port, "/chat/gz/c", Some(&body), &gzip);
+    assert_eq!(hit.cache(), Some("hit"));
+    assert_eq!(hit.header("content-encoding"), Some("gzip"));
+    assert_eq!(hit.body, first.body);
+    assert_eq!(setup.provider.count(), 1);
+
+    for accept in [None, Some("br"), Some("gzip;q=0")] {
+        let headers: Vec<(&str, &str)> = accept
+            .map(|a| vec![("Accept-Encoding", a)])
+            .unwrap_or_default();
+        let r = send(setup.port, "/chat/gz/c", Some(&body), &headers);
+        assert_eq!(r.cache(), Some("miss"), "Accept-Encoding {accept:?}");
+    }
+    assert_eq!(setup.provider.count(), 4);
+}
+
+/// An `inspect-first` body agent decides before a hit is served: a body the
+/// cache holds an answer for is refused once the agent refuses it.
+#[test]
+fn an_inspect_first_agent_runs_before_a_hit() {
+    let setup = setup();
+    let body = chat("Judge me");
+    let r = send(setup.port, "/judged/c", Some(&body), &[]);
+    assert_eq!((r.status, r.cache()), (200, Some("miss")), "{}", r.body);
+    let r = send(setup.port, "/judged/c", Some(&body), &[]);
+    assert_eq!((r.status, r.cache()), (200, Some("hit")), "{}", r.body);
+    assert_eq!(setup.judge.calls.load(Ordering::SeqCst), 2);
+
+    setup.judge.block.store(true, Ordering::SeqCst);
+    let r = send(setup.port, "/judged/c", Some(&body), &[]);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.cache(), None);
+    assert_eq!(setup.provider.count(), 1);
+
+    let metrics = setup.metrics();
+    assert!(
+        metrics.contains(r#"zentinel_inference_cache_hits_total{route="judged"} 1"#),
+        "a refused hit is not counted: {metrics}"
+    );
+}
+
+/// A response from a fallback upstream is not stored under the request's
+/// key.
+#[test]
+fn a_fallback_response_is_not_stored() {
+    let setup = setup();
+    let body = chat("Primary is down");
+    for _ in 0..2 {
+        let r = send(setup.port, "/fallback/c", Some(&body), &[]);
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.header("x-fallback-used"), Some("true"));
+        assert_eq!(r.cache(), Some("miss"));
+    }
+    assert_eq!(setup.provider.count(), 2);
+    let metrics = setup.metrics();
+    assert!(
+        metrics.contains(
+            r#"zentinel_inference_cache_not_stored_total{reason="fallback",route="fallback"} 2"#
+        ),
+        "{metrics}"
+    );
+}
+
+/// Without a response-cache, the token limit refuses a request before the
+/// guardrail is asked; with one, the guardrail is asked first.
+#[test]
+fn only_a_cache_route_runs_the_guardrail_before_the_token_limit() {
+    let setup = setup();
+    let calls = || setup.guard.calls.load(Ordering::SeqCst);
+
+    let r = send(
+        setup.port,
+        "/guarded-uncached/c",
+        Some(&chat(&"a".repeat(1000))),
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(calls(), 1);
+    let r = send(
+        setup.port,
+        "/guarded-uncached/c",
+        Some(&chat(&"b".repeat(1000))),
+        &[],
+    );
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(calls(), 1, "the limit refused it before the guardrail");
+
+    let r = send(
+        setup.port,
+        "/guarded/c",
+        Some(&chat(&"a".repeat(1000))),
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(calls(), 2);
+    let r = send(
+        setup.port,
+        "/guarded/c",
+        Some(&chat(&"b".repeat(1000))),
+        &[],
+    );
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(calls(), 3, "the guardrail ran before the limit");
 }

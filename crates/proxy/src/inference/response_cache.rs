@@ -77,9 +77,64 @@ impl std::fmt::Debug for CacheKey {
 pub enum CacheTenant<'a> {
     /// The name of the request's virtual key.
     Key(&'a str),
-    /// The client address, an IPv6 client by its network, as the
-    /// per-client limits count it.
-    Client(&'a str),
+    /// Without a virtual key: the client address (an IPv6 client by its
+    /// network, as the per-client limits count it) and the SHA-256 of the
+    /// credential the client presented ([`credential_digest`]), so two
+    /// clients behind one address with different provider keys never share
+    /// an entry, and a hit never answers a credential the provider did not
+    /// see.
+    Client {
+        /// The client address.
+        address: &'a str,
+        /// The digest of the presented credential headers.
+        credential: [u8; 32],
+    },
+}
+
+/// The SHA-256 of the credential headers a request presents
+/// (`Authorization`, `x-api-key`, `api-key`), each name and value
+/// length-prefixed, in that order. `None` when it presents none (or only
+/// empty ones): such a request is not cached on a route without a virtual
+/// key, since nothing ties the answer to a credential.
+pub fn credential_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut any = false;
+    for name in super::CLIENT_CREDENTIAL_HEADERS {
+        for value in headers.get_all(name) {
+            let value = value.as_bytes();
+            if value.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            any = true;
+            hasher.update((name.len() as u64).to_be_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value);
+        }
+    }
+    any.then(|| hasher.finalize().into())
+}
+
+/// The request headers that change a provider's answer and so are part of
+/// the key, besides the path (Azure OpenAI's `api-version` is a query
+/// parameter, which the path includes): `anthropic-version` and
+/// `anthropic-beta` for `anthropic`, `openai-organization` and
+/// `openai-project` for `openai`, and all four for `generic`, whose API is
+/// not known.
+pub fn varying_headers(provider: InferenceProvider) -> &'static [&'static str] {
+    const ANTHROPIC: &[&str] = &["anthropic-version", "anthropic-beta"];
+    const OPENAI: &[&str] = &["openai-organization", "openai-project"];
+    const ALL: &[&str] = &[
+        "anthropic-version",
+        "anthropic-beta",
+        "openai-organization",
+        "openai-project",
+    ];
+    match provider {
+        InferenceProvider::Anthropic => ANTHROPIC,
+        InferenceProvider::OpenAi => OPENAI,
+        InferenceProvider::Generic => ALL,
+    }
 }
 
 /// What a cache key is computed from.
@@ -95,6 +150,9 @@ pub struct CacheKeyParts<'a> {
     pub model: Option<&'a str>,
     /// Who the request is made for.
     pub tenant: CacheTenant<'a>,
+    /// The request headers; those [`varying_headers`] names for the
+    /// provider are part of the key.
+    pub headers: &'a HeaderMap,
     /// The request body, parsed.
     pub body: &'a Value,
 }
@@ -125,9 +183,26 @@ pub fn cache_key(parts: &CacheKeyParts<'_>) -> CacheKey {
             field(&mut hasher, b"key");
             field(&mut hasher, name.as_bytes());
         }
-        CacheTenant::Client(addr) => {
+        CacheTenant::Client {
+            address,
+            credential,
+        } => {
             field(&mut hasher, b"client");
-            field(&mut hasher, addr.as_bytes());
+            field(&mut hasher, address.as_bytes());
+            field(&mut hasher, &credential);
+        }
+    }
+    for name in varying_headers(parts.provider) {
+        field(&mut hasher, name.as_bytes());
+        let values: Vec<&[u8]> = parts
+            .headers
+            .get_all(*name)
+            .iter()
+            .map(|v| v.as_bytes())
+            .collect();
+        field(&mut hasher, &(values.len() as u64).to_be_bytes());
+        for value in values {
+            field(&mut hasher, value);
         }
     }
     let mut body = Vec::new();
@@ -379,6 +454,8 @@ pub enum NotStored {
     Reloaded,
     /// The entry is larger than the whole store.
     TooLarge,
+    /// Its expiry is past what the clock can represent.
+    Ttl,
 }
 
 impl NotStored {
@@ -387,6 +464,7 @@ impl NotStored {
         match self {
             NotStored::Reloaded => "reload",
             NotStored::TooLarge => "too_large",
+            NotStored::Ttl => "ttl",
         }
     }
 }
@@ -510,6 +588,9 @@ impl InferenceResponseCache {
         if size > inner.max_bytes {
             return Err(NotStored::TooLarge);
         }
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return Err(NotStored::Ttl);
+        };
         inner.remove(&key);
         let mut evicted = 0;
         while inner.bytes + size > inner.max_bytes {
@@ -529,7 +610,7 @@ impl InferenceResponseCache {
             Entry {
                 response: Arc::new(response),
                 size,
-                expires_at: now + ttl,
+                expires_at,
                 generation,
                 last_use: tick,
             },
@@ -547,8 +628,9 @@ impl InferenceResponseCache {
     /// new size. Called on every configuration reload.
     pub fn reset(&self, max_bytes: usize) {
         let mut inner = self.inner.lock();
-        inner.entries.clear();
-        inner.order.clear();
+        // Replaced rather than cleared, so the memory they held is released.
+        inner.entries = HashMap::new();
+        inner.order = BTreeMap::new();
         inner.bytes = 0;
         inner.max_bytes = max_bytes;
         inner.generation += 1;
@@ -638,7 +720,20 @@ mod tests {
             path: "/v1/chat/completions",
             model: Some("gpt-4o"),
             tenant,
+            headers: no_headers(),
             body,
+        }
+    }
+
+    fn no_headers() -> &'static HeaderMap {
+        static EMPTY: std::sync::OnceLock<HeaderMap> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HeaderMap::new)
+    }
+
+    fn client(address: &str, credential: u8) -> CacheTenant<'_> {
+        CacheTenant::Client {
+            address,
+            credential: [credential; 32],
         }
     }
 
@@ -655,7 +750,7 @@ mod tests {
             r#"{ "messages" : [ { "content" : "hi", "role" : "user" } ],
                  "temperature" : 0, "model" : "gpt-4o" }"#,
         );
-        let tenant = CacheTenant::Client("10.0.0.1");
+        let tenant = client("10.0.0.1", 1);
         assert_eq!(cache_key(&parts(&a, tenant)), cache_key(&parts(&b, tenant)));
     }
 
@@ -664,7 +759,7 @@ mod tests {
         let a = parse(r#"{"model":"m","temperature":0,"messages":[],"user":"a"}"#);
         let b = parse(r#"{"model":"m","temperature":0,"messages":[],"user":"b"}"#);
         let c = parse(r#"{"model":"m","temperature":0,"messages":[]}"#);
-        let tenant = CacheTenant::Client("10.0.0.1");
+        let tenant = client("10.0.0.1", 1);
         let keys = [&a, &b, &c].map(|body| cache_key(&parts(body, tenant)));
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
@@ -681,8 +776,9 @@ mod tests {
         let keys = [
             CacheTenant::Key("team-a"),
             CacheTenant::Key("team-b"),
-            CacheTenant::Client("team-a"),
-            CacheTenant::Client("10.0.0.1"),
+            client("team-a", 1),
+            client("10.0.0.1", 1),
+            client("10.0.0.1", 2),
         ]
         .map(|tenant| cache_key(&parts(&body, tenant)));
         for (i, a) in keys.iter().enumerate() {
@@ -741,6 +837,62 @@ mod tests {
             })
         );
         assert_eq!(key, cache_key(&base));
+    }
+
+    #[test]
+    fn the_presented_credential_is_digested() {
+        let with = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, HeaderValue::from_static(value));
+            }
+            credential_digest(&headers)
+        };
+        assert_eq!(with(&[]), None);
+        assert_eq!(with(&[("authorization", " ")]), None);
+        assert_eq!(with(&[("x-other", "k")]), None);
+        let a = with(&[("authorization", "Bearer a")]).unwrap();
+        let b = with(&[("authorization", "Bearer b")]).unwrap();
+        let a_as_api_key = with(&[("x-api-key", "Bearer a")]).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, a_as_api_key);
+        assert_eq!(a, with(&[("authorization", "Bearer a")]).unwrap());
+    }
+
+    #[test]
+    fn the_providers_varying_headers_count() {
+        let body = parse(r#"{"model":"m","temperature":0}"#);
+        let tenant = CacheTenant::Key("k");
+        let mut headers = HeaderMap::new();
+        headers.insert("openai-organization", HeaderValue::from_static("org-1"));
+        let base = parts(&body, tenant);
+        let with_org = CacheKeyParts {
+            headers: &headers,
+            ..base
+        };
+        assert_ne!(cache_key(&base), cache_key(&with_org));
+        // Not a header the OpenAI key reads.
+        let mut other = HeaderMap::new();
+        other.insert("anthropic-beta", HeaderValue::from_static("x"));
+        assert_eq!(
+            cache_key(&base),
+            cache_key(&CacheKeyParts {
+                headers: &other,
+                ..base
+            })
+        );
+        // It is one the Anthropic key reads.
+        let anthropic = CacheKeyParts {
+            provider: InferenceProvider::Anthropic,
+            ..base
+        };
+        assert_ne!(
+            cache_key(&anthropic),
+            cache_key(&CacheKeyParts {
+                headers: &other,
+                ..anthropic
+            })
+        );
     }
 
     #[test]

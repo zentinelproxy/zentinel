@@ -481,7 +481,7 @@ response-cache {
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `ttl-seconds` | `u64` | `300` | How long a stored response is served. `0` is an error |
+| `ttl-seconds` | `u64` | `300` | How long a stored response is served. `0`, or more than `2592000` (30 days), is an error |
 | `max-entry-bytes` | `usize` | `1048576` | The largest response body stored; a larger one is passed on and not stored. `0`, or more than the top-level `inference-cache { max-size-bytes }`, is an error |
 | `cache-sampled` | `bool` | `false` | Also cache requests that sample: `temperature` above `0`, or unset (the providers' default is above `0`) |
 

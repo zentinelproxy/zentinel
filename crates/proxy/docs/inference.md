@@ -686,12 +686,31 @@ are evicted to make room. Each entry is served for its route's `ttl-seconds`.
 **Identical.** The key of an entry is the SHA-256 of the route, the provider,
 the request path (with its query), the model as requested (the `x-model` /
 `x-model-id` header, else the body's `model`, before any model mapping), the
-tenant, and the body with the keys of every JSON object sorted and whitespace
-removed. Key order and spacing do not matter; every field of the body does,
-including `user`, `seed` and `tools`. The tenant is the virtual key's name on
-a route with [keys](#virtual-keys), else the client address (an IPv6 client by
-its network, as the per-client limits count it). Tenants never share an
-entry: two keys asking the same thing each get their own answer.
+tenant, the request headers that change the provider's answer, and the body
+with the keys of every JSON object sorted and whitespace removed. Key order and
+spacing do not matter; every field of the body does, including `user`, `seed`
+and `tools`. Tenants never share an entry: two keys asking the same thing each
+get their own answer.
+
+The tenant is the virtual key's name on a route with [keys](#virtual-keys).
+Without one (a route without `keys`, or a request let through by
+`unknown-key "pass"`), it is the client address (an IPv6 client by its
+network, as the per-client limits count it) and a SHA-256 of the credential
+the client presented (`Authorization`, `x-api-key` and `api-key`). Clients
+behind one address (NAT, a load balancer) with different provider keys get
+different entries, and a hit never answers a credential the provider has not
+seen. A request presenting no credential is not cached on such a route (a
+bypass).
+
+The headers that are part of the key depend on the provider:
+
+| `provider` | Headers |
+|------------|---------|
+| `anthropic` | `anthropic-version`, `anthropic-beta` |
+| `openai` | `openai-organization`, `openai-project` |
+| `generic` | all four |
+
+Azure OpenAI's `api-version` is a query parameter, which the path includes.
 
 **Cached requests.** A `POST` whose body is a JSON object, without a
 `Content-Encoding`, with `stream` absent or `false`, and with `temperature`
@@ -701,9 +720,10 @@ a `temperature` above `0`: such a request is not meant to give the same answer
 twice, and is cached only with `cache-sampled #true`. Every other request
 bypasses the cache and is sent to the provider as before.
 
-**Stored responses.** A `200` with a JSON content type (`application/json` or
-`*/*+json`) that is not an event stream, and whose body is at most
-`max-entry-bytes`. It is stored as the client received it, after the route's
+**Stored responses.** A `200` from the route's own upstream (not a fallback)
+with a JSON content type (`application/json` or `*/*+json`) that is not an
+event stream, whose body is at most `max-entry-bytes` and, unless it is coded,
+parses as JSON. It is stored as the client received it, after the route's
 response agents, so a hit answers what the miss did. Only its `content-type`
 and `content-encoding` are kept: `set-cookie`, the provider's rate-limit
 headers and request ids are not. A response with a `content-encoding` is
@@ -724,7 +744,9 @@ body. On a route with a `response-cache` the request goes through:
 
 A hit is answered once all of these have allowed the request. On these routes
 the guardrails therefore run before the token limits; routes without a
-`response-cache` keep the order described above. A route with a
+`response-cache` keep the order described above. A client refused by its token
+limit on a cache route has still been through the prompt and PII guardrails,
+so their agents are called for it. A route with a
 `response-cache` whose filters send request bodies to agents is refused at
 load unless those agents use `request-body-mode "inspect-first"`: in the other
 modes an agent sees the body only as it is forwarded upstream, which a hit
@@ -735,8 +757,11 @@ never is.
 response-header policy and response filters applied. No upstream is
 contacted, no provider credential is set, and nothing is counted against the
 token rate limit, the budget or cost attribution. Responses to other requests
-on the route carry `x-zentinel-cache: miss` or `bypass`. The access log has
-`cache` (`hit`, `miss` or `bypass`) on every request of the route.
+on the route that reach the provider carry `x-zentinel-cache: miss` or
+`bypass`. Responses the proxy writes itself (a refusal by a key, a guardrail, a
+limit or an agent, or an error when no upstream answers) carry no
+`x-zentinel-cache`. The access log has `cache` (`hit`, `miss` or `bypass`) on
+the requests the cache looked up, and none on a refused one.
 
 **Reload.** Every reload, and every rollback, empties the store, so a changed
 guardrail, key or route never serves an answer stored under the old
@@ -752,9 +777,11 @@ there is no request coalescing.
 responses stored, and `zentinel_inference_cache_not_stored_total{route,
 reason}` the responses to misses that were not: `status` (not `200`),
 `streamed` (an event stream), `content_type` (not JSON), `too_large` (over
-`max-entry-bytes`, or larger than the whole store), `reload` (the
-configuration was reloaded while it was in flight) or `incomplete` (the
-response did not finish). `zentinel_inference_cache_evictions_total` counts
+`max-entry-bytes`, or larger than the whole store), `fallback` (it came from a
+fallback upstream, which the key does not name), `reload` (the configuration
+was reloaded while it was in flight), `incomplete` (the response did not
+finish, or an uncoded body is not valid JSON) or `ttl` (its expiry cannot be
+represented). `zentinel_inference_cache_evictions_total` counts
 the entries evicted to make room, and `zentinel_inference_cache_bytes` is what
 the store holds.
 

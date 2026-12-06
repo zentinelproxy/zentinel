@@ -135,12 +135,17 @@ for details.
   earlier one from memory, without the provider, with `x-zentinel-cache: hit`
   (`miss` or `bypass` otherwise, and `cache` in the access log). Off unless
   written. The key is the SHA-256 of the route, provider, path, requested
-  model, tenant (the virtual key's name, else the client address) and the body
-  with JSON keys sorted and whitespace removed; tenants never share an entry.
+  model, tenant (the virtual key's name; without one, the client address and a
+  hash of the credential the client presented), the provider's
+  response-affecting headers (`anthropic-version`, `anthropic-beta`,
+  `openai-organization`, `openai-project`) and the body with JSON keys sorted
+  and whitespace removed; tenants never share an entry, and a request without a
+  virtual key or a credential is not cached.
   Only non-streamed `POST`s with `temperature` set to `0` are cached
   (`cache-sampled #true` also caches sampling requests), and only `200` JSON
   responses up to `max-entry-bytes` (default 1 MiB) are stored, as the client
-  received them, with only `content-type` and `content-encoding`. A hit is
+  received them, with only `content-type` and `content-encoding` (a fallback's
+  response is not stored). A hit is
   counted against neither the token rate limit, the budget nor cost
   attribution. All routes share one store, bounded by the new top-level
   `inference-cache { max-size-bytes }` (default 64 MiB) with least-recently-used

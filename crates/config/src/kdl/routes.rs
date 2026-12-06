@@ -6009,6 +6009,12 @@ mod tests {
         fn values_that_cache_nothing_are_errors() {
             let error = validation_error(INFERENCE, "response-cache { ttl-seconds 0 }", "");
             assert!(error.contains("'ttl-seconds' is 0"), "{error}");
+            let error = validation_error(INFERENCE, "response-cache { ttl-seconds 2592001 }", "");
+            assert!(error.contains("at most 2592000 (30 days)"), "{error}");
+            config_with(INFERENCE, "response-cache { ttl-seconds 2592000 }", "")
+                .unwrap()
+                .validate()
+                .expect("30 days is allowed");
             let error = validation_error(INFERENCE, "response-cache { max-entry-bytes 0 }", "");
             assert!(error.contains("'max-entry-bytes' is 0"), "{error}");
             let error = validation_error(

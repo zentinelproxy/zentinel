@@ -22,8 +22,8 @@ use tracing::{debug, trace};
 
 use crate::inference::get_inference_metrics;
 use crate::inference::response_cache::{
-    accepts_encoding, cache_key, request_cacheability, response_storability, CacheKeyParts,
-    CacheOutcome, CacheTenant, CachedResponse, InferenceCacheRequest, PendingStore,
+    accepts_encoding, cache_key, credential_digest, request_cacheability, response_storability,
+    CacheKeyParts, CacheOutcome, CacheTenant, CachedResponse, InferenceCacheRequest, PendingStore,
     CACHE_STATUS_HEADER,
 };
 
@@ -89,24 +89,35 @@ impl ZentinelProxy {
         };
         let req = session.req_header();
         let body = ctx.validated_request_body.clone().unwrap_or_default();
-        let value =
-            match request_cacheability(&req.method, &req.headers, &body, cache.cache_sampled) {
-                Ok(value) => value,
-                Err(reason) => {
-                    trace!(
-                        correlation_id = %ctx.trace_id,
-                        route_id = route_label(ctx),
-                        reason,
-                        "Inference request bypasses the response cache"
-                    );
-                    ctx.inference_cache = Some(InferenceCacheRequest {
-                        outcome: CacheOutcome::Bypass,
-                        hit: None,
-                        pending: None,
-                    });
-                    return false;
-                }
-            };
+        // Without a virtual key, the tenant is the client address and the
+        // credential it presented; a request presenting none is not cached.
+        let credential = match ctx.inference_virtual_key {
+            Some(_) => Ok(None),
+            None => credential_digest(&req.headers)
+                .map(Some)
+                .ok_or("no_credential"),
+        };
+        let checked = credential.and_then(|credential| {
+            request_cacheability(&req.method, &req.headers, &body, cache.cache_sampled)
+                .map(|value| (value, credential))
+        });
+        let (value, credential) = match checked {
+            Ok(checked) => checked,
+            Err(reason) => {
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = route_label(ctx),
+                    reason,
+                    "Inference request bypasses the response cache"
+                );
+                ctx.inference_cache = Some(InferenceCacheRequest {
+                    outcome: CacheOutcome::Bypass,
+                    hit: None,
+                    pending: None,
+                });
+                return false;
+            }
+        };
 
         // The model as requested, before any model mapping: a model header
         // first, as model routing reads it, else the body's `model`.
@@ -117,9 +128,15 @@ impl ZentinelProxy {
                 .map(str::to_string)
         });
         let client_key = self.rate_limit_manager.client_key(&ctx.client_ip);
-        let tenant = match ctx.inference_virtual_key.as_ref() {
-            Some(key) => CacheTenant::Key(key.name()),
-            None => CacheTenant::Client(&client_key),
+        let tenant = match (ctx.inference_virtual_key.as_ref(), credential) {
+            (Some(key), _) => CacheTenant::Key(key.name()),
+            (None, Some(credential)) => CacheTenant::Client {
+                address: &client_key,
+                credential,
+            },
+            // Not reached: a request without a key or a credential
+            // bypassed above.
+            (None, None) => return false,
         };
         let path = match req.uri.query() {
             Some(query) => format!("{}?{}", req.uri.path(), query),
@@ -132,6 +149,7 @@ impl ZentinelProxy {
             path: &path,
             model: model.as_deref(),
             tenant,
+            headers: &req.headers,
             body: &value,
         });
         let generation = ctx.inference_cache_generation;
@@ -265,6 +283,11 @@ impl ZentinelProxy {
         response: &mut ResponseHeader,
         ctx: &mut RequestContext,
     ) {
+        // A response from a fallback upstream answers another upstream (and
+        // maybe another model) than the request's key names.
+        let from_fallback = ctx.fallback_attempt > 0
+            || ctx.original_upstream.is_some()
+            || ctx.model_mapping_applied.is_some();
         let Some(cache) = ctx.inference_cache.as_mut() else {
             return;
         };
@@ -274,6 +297,11 @@ impl ZentinelProxy {
         let Some(pending) = cache.pending.as_mut() else {
             return;
         };
+        if from_fallback {
+            cache.pending = None;
+            record_not_stored(ctx, "fallback");
+            return;
+        }
         match response_storability(
             response.status.as_u16(),
             &response.headers,
@@ -325,9 +353,21 @@ impl ZentinelProxy {
         else {
             return;
         };
+        let headers = pending.headers.unwrap_or_default();
+        // A body that is not coded is JSON (its content type says so): one
+        // that does not parse was cut short, and is not stored.
+        if headers.content_encoding.is_none()
+            && serde_json::from_slice::<serde::de::IgnoredAny>(&pending.body).is_err()
+        {
+            record_not_stored(ctx, "incomplete");
+            return;
+        }
+        let mut body = pending.body;
+        // Only what the body takes is held, not the buffer's spare room.
+        body.shrink_to_fit();
         let response = CachedResponse {
-            body: Bytes::from(pending.body),
-            headers: pending.headers.unwrap_or_default(),
+            body: Bytes::from(body),
+            headers,
         };
         let body_bytes = response.body.len();
         match self.inference_cache.insert(

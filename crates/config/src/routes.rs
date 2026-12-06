@@ -768,6 +768,9 @@ pub struct InferenceConfig {
 /// Default `ttl-seconds` of an inference `response-cache`: 5 minutes.
 pub const DEFAULT_INFERENCE_CACHE_TTL_SECS: u64 = 300;
 
+/// Largest `ttl-seconds` of an inference `response-cache`: 30 days.
+pub const MAX_INFERENCE_CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// Default `max-entry-bytes` of an inference `response-cache`: 1 MiB.
 pub const DEFAULT_INFERENCE_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
@@ -791,7 +794,9 @@ fn default_inference_cache_max_size_bytes() -> usize {
 /// provider.
 ///
 /// Identical means the same route, provider, request path, requested model,
-/// tenant (the virtual key's name, else the client address) and request body,
+/// tenant (the virtual key's name; without one, the client address and a hash
+/// of the credential the client presented), the provider's response-affecting
+/// request headers and request body,
 /// compared with JSON object keys sorted and whitespace removed. Tenants never
 /// share an entry. Only non-streamed requests with `temperature` set to `0`
 /// are cached, unless `cache_sampled` is set; only `200` JSON responses that
@@ -800,7 +805,8 @@ fn default_inference_cache_max_size_bytes() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InferenceResponseCacheConfig {
-    /// How long a stored response is served, in seconds.
+    /// How long a stored response is served, in seconds. At most
+    /// [`MAX_INFERENCE_CACHE_TTL_SECS`].
     #[serde(default = "default_inference_cache_ttl_secs")]
     pub ttl_seconds: u64,
 
@@ -827,6 +833,13 @@ impl InferenceResponseCacheConfig {
                  the cache. Remove the response-cache block to turn caching off"
                     .to_string(),
             );
+        }
+        if self.ttl_seconds > MAX_INFERENCE_CACHE_TTL_SECS {
+            errors.push(format!(
+                "inference response-cache 'ttl-seconds' is {}: at most \
+                 {MAX_INFERENCE_CACHE_TTL_SECS} (30 days)",
+                self.ttl_seconds
+            ));
         }
         if self.max_entry_bytes == 0 {
             errors.push(
