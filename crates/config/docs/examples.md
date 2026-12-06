@@ -118,8 +118,9 @@ upstreams {
         load-balancing "weighted-round-robin"
 
         health-check {
-            type "http"
-            path "/health"
+            type "http" {
+                path "/health"
+            }
             interval-secs 10
             timeout-secs 5
             healthy-threshold 2
@@ -139,7 +140,7 @@ routes {
         }
         upstream "api-cluster"
         retry-policy {
-            max-retries 2
+            max-attempts 3
         }
     }
 }
@@ -360,16 +361,14 @@ schema-version "1.0"
 agents {
     agent "auth-agent" {
         type "auth"
-        transport {
-            grpc {
-                address "localhost:50051"
-            }
+        grpc {
+            address "http://localhost:50051"
         }
         events "request-headers"
         timeout-ms 100
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
 }
@@ -652,9 +651,7 @@ routes {
 agents {
     agent "ws-filter" {
         type "custom"
-        transport {
-            unix-socket "/var/run/ws-filter.sock"
-        }
+        unix-socket "/var/run/ws-filter.sock"
         events "websocket-frame"
         timeout-ms 10
     }

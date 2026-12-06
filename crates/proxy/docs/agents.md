@@ -56,16 +56,14 @@ agents {
     // Unix Domain Socket transport
     agent "waf-agent" {
         type "waf"
-        transport {
-            unix-socket "/var/run/waf-agent.sock"
-        }
+        unix-socket "/var/run/waf-agent.sock"
         events "request-headers" "request-body"
         timeout-ms 50
         max-request-body-bytes 1048576
 
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
     // Body inspection limits: bodies larger than max-request-body-bytes /
@@ -86,13 +84,10 @@ agents {
     // gRPC transport
     agent "auth-agent" {
         type "auth"
-        transport {
-            grpc {
-                address "localhost:50051"
-                tls {
-                    insecure-skip-verify #false
-                    ca-cert "/etc/ssl/certs/ca.crt"
-                }
+        grpc {
+            address "https://localhost:50051"
+            tls {
+                ca-cert "/etc/ssl/certs/ca.crt"
             }
         }
         events "request-headers"
@@ -101,7 +96,7 @@ agents {
 
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
 }
@@ -401,7 +396,8 @@ Each agent has an independent circuit breaker:
 │   Config:                                               │
 │   - failure_threshold: 5                                │
 │   - success_threshold: 2                                │
-│   - timeout_secs: 30                                    │
+│   - timeout_seconds: 30                                 │
+│   - half_open_max_requests: 1                           │
 │                                                         │
 └────────────────────────────────────────────────────────┘
 ```
@@ -476,11 +472,8 @@ holds a request, and what it buffered for the agent, for at most `timeout-ms`.
 agent "waf-agent" {
     events "request-headers" "request-body"
 
-    body-handling {
-        mode "buffer"
-        max-bytes 1048576  // 1MB limit
-        content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data"
-    }
+    request-body-mode "buffer"
+    max-request-body-bytes 1048576  // 1MB limit
 }
 ```
 
@@ -668,21 +661,16 @@ Complete configuration for WAF agent:
 agents {
     agent "waf-agent" {
         type "waf"
-        transport {
-            unix-socket "/var/run/waf-agent.sock"
-        }
+        unix-socket "/var/run/waf-agent.sock"
         events "request-headers" "request-body"
         timeout-ms 50
 
-        body-handling {
-            mode "buffer"
-            max-bytes 1048576
-            content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data" "text/xml" "application/xml"
-        }
+        request-body-mode "buffer"
+        max-request-body-bytes 1048576
 
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
 
         connection-pool {
@@ -722,12 +710,10 @@ Complete configuration for authentication agent:
 agents {
     agent "auth-agent" {
         type "auth"
-        transport {
-            grpc {
-                address "localhost:50051"
-                tls {
-                    ca-cert "/etc/ssl/certs/ca.crt"
-                }
+        grpc {
+            address "https://localhost:50051"
+            tls {
+                ca-cert "/etc/ssl/certs/ca.crt"
             }
         }
         events "request-headers"
@@ -736,7 +722,7 @@ agents {
 
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
 }
