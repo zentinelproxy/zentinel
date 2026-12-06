@@ -294,6 +294,7 @@ impl CacheManager {
 - Stale-if-error support
 - Cache entries are keyed by route, method, host, path and query. Two routes that match the same host, path and query keep separate entries. The host is normalized the same way as for route matching (port and trailing dot removed, lowercased), so requests for different hosts never share an entry. `HEAD` shares the entry of `GET`; any other cacheable method has its own. The key components are length-prefixed, so no two different requests encode to the same key.
 - Path and extension-based cache exclusions (`exclude-extensions`, `exclude-paths`)
+- A route's `max-size-bytes` (`CacheConfig::max_size_bytes`, 10 MiB by default) limits the responses it stores: `response_cache_filter` compares the response's `Content-Length` with it and returns `NoCacheReason::ResponseTooLarge` for a longer one, which is sent to the client and not stored. A response without a `Content-Length` when it reaches the cache, such as a chunked one or one the route's `compress` filter compresses, is not counted against the limit; a refusal is counted in `zentinel_cache_not_stored_total` as `too_large` (`cache_policy::record_too_large`) and logged at `debug`. Pingora's `HttpCache::set_max_file_size_bytes` is not used: with the `memory` and `hybrid` storages, which stream a miss to the client from the cache, it fails the client's request once the limit is passed.
 - A configuration reload registers the settings of every route again: `add_listed` registers the routes of the new configuration under one lock, replacing a route's settings and adding a new route's before the new routes go live, and `remove_unlisted` drops the settings of the routes the new configuration no longer lists after they are gone. Responses already stored, the purge state and the statistics are not touched
 
 ### `cache_policy`
@@ -305,10 +306,12 @@ pub fn check_storable(authorization: RequestAuthorization, response: &HeaderMap)
 pub fn cache_control_forbids_storing(response: &HeaderMap) -> bool;
 pub fn variance(response: &HeaderMap, request: &HeaderMap) -> Option<HashBinary>;
 pub fn record_not_stored(route_id: &str, reason: NotStorable);
+pub fn record_too_large(route_id: &str);
 ```
 
 - `check_storable` is called from `response_cache_filter`. A response to a request with `Authorization` is stored only if its `Cache-Control` has `public`, `s-maxage` or `must-revalidate`; a response with `Set-Cookie` or `Vary: *` is not stored. `Authorization` is judged as the client sent it: `request_filter` notes it in `ctx.client_authorization` before agents can change the headers, and the request's headers at response time are also checked.
 - A refusal is counted with `record_not_stored` (`zentinel_cache_not_stored_total{route, reason}`), logged at `debug` as `reason`, and returned to Pingora as `NoCacheReason::Custom`. The reason is one of `authorization`, `set_cookie`, `vary_any`, `vary_invalid`.
+- `record_too_large` counts a response left out for being longer than the route's `max-size-bytes`, under a fifth reason, `too_large` (`cache_policy::TOO_LARGE`). It is not a rule of `check_storable`, which sees header maps only; `response_cache_filter` makes the check and returns `NoCacheReason::ResponseTooLarge`, not `Custom`.
 - `cache_control_forbids_storing` finds `no-store`, `no-cache` and `private` by directive name on every `Cache-Control` line.
 - `variance` is called from `cache_vary_filter`. It hashes the values of the request headers that the response's `Vary` names, so a response is kept once per combination of values. `None` means the response has no `Vary`.
 

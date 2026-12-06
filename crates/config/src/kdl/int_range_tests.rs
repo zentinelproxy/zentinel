@@ -618,6 +618,23 @@ fn the_largest_value_of_the_type_loads_unchanged() {
 }
 
 #[test]
+fn a_route_cache_block_without_max_size_bytes_has_the_default_of_10_mib() {
+    let max_size_bytes = |inner: &str| {
+        let config = load(&document(Ctx::RouteCache, inner)).expect("the cache block loads");
+        config.routes[0]
+            .policies
+            .cache
+            .as_ref()
+            .map(|c| c.max_size_bytes)
+    };
+    assert_eq!(max_size_bytes("enabled #true"), Some(10_485_760));
+    assert_eq!(
+        max_size_bytes("enabled #true\n max-size-bytes 2048"),
+        Some(2048)
+    );
+}
+
+#[test]
 fn a_zero_for_a_setting_that_took_it_still_loads() {
     // Ranges are the type's own: a zero that loaded before still does, and its
     // meaning is left to the setting's own checks.

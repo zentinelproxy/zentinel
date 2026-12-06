@@ -1343,7 +1343,6 @@ impl ZentinelProxy {
                 zentinel_config::ServiceType::Static => CacheConfig {
                     enabled: true,
                     default_ttl_secs: 3600,
-                    max_size_bytes: 50 * 1024 * 1024, // 50MB for static
                     stale_while_revalidate_secs: 60,
                     stale_if_error_secs: 300,
                     ..Default::default()
