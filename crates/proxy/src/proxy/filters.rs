@@ -356,10 +356,10 @@ struct RedirectOrigin<'a> {
     /// header the client could set to say otherwise. A request in origin-form
     /// has no scheme of its own.
     scheme: &'a str,
-    /// The scheme of the client's connection to the listener, `http` or
-    /// `https`. It is not `scheme` when a trusted proxy that ends TLS sits
-    /// between the client and the listener.
-    connection_scheme: &'a str,
+    /// Whether the peer is in the listener's `trusted-proxies`: a load
+    /// balancer or CDN, which the client reached on a port of its own, not the
+    /// listener's.
+    trusted_peer: bool,
     /// `host[:port]` the request is addressed to: the URI's authority (the
     /// HTTP/2 `:authority`), else the `Host` header.
     authority: Option<&'a str>,
@@ -435,9 +435,10 @@ fn well_known_port(scheme: &str) -> Option<u16> {
 ///   listener's, and none there means the scheme's default. A scheme without a
 ///   well-known port, such as `ws`, takes the listener's or authority's port
 ///   too. The port is left out when it is the scheme's well-known one.
-///   The listener's port is not used when the client's scheme is not the
-///   connection's (a trusted proxy that ends TLS): the client did not reach
-///   the listener on it, so the port is then the scheme's default.
+///   The listener's port is not used for a request from a trusted proxy,
+///   whether or not it changes the scheme (an LB on 80 or 443 forwarding to
+///   the listener on 8080 or 8443): the client did not reach the listener on
+///   it, so the port is then the scheme's default.
 ///
 /// The request's query string is not part of the `Location`.
 fn redirect_location(origin: RedirectOrigin<'_>, path: &str, redirect: &RedirectFilter) -> String {
@@ -450,10 +451,10 @@ fn redirect_location(origin: RedirectOrigin<'_>, path: &str, redirect: &Redirect
         .or_else(|| authority.as_ref().map(|a| a.host.as_str()))
         .unwrap_or("localhost");
 
-    let listener_port = if origin.scheme == origin.connection_scheme {
-        origin.listener_port
-    } else {
+    let listener_port = if origin.trusted_peer {
         None
+    } else {
+        origin.listener_port
     };
     let unset_port = if redirect.authority_port {
         authority.as_ref().and_then(|a| a.port)
@@ -499,7 +500,7 @@ async fn apply_redirect(
         // `early_request_filter` resolved it; the connection's own is the
         // answer for a peer that has no IP address.
         scheme: ctx.scheme.unwrap_or(connection_scheme),
-        connection_scheme,
+        trusted_peer: ctx.trusted_peer,
         authority: authority.as_deref(),
         listener_port: session
             .downstream_session
@@ -1967,7 +1968,7 @@ mod tests {
     mod redirect_location {
         use super::*;
 
-        /// A request whose client used the connection's own scheme.
+        /// A request from a peer that is not a trusted proxy.
         fn origin<'a>(
             scheme: &'a str,
             authority: Option<&'a str>,
@@ -1975,7 +1976,7 @@ mod tests {
         ) -> RedirectOrigin<'a> {
             RedirectOrigin {
                 scheme,
-                connection_scheme: scheme,
+                trusted_peer: false,
                 authority,
                 listener_port: Some(listener_port),
             }
@@ -2308,58 +2309,83 @@ mod tests {
             assert_eq!(got, "https://login.example/old");
         }
 
-        /// A trusted proxy that ends TLS: the client used `https` (on 443),
-        /// the proxy spoke plain HTTP to a listener on 8080. That port is not
-        /// the one the client used, so the `Location` has the scheme's own.
+        /// A request from a trusted proxy (a load balancer on 80 or 443) to a
+        /// listener on another port: the listener's port is not the one the
+        /// client used, whether or not the proxy changed the scheme, so the
+        /// `Location` has the scheme's default.
         #[test]
-        fn a_client_scheme_that_is_not_the_connections_gets_no_listener_port() {
-            let ends_tls = RedirectOrigin {
-                scheme: "https",
-                connection_scheme: "http",
-                authority: Some("example.com"),
-                listener_port: Some(8080),
+        fn a_request_from_a_trusted_proxy_gets_no_listener_port() {
+            let trusted = |scheme, authority, listener_port| RedirectOrigin {
+                trusted_peer: true,
+                ..origin(scheme, authority, listener_port)
             };
-            let with_port_written = RedirectOrigin {
-                authority: Some("example.com:8080"),
-                ..ends_tls
-            };
-            // The reverse, `http` over a TLS connection, is no more the
-            // listener's port.
-            let adds_tls = RedirectOrigin {
-                scheme: "http",
-                connection_scheme: "https",
-                ..ends_tls
+            let cases = [
+                // Plain on 80 to the listener on 8080; TLS on 443 re-encrypted
+                // to the listener on 8443.
+                (
+                    trusted("http", Some("example.com"), 8080),
+                    "http://example.com/old",
+                ),
+                (
+                    trusted("https", Some("example.com"), 8443),
+                    "https://example.com/old",
+                ),
+                // TLS ended at the proxy: the client's scheme is not the
+                // listener's connection's.
+                (
+                    trusted("https", Some("example.com"), 8080),
+                    "https://example.com/old",
+                ),
+                (
+                    trusted("http", Some("example.com"), 8443),
+                    "http://example.com/old",
+                ),
+                // What the client wrote does not get in either.
+                (
+                    trusted("https", Some("example.com:8080"), 8080),
+                    "https://example.com/old",
+                ),
+            ];
+            for (origin, expected) in cases {
+                assert_eq!(redirect_location(origin, "/old", &keep()), expected);
+            }
+        }
+
+        /// The same requests from a peer that is not trusted get the
+        /// listener's port.
+        #[test]
+        fn a_request_from_a_peer_that_is_not_trusted_gets_the_listener_port() {
+            let got =
+                redirect_location(origin("https", Some("example.com"), 8443), "/old", &keep());
+
+            assert_eq!(got, "https://example.com:8443/old");
+        }
+
+        /// What the filter sets, or the opt-in, still gives a port to a
+        /// request from a trusted proxy.
+        #[test]
+        fn a_trusted_proxy_gets_the_port_the_filter_or_the_opt_in_gives() {
+            let at = RedirectOrigin {
+                trusted_peer: true,
+                ..origin("https", Some("example.com:8443"), 8080)
             };
 
-            let got = |origin, filter: &RedirectFilter| redirect_location(origin, "/old", filter);
+            let port = redirect_location(at, "/old", &keep().with_port(9443));
+            let opted_in = redirect_location(at, "/old", &keep().with_authority_port());
+            let scheme = redirect_location(at, "/old", &keep().with_scheme("http"));
+            let ws = redirect_location(at, "/old", &keep().with_scheme("ws"));
 
-            assert_eq!(got(ends_tls, &keep()), "https://example.com/old");
-            assert_eq!(got(with_port_written, &keep()), "https://example.com/old");
-            assert_eq!(got(adds_tls, &keep()), "http://example.com/old");
-            // What the filter sets, or the opt-in, still gives a port.
-            assert_eq!(
-                got(ends_tls, &keep().with_port(9443)),
-                "https://example.com:9443/old"
-            );
-            assert_eq!(
-                got(with_port_written, &keep().with_authority_port()),
-                "https://example.com:8080/old"
-            );
-            assert_eq!(
-                got(ends_tls, &keep().with_authority_port()),
-                "https://example.com/old"
-            );
-            assert_eq!(
-                got(ends_tls, &keep().with_scheme("ws")),
-                "ws://example.com/old"
-            );
+            assert_eq!(port, "https://example.com:9443/old");
+            assert_eq!(opted_in, "https://example.com:8443/old");
+            assert_eq!(scheme, "http://example.com/old");
+            assert_eq!(ws, "ws://example.com/old");
         }
 
         #[test]
         fn without_a_listener_address_there_is_no_port_unless_the_authority_gives_one() {
             let no_listener = RedirectOrigin {
                 scheme: "http",
-                connection_scheme: "http",
+                trusted_peer: false,
                 authority: Some("example.com:9999"),
                 listener_port: None,
             };

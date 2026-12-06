@@ -8,9 +8,9 @@
 //! `localhost`, and it cut an IPv6 literal at its first `:`. It also dropped
 //! the port the request came in on.
 //!
-//! One proxy, five listeners (plain HTTP/1.1, TLS with HTTP/1.1 or h2, h2c,
-//! and a plain and an h2c one whose peer, `127.0.0.1`, is a trusted proxy) and
-//! four redirect filters: one with nothing set, one with only a `scheme`, one
+//! One proxy, six listeners (plain HTTP/1.1, TLS with HTTP/1.1 or h2, h2c,
+//! and a plain, a TLS and an h2c one whose peer, `127.0.0.1`, is a trusted
+//! proxy) and four redirect filters: one with nothing set, one with only a `scheme`, one
 //! with every part set, one with `authority-port`.
 
 use std::io::{BufReader, Read, Write};
@@ -31,6 +31,7 @@ struct Proxy {
     /// Listeners whose peer, `127.0.0.1`, is in `trusted-proxies`.
     lb_plain: u16,
     lb_h2c: u16,
+    lb_tls: u16,
     _child: ProxyProcess,
     _dir: tempfile::TempDir,
 }
@@ -38,9 +39,9 @@ struct Proxy {
 fn run_proxy() -> Proxy {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls");
     let dir = tempfile::tempdir().unwrap();
-    let (child, ports) = start_proxy(dir.path(), 5, |ports| {
-        let (plain, tls, h2c, lb_plain, lb_h2c) =
-            (ports[0], ports[1], ports[2], ports[3], ports[4]);
+    let (child, ports) = start_proxy(dir.path(), 6, |ports| {
+        let (plain, tls, h2c, lb_plain, lb_h2c, lb_tls) =
+            (ports[0], ports[1], ports[2], ports[3], ports[4], ports[5]);
         format!(
             r#"
 system {{ worker-threads 1 }}
@@ -69,6 +70,15 @@ listeners {{
     listener "behind-lb-h2c" {{
         address "127.0.0.1:{lb_h2c}"
         protocol "h2c"
+        trusted-proxies "127.0.0.1"
+    }}
+    listener "behind-lb-tls" {{
+        address "127.0.0.1:{lb_tls}"
+        protocol "https"
+        tls {{
+            cert-file "{cert}"
+            key-file "{key}"
+        }}
         trusted-proxies "127.0.0.1"
     }}
 }}
@@ -127,6 +137,7 @@ observability {{
         h2c: ports[2],
         lb_plain: ports[3],
         lb_h2c: ports[4],
+        lb_tls: ports[5],
         _child: child,
         _dir: dir,
     }
@@ -417,8 +428,8 @@ fn an_http2_scheme_pseudo_header_does_not_decide_the_scheme() {
 /// A peer in the listener's `trusted-proxies` (a load balancer that ends TLS)
 /// says what the client used, in the `X-Forwarded-Proto` the proxy has
 /// checked; a value that is not `http` or `https` is the connection's instead.
-/// With `https` over this plain listener, the listener's port is not the one
-/// the client used: the `Location` has no port.
+/// The listener's port is not the one the client used, whatever the scheme:
+/// the `Location` has no port.
 #[test]
 fn a_trusted_proxy_decides_the_scheme_with_x_forwarded_proto() {
     let proxy = run_proxy();
@@ -437,10 +448,25 @@ fn a_trusted_proxy_decides_the_scheme_with_x_forwarded_proto() {
     assert_eq!(https, moved("https://example.com/old/page"));
     assert_eq!(chain, moved("https://example.com/old/page"));
     assert_eq!(upper, moved("https://example.com/old/page"));
-    // The connection's scheme: the listener's port is the client's.
-    let http_location = format!("http://example.com:{port}/old/page");
-    assert_eq!(nonsense, moved(&http_location));
-    assert_eq!(none, moved(&http_location));
+    // The connection's scheme, and still no listener port.
+    assert_eq!(nonsense, moved("http://example.com/old/page"));
+    assert_eq!(none, moved("http://example.com/old/page"));
+}
+
+/// A load balancer that does not change the scheme, on 80 and forwarding to a
+/// listener on another port, or on 443 and re-encrypting to one: the
+/// `Location` has no port either.
+#[test]
+fn a_trusted_proxy_that_keeps_the_scheme_gets_no_listener_port() {
+    let proxy = run_proxy();
+
+    let plain = get_plain(proxy.lb_plain, "/old/page", "Host: example.com\r\n");
+    let tls = get_tls(proxy.lb_tls, "/old/page", "Host: localhost\r\n");
+    let h2 = get_h2c(proxy.lb_h2c, "http://h2.example/old/page");
+
+    assert_eq!(plain, moved("http://example.com/old/page"));
+    assert_eq!(tls, moved("https://localhost/old/page"));
+    assert_eq!(h2, moved("http://h2.example/old/page"));
 }
 
 /// The usual load balancer: the client reached it on 443, it forwards plain
@@ -496,10 +522,7 @@ fn a_trusted_proxy_speaking_h2c_decides_the_scheme_with_x_forwarded_proto() {
     let said_nothing = get_h2c_with(port, &format!("https://h2.example:{port}/old/page"), &[]);
 
     assert_eq!(said_https, moved("https://h2.example/old/page"));
-    assert_eq!(
-        said_nothing,
-        moved(&format!("http://h2.example:{port}/old/page"))
-    );
+    assert_eq!(said_nothing, moved("http://h2.example/old/page"));
 }
 
 /// An HTTP/2 request carries its authority in `:authority` and, from most

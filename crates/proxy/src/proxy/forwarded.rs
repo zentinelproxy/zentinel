@@ -446,6 +446,12 @@ pub(crate) fn apply_forwarded_headers(
     client
 }
 
+/// Whether `peer` is in `trusted`, as [`apply_forwarded_headers`] decides it
+/// (an IPv4-mapped address counts as its IPv4 form).
+pub(crate) fn peer_is_trusted(peer: IpAddr, trusted: &[IpCidr]) -> bool {
+    is_trusted(canonical_ip(peer), trusted)
+}
+
 /// The scheme the client used: the first element of the `X-Forwarded-Proto`
 /// that [`apply_forwarded_headers`] left on the request, as `http` or `https`.
 ///
@@ -1419,6 +1425,16 @@ mod tests {
                 "{lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn peer_is_trusted_follows_the_networks_and_reads_mapped_addresses_as_ipv4() {
+        let trusted = cidrs(&["10.0.0.0/8"]);
+
+        assert!(peer_is_trusted(ip("10.1.2.3"), &trusted));
+        assert!(peer_is_trusted(ip("::ffff:10.1.2.3"), &trusted));
+        assert!(!peer_is_trusted(ip("203.0.113.9"), &trusted));
+        assert!(!peer_is_trusted(ip("10.1.2.3"), &[]));
     }
 
     #[test]

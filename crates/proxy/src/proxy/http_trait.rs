@@ -285,6 +285,7 @@ impl ZentinelProxy {
         // trusted peer sent. Kept here because a policy or an agent can still
         // change the header before a filter reads it.
         ctx.scheme = super::forwarded::client_scheme(session.req_header());
+        ctx.trusted_peer = super::forwarded::peer_is_trusted(peer.ip(), trusted);
     }
 
     /// The client as agents see it: the same address rate limiting and the

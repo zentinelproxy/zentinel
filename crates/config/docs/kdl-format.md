@@ -623,6 +623,15 @@ filters {
         status-code 301
         scheme "https"
     }
+
+    // Redirect where clients reach the proxy on another port than it listens
+    // on (a published container port, a load balancer): keep the port the
+    // client wrote
+    filter "keep-port" {
+        type "redirect"
+        status-code 301
+        authority-port #true
+    }
 }
 ```
 

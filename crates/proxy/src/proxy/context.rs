@@ -361,6 +361,11 @@ pub struct RequestContext {
     /// connection's own, or what a peer in the listener's `trusted-proxies`
     /// sent. `None` before that, or when the peer has no IP address.
     pub(crate) scheme: Option<&'static str>,
+    /// Whether the peer is in the listener's `trusted-proxies`, as
+    /// `early_request_filter` decided it: a load balancer or CDN, so the
+    /// listener's port is not necessarily the one the client used. `false`
+    /// before that, and when the peer has no IP address.
+    pub(crate) trusted_peer: bool,
     /// User-Agent header
     pub(crate) user_agent: Option<String>,
     /// Referer header
@@ -830,6 +835,7 @@ impl RequestContext {
             query: None,
             client_ip: String::new(),
             scheme: None,
+            trusted_peer: false,
             user_agent: None,
             referer: None,
             host: None,

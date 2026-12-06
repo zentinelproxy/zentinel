@@ -1309,10 +1309,11 @@ pub struct RedirectFilter {
     /// the port of the listener that accepted the connection, or with
     /// `authority_port` the port in the request's authority. The port is left
     /// out of the `Location` when it is the well-known port of the
-    /// `Location`'s scheme (80 for `http`, 443 for `https`). Behind a trusted
-    /// proxy whose scheme is not the connection's (a load balancer that ends
-    /// TLS) the listener's port is not the client's, so there is no port
-    /// unless `port` or `authority_port` gives one.
+    /// `Location`'s scheme (80 for `http`, 443 for `https`). For a request
+    /// from a peer in the listener's `trusted-proxies` (a load balancer) the
+    /// listener's port is not the one the client used, whether or not the
+    /// peer changes the scheme, so there is no port unless `port` or
+    /// `authority_port` gives one.
     #[serde(default)]
     pub port: Option<u16>,
 

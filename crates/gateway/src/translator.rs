@@ -1609,7 +1609,6 @@ fn is_writable(
     }
 }
 
-/// Count the number of match entries in a rule's matches array.
 /// The Zentinel redirect filter for an HTTPRoute `RequestRedirect`.
 ///
 /// Gateway API sends a redirect with neither `scheme` nor `port` to the
@@ -1660,6 +1659,7 @@ fn redirect_filter_for(redirect: &HttpRouteRulesFiltersRequestRedirect) -> Redir
     }
 }
 
+/// Count the number of match entries in a rule's matches array.
 fn match_sets_count(matches: &Option<Vec<HttpRouteRulesMatches>>) -> usize {
     matches.as_ref().map_or(1, |m| m.len().max(1))
 }

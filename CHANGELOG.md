@@ -122,8 +122,9 @@ for details.
   8080, set `authority-port #true` on the filter to take the port from the
   request's `Host`, or set `port`. The Gateway API controller sets
   `authority-port` for a `RequestRedirect` with neither `scheme` nor `port`.
-  Behind a trusted load balancer that ends TLS there is no port unless one of
-  these is set. A cache in front that ignores the `Host` port should not
+  A request from a peer in `trusted-proxies` (a load balancer) gets no port,
+  since the listener's port is not the one its client used; set one of these
+  to write a port. A cache in front that ignores the `Host` port should not
   cache a redirect built with `authority-port`.
 
 ### Changed
@@ -146,9 +147,10 @@ for details.
   `http` where its `:scheme` used to give `https`, so list it or set `scheme`.
   The host is the HTTP/2 `:authority`, else `Host`: an HTTP/2 request is no
   longer sent to `localhost`, an IPv6 literal is kept, and an authority that
-  does not parse gives `localhost` (a `Host` was copied as written). A
-  `scheme` on the filter gives that scheme's well-known port, as Gateway API
-  says. The query string is still not carried over.
+  does not parse gives `localhost` (a `Host` was copied as written). The port
+  is the listener's (none for a trusted proxy's request, see the upgrade
+  notes), and a `scheme` on the filter gives that scheme's well-known port, as
+  Gateway API says. The query string is still not carried over.
 
 ## [26.12_6] - 2026-12-05
 
