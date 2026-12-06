@@ -14,6 +14,7 @@ pub(crate) mod filters;
 mod forwarded;
 mod handlers;
 mod http_trait;
+mod inference_cache;
 pub(crate) mod listener_addr;
 mod model_routing;
 mod model_routing_metrics;
@@ -144,6 +145,9 @@ pub struct ZentinelProxy {
     /// The static credentials MCP routes send their upstreams, read from
     /// the environment and files. Read again by every reload.
     pub(super) mcp_credentials: Arc<crate::agentic::credentials::UpstreamCredentials>,
+    /// The store of the inference routes' `response-cache` (#941). Emptied
+    /// by every reload.
+    pub(super) inference_cache: Arc<crate::inference::InferenceResponseCache>,
 }
 
 impl ZentinelProxy {
@@ -312,6 +316,13 @@ impl ZentinelProxy {
             .context("Upstream credentials (MCP upstreams, inference keys)")?,
         );
 
+        // The store of the inference routes' `response-cache` (#941), one
+        // for every route. Built before the reload handler, which empties it
+        // on every reload.
+        let inference_cache = Arc::new(crate::inference::InferenceResponseCache::new(
+            Self::inference_cache_size(&config),
+        ));
+
         // Setup configuration reload subscription
         Self::setup_reload_handler(
             config_manager.clone(),
@@ -328,6 +339,7 @@ impl ZentinelProxy {
             geo_database_watcher,
             mcp_auth.clone(),
             mcp_credentials.clone(),
+            inference_cache.clone(),
         )
         .await;
 
@@ -449,7 +461,18 @@ impl ZentinelProxy {
             acme_clients: Vec::new(),
             mcp_auth,
             mcp_credentials,
+            inference_cache,
         })
+    }
+
+    /// The `max-size-bytes` of the configuration's `inference-cache`, or its
+    /// default.
+    fn inference_cache_size(config: &Config) -> usize {
+        config
+            .inference_cache
+            .clone()
+            .unwrap_or_default()
+            .max_size_bytes
     }
 
     /// The access, error and audit log writers, so SIGUSR1 can reopen them.
@@ -565,6 +588,7 @@ impl ZentinelProxy {
         geo_database_watcher: Arc<GeoDatabaseWatcher>,
         mcp_auth: Arc<crate::agentic::oauth::McpAuth>,
         mcp_credentials: Arc<crate::agentic::credentials::UpstreamCredentials>,
+        inference_cache: Arc<crate::inference::InferenceResponseCache>,
     ) {
         let mut reload_rx = config_manager.subscribe();
         let config_manager_clone = config_manager.clone();
@@ -933,6 +957,16 @@ impl ZentinelProxy {
                     // the routes that send them go live.
                     mcp_credentials.apply(credentials_plan);
 
+                    // The inference response cache is emptied on every
+                    // reload, so a change to a guardrail, a key or a route
+                    // never serves an answer stored under the old rules (#941).
+                    // Emptied before the new routes go live, so nothing stored
+                    // under the old ones is served on them, and again after,
+                    // so a request matched to an old route just before the
+                    // swap stores nothing. Each also retires the generation
+                    // those requests hold.
+                    let inference_cache_size = Self::inference_cache_size(&new_config);
+                    inference_cache.reset(inference_cache_size);
                     *route_matcher.write() = new_matcher;
                     info!(
                         routes = global_route_count,
@@ -942,6 +976,7 @@ impl ZentinelProxy {
                     // Swap in the per-listener (namespace- and service-bound)
                     // route matchers
                     *listener_matchers.write() = new_listener_matchers;
+                    inference_cache.reset(inference_cache_size);
 
                     // Only now, with the routes that called them gone, take the
                     // agents the new configuration dropped out of service; calls
@@ -2782,6 +2817,7 @@ mod reload_rollback_tests {
                     crate::agentic::credentials::UpstreamCredentials::from_config(&config, None)
                         .expect("config A has readable credentials"),
                 ),
+                Arc::new(crate::inference::InferenceResponseCache::new(1024)),
             )
             .await;
             Self {

@@ -741,6 +741,11 @@ impl ProxyHttp for ZentinelProxy {
         // not be tied to its log lines the way every other error can (#525).
         ctx.trace_id = self.get_trace_id(session);
 
+        // The inference response cache generation, taken before any matcher
+        // is read: a reload between the two retires it, so this request is
+        // served and stores nothing of a configuration other than its route's.
+        ctx.inference_cache_generation = self.inference_cache.generation();
+
         // Select the matcher for the listener this request arrived on. A
         // namespace- or service-bound listener matches only its own route set
         // (isolated); every other listener uses the global matcher.
@@ -955,6 +960,11 @@ impl ProxyHttp for ZentinelProxy {
                 config: route_config.clone(),
             }
         } else {
+            // The inference response cache generation, taken before any matcher
+            // is read: a reload between the two retires it, so this request is
+            // served and stores nothing of a configuration other than its route's.
+            ctx.inference_cache_generation = self.inference_cache.generation();
+
             // Match route using sync RwLock (scoped to ensure lock is released before async ops).
             // Namespace- and service-bound listeners match only their own route
             // set (isolated); all others use the global matcher.
@@ -2090,23 +2100,42 @@ impl ProxyHttp for ZentinelProxy {
             return Ok(true);
         }
 
-        // Token rate limit and budget of an inference route, on the estimate
-        // of that body.
-        if self.check_inference_limits(session, ctx).await? {
-            return Ok(true);
-        }
+        if super::inference_cache::route_response_cache(ctx).is_none() {
+            // Token rate limit and budget of an inference route, on the
+            // estimate of that body.
+            if self.check_inference_limits(session, ctx).await? {
+                return Ok(true);
+            }
 
-        // Prompt check of an inference route. It needs the request body, so
-        // it runs once the checks that can refuse a request without reading
-        // one are done.
-        if self.check_prompt_guardrail(session, ctx).await? {
-            return Ok(true);
-        }
+            // Prompt check of an inference route. It needs the request body,
+            // so it runs once the checks that can refuse a request without
+            // reading one are done.
+            if self.check_prompt_guardrail(session, ctx).await? {
+                return Ok(true);
+            }
 
-        // PII check of an inference route whose `pii-detection` action is
-        // `block`, on the same body, also before an upstream is chosen.
-        if self.check_pii_guardrail(session, ctx).await? {
-            return Ok(true);
+            // PII check of an inference route whose `pii-detection` action
+            // is `block`, on the same body, also before an upstream is
+            // chosen.
+            if self.check_pii_guardrail(session, ctx).await? {
+                return Ok(true);
+            }
+        } else {
+            // A route with a `response-cache` (#941): the guardrails first,
+            // so a hit never skips one that would refuse the same body, then
+            // the cache, then -- only for a request the cache does not
+            // answer -- the token limits and budget, so a hit is counted
+            // against neither.
+            if self.check_prompt_guardrail(session, ctx).await? {
+                return Ok(true);
+            }
+            if self.check_pii_guardrail(session, ctx).await? {
+                return Ok(true);
+            }
+            let hit = self.look_up_inference_cache(session, ctx);
+            if !hit && self.check_inference_limits(session, ctx).await? {
+                return Ok(true);
+            }
         }
 
         // API validation for API routes
@@ -2163,6 +2192,14 @@ impl ProxyHttp for ZentinelProxy {
         };
         if let Err(e) = agents {
             return self.answer_agent_refusal(session, ctx, e).await;
+        }
+
+        // A hit of the inference response cache is answered only now, once
+        // API schema validation and the route's agents (with `inspect-first`
+        // for request bodies, which a route with a `response-cache` must
+        // use) have allowed the request.
+        if self.serve_inference_cache_hit(session, ctx).await? {
+            return Ok(true);
         }
 
         trace!(
@@ -3032,6 +3069,10 @@ impl ProxyHttp for ZentinelProxy {
             self.handle_error_response(upstream_response, ctx).await?;
         }
 
+        // `x-zentinel-cache` on a route with a `response-cache`, and whether
+        // a miss's response, as the client receives it, can be stored.
+        self.prepare_inference_cache_store(upstream_response, ctx);
+
         // Record metrics
         self.metrics.record_request(
             ctx.route_id.as_deref().unwrap_or("unknown"),
@@ -3895,6 +3936,10 @@ impl ProxyHttp for ZentinelProxy {
                 }
             }
         }
+
+        // The body of a cache miss's response, as the client receives it,
+        // stored once it is complete.
+        self.collect_inference_cache_body(body.as_ref(), end_of_stream, ctx);
 
         if end_of_stream {
             trace!(
@@ -4953,6 +4998,9 @@ impl ProxyHttp for ZentinelProxy {
         // the status and the duration; retries happen within the request.
         self.write_mcp_call_audit(ctx, status, duration);
 
+        // A cache miss whose response was not stored by the end of it.
+        self.finish_inference_cache(status, ctx);
+
         if !ctx.route_agents.is_empty()
             || !ctx.body_inspection_agents.is_empty()
             || !ctx.websocket_inspection_agents.is_empty()
@@ -4970,7 +5018,11 @@ impl ProxyHttp for ZentinelProxy {
                 response_body_size: ctx.response_bytes.min(usize::MAX as u64) as usize,
                 upstream_attempts: ctx.upstream_attempts,
                 upstream: ctx.upstream.clone(),
-                from_cache: ctx.cache_status.is_some(),
+                from_cache: ctx.cache_status.is_some()
+                    || ctx
+                        .inference_cache
+                        .as_ref()
+                        .is_some_and(|c| c.served_from_cache()),
                 error: error.map(|e| e.to_string()),
             };
             self.agent_manager
@@ -5397,6 +5449,10 @@ impl ProxyHttp for ZentinelProxy {
                 connection_reused: ctx.connection_reused,
                 rate_limit_hit: status == 429,
                 geo_country: ctx.geo_country_code.clone(),
+                cache: ctx
+                    .inference_cache
+                    .as_ref()
+                    .and_then(|c| c.logged_outcome()),
             };
             self.log_manager.log_access(&access_entry);
         }
@@ -8781,10 +8837,13 @@ impl ZentinelProxy {
             .inference_virtual_key
             .as_ref()
             .is_some_and(|key| key.restricts_models());
+        // A route with a `response-cache` keys its entries on the body.
+        let caches_responses = super::inference_cache::route_response_cache(ctx).is_some();
         if !counts_tokens
             && !routes_by_body
             && !maps_models
             && !checks_key_model
+            && !caches_responses
             && queue_provider.is_none()
         {
             return Ok(());
@@ -10231,7 +10290,7 @@ fn apply_route_scope(ctx: &mut RequestContext) {
 /// configuration (see [`apply_route_scope`]), never from the request, so they
 /// add no more series than the configuration has scopes. A global route is
 /// recorded with both labels empty.
-fn record_scoped_request(
+pub(super) fn record_scoped_request(
     scoped: &ScopedMetrics,
     ctx: &RequestContext,
     status: u16,

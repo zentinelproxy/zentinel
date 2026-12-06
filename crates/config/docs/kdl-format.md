@@ -134,6 +134,11 @@ limits {
 cache {
     // ...
 }
+
+// Store of the inference routes' response caches
+inference-cache {
+    // ...
+}
 ```
 
 ## Configuration Examples
@@ -423,6 +428,10 @@ routes {
             rate-limit {
                 tokens-per-minute 100000
                 burst-tokens 10000
+            }
+            // Answer identical requests (temperature 0) from memory
+            response-cache {
+                ttl-seconds 600
             }
         }
     }
@@ -787,6 +796,22 @@ cache {
 }
 ```
 
+#### Inference Response Cache
+
+The `response-cache` of an inference route is not the HTTP cache: it answers
+a request identical to an earlier one (same route, path, model, tenant and
+JSON body) with the stored response. All inference routes share one
+in-memory store, sized by the top-level `inference-cache` block:
+
+```kdl
+inference-cache {
+    max-size-bytes 67108864  // 64 MiB, the default
+}
+```
+
+See [InferenceCacheConfig](schema.md#inferencecacheconfig) and
+[Response caching](../../proxy/docs/inference.md#response-caching).
+
 #### Per-Route Cache Configuration
 
 Cache is configured per route by a `cache` block written in the route itself,
@@ -982,8 +1007,8 @@ own id), `target`, the conditions inside `matches`, an agent's `events`, a
 listener's `trusted-proxies`, and the `routes`, `upstreams`, `listeners`,
 `filters` and `agents` blocks at the top level.
 
-The top-level `system`, `limits`, `observability`, `rate-limits`, `cache` and
-`waf` blocks may also be written again, in another file or in an environment
+The top-level `system`, `limits`, `observability`, `rate-limits`, `cache`,
+`inference-cache` and `waf` blocks may also be written again, in another file or in an environment
 override; the later one replaces the earlier one.
 
 ## Multi-Line Strings

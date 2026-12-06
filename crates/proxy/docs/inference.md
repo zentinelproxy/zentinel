@@ -13,6 +13,7 @@ The inference module provides specialized handling for LLM inference endpoints:
 - **Model routing** - Route to different providers based on model
 - **Fallback** - Automatic failover between providers
 - **Streaming support** - Token counting for SSE responses
+- **Response caching** - Identical requests answered from memory, per tenant
 
 ## Architecture
 
@@ -90,8 +91,9 @@ The token rate limit, the token budget, cost attribution and model routing
 work from the request body, so on a route that needs it the whole body is
 read in `request_filter`, before an upstream is chosen:
 
-- On a route with `service-type "inference"` and a `rate-limit`, a `budget`
-  or `cost-attribution`, the body of every request is read. On a route with
+- On a route with `service-type "inference"` and a `rate-limit`, a `budget`,
+  `cost-attribution` or a `response-cache`, the body of every request is
+  read. On a route with
   `model-routing`, it is read when no `x-model` / `x-model-id` header names
   the model. Other routes are not affected.
 - It is read up to the route's body-size limit (`policies { max-body-size }`,
@@ -116,7 +118,9 @@ read in `request_filter`, before an upstream is chosen:
 
 The token checks run after the route's other request checks that do not need
 the body (request rate limits, geo filters, route filters) and before the
-prompt check.
+prompt check. On a route with a `response-cache` they run after the prompt
+and PII checks and the cache lookup instead (see
+[Response caching](#response-caching)).
 
 ## Token Rate Limiting
 
@@ -649,6 +653,110 @@ and counted in `zentinel_pii_detected_total{route, category}`; it changes
 nothing the client received. An agent failure or timeout is logged, and
 `failure-mode` does not apply. A non-streamed response is not checked.
 
+## Response caching
+
+A route can answer a request identical to an earlier one from memory, without
+contacting the provider (#941). It is off unless the route has a
+`response-cache`:
+
+```kdl
+route "chat" {
+    matches { path-prefix "/v1/" }
+    upstream "openai"
+    service-type "inference"
+    inference {
+        provider "openai"
+        response-cache {
+            ttl-seconds 600          // default 300
+            max-entry-bytes 1048576  // default 1 MiB
+            cache-sampled #false     // default
+        }
+    }
+}
+
+inference-cache { max-size-bytes 67108864; }  // default 64 MiB
+```
+
+All inference routes share one in-memory store, sized by the top-level
+`inference-cache` block. It holds at most `max-size-bytes` (each entry counted
+as its body, its two headers and 128 bytes); the least recently used entries
+are evicted to make room. Each entry is served for its route's `ttl-seconds`.
+
+**Identical.** The key of an entry is the SHA-256 of the route, the provider,
+the request path (with its query), the model as requested (the `x-model` /
+`x-model-id` header, else the body's `model`, before any model mapping), the
+tenant, and the body with the keys of every JSON object sorted and whitespace
+removed. Key order and spacing do not matter; every field of the body does,
+including `user`, `seed` and `tools`. The tenant is the virtual key's name on
+a route with [keys](#virtual-keys), else the client address (an IPv6 client by
+its network, as the per-client limits count it). Tenants never share an
+entry: two keys asking the same thing each get their own answer.
+
+**Cached requests.** A `POST` whose body is a JSON object, without a
+`Content-Encoding`, with `stream` absent or `false`, and with `temperature`
+set to `0`. A request without `temperature` samples (the OpenAI and Anthropic
+default is `1`, and a `generic` provider's is not known), and so does one with
+a `temperature` above `0`: such a request is not meant to give the same answer
+twice, and is cached only with `cache-sampled #true`. Every other request
+bypasses the cache and is sent to the provider as before.
+
+**Stored responses.** A `200` with a JSON content type (`application/json` or
+`*/*+json`) that is not an event stream, and whose body is at most
+`max-entry-bytes`. It is stored as the client received it, after the route's
+response agents, so a hit answers what the miss did. Only its `content-type`
+and `content-encoding` are kept: `set-cookie`, the provider's rate-limit
+headers and request ids are not. A response with a `content-encoding` is
+served from the cache only to a client whose `Accept-Encoding` allows that
+coding; for any other client the request is a miss. Streamed (SSE) responses
+are not cached yet.
+
+**Order of checks.** A hit never skips a check that would refuse the same
+body. On a route with a `response-cache` the request goes through:
+
+1. the virtual key (`401` without a known one),
+2. reading the body (see [Request body](#request-body)),
+3. the key's `models` allowlist,
+4. the prompt and PII guardrails,
+5. the cache lookup,
+6. on a miss or a bypass only, the token rate limit and the budget,
+7. API schema validation and the route's agents.
+
+A hit is answered once all of these have allowed the request. On these routes
+the guardrails therefore run before the token limits; routes without a
+`response-cache` keep the order described above. A route with a
+`response-cache` whose filters send request bodies to agents is refused at
+load unless those agents use `request-body-mode "inspect-first"`: in the other
+modes an agent sees the body only as it is forwarded upstream, which a hit
+never is.
+
+**A hit** is answered with `200`, the stored body and headers,
+`x-zentinel-cache: hit` and `X-Correlation-Id`, with the route's
+response-header policy and response filters applied. No upstream is
+contacted, no provider credential is set, and nothing is counted against the
+token rate limit, the budget or cost attribution. Responses to other requests
+on the route carry `x-zentinel-cache: miss` or `bypass`. The access log has
+`cache` (`hit`, `miss` or `bypass`) on every request of the route.
+
+**Reload.** Every reload, and every rollback, empties the store, so a changed
+guardrail, key or route never serves an answer stored under the old
+configuration. A response that is still in flight when the reload swaps is not
+stored.
+
+Two identical requests that miss at the same time both go to the provider;
+there is no request coalescing.
+
+**Metrics.** `zentinel_inference_cache_hits_total{route}` and
+`zentinel_inference_cache_misses_total{route}` count the cacheable requests
+(a bypass is neither), `zentinel_inference_cache_stores_total{route}` the
+responses stored, and `zentinel_inference_cache_not_stored_total{route,
+reason}` the responses to misses that were not: `status` (not `200`),
+`streamed` (an event stream), `content_type` (not JSON), `too_large` (over
+`max-entry-bytes`, or larger than the whole store), `reload` (the
+configuration was reloaded while it was in flight) or `incomplete` (the
+response did not finish). `zentinel_inference_cache_evictions_total` counts
+the entries evicted to make room, and `zentinel_inference_cache_bytes` is what
+the store holds.
+
 ## Model Routing
 
 Route requests to different upstreams based on the model.
@@ -861,6 +969,10 @@ the difference between the tokens the response reports and the estimate, which
 was taken from the old buckets. This affects only the requests that are in
 flight when the reload swaps.
 
+A reload also empties the response cache of every route (see
+[Response caching](#response-caching)), whatever it changed, and takes the
+new `inference-cache { max-size-bytes }`.
+
 The reload logs one `Inference rate limiters reloaded` line with the number of
 routes added, replaced, removed and left as they were. The per-route
 `Registered ...` lines are logged for a route that is added or replaced, and
@@ -894,6 +1006,14 @@ zentinel_blocked_requests_total{reason="inference_unknown_key"}
 zentinel_blocked_requests_total{reason="inference_model_not_allowed"}
 zentinel_inference_key_cost_total{route="chat", key="team-search", currency="USD"}
 zentinel_inference_key_tokens_total{route="chat", key="team-search", direction="input"}
+
+# Response caching
+zentinel_inference_cache_hits_total{route="chat"}
+zentinel_inference_cache_misses_total{route="chat"}
+zentinel_inference_cache_stores_total{route="chat"}
+zentinel_inference_cache_not_stored_total{route="chat", reason="too_large"}
+zentinel_inference_cache_evictions_total
+zentinel_inference_cache_bytes
 
 # Guardrails
 zentinel_blocked_requests_total{reason="prompt_injection"}

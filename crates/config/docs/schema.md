@@ -16,6 +16,7 @@ Complete reference for all Zentinel configuration options.
 - [Observability](#observability)
 - [Limits](#limits)
 - [Cache](#cache)
+  - [Inference response cache](#inferencecacheconfig)
 - [Accepted but not applied](#accepted-but-not-applied)
 
 ---
@@ -377,6 +378,7 @@ Responses to requests with `Authorization` (unless `Cache-Control` has `public`,
 | `guardrails` | `GuardrailsConfig` | - | Semantic guardrails |
 | `keys` | `[InferenceKey]` | - | Virtual keys: the keys clients present instead of a provider key, each mapped to a tenant and a provider credential. Only on a route with `service-type "inference"` |
 | `unknown-key` | `string` | `"reject"` | A request without one of the `keys` (none presented, or one not listed): `reject` answers `401`; `pass` forwards it as if the route had no keys, with the client's own credential (for migrations only). Only with `keys` |
+| `response-cache` | `InferenceResponseCacheConfig` | - | Exact-match response caching: an identical request is answered from memory, without the provider. Off unless written. Only on a route with `service-type "inference"` |
 
 On a route with a `rate-limit`, a `budget` or `cost-attribution` (and
 `service-type "inference"`), and on a route with `model-routing` when no
@@ -464,6 +466,32 @@ rejects a reload.
 | `bearer-env` | `string` | - | The environment variable holding the provider token |
 | `bearer-file` | `string` | - | The file holding the provider token (surrounding whitespace is ignored) |
 | `header` | `string` | provider's | The header the token is sent in. By default `Authorization: Bearer <token>` for `openai` and `generic`, `x-api-key: <token>` for `anthropic`. Another header (`api-key` for Azure OpenAI) gets the token as it is; `Authorization` gets `Bearer <token>` |
+
+### InferenceResponseCacheConfig
+
+The `response-cache` block of an inference block (#941). See
+[Response caching](../../proxy/docs/inference.md#response-caching).
+
+```kdl
+response-cache {
+    ttl-seconds 600          // default 300
+    max-entry-bytes 1048576  // default 1 MiB
+    cache-sampled #false     // default
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `ttl-seconds` | `u64` | `300` | How long a stored response is served. `0` is an error |
+| `max-entry-bytes` | `usize` | `1048576` | The largest response body stored; a larger one is passed on and not stored. `0`, or more than the top-level `inference-cache { max-size-bytes }`, is an error |
+| `cache-sampled` | `bool` | `false` | Also cache requests that sample: `temperature` above `0`, or unset (the providers' default is above `0`) |
+
+`response-cache` written without a block turns caching on with the defaults.
+A route with a `response-cache` whose `filters` send request bodies to agents
+is refused at load unless each of those agents has `request-body-mode
+"inspect-first"`: a hit is answered before any body is forwarded, so an agent
+in another mode would not see it. On such a route the prompt and PII
+guardrails run before the token rate limit and budget, not after.
 
 ### GuardrailsConfig
 
@@ -1829,6 +1857,11 @@ written stays on.
 | `connection-reused` | `connection_reused` |
 | `rate-limit-hit` | `rate_limit_hit` |
 | `geo-country` | `geo_country` |
+
+On a route with an inference `response-cache`, every entry also has `cache`
+(`hit`, `miss` or `bypass`), in the `json` format as a field and in the
+`combined` format as ` cache=<value>` at the end of the line. It is not
+affected by `fields`.
 | `user-agent` | `user_agent` |
 | `referer` | `referer` |
 | `client-ip` | `client_ip` |
@@ -1909,6 +1942,23 @@ HTTP response caching configuration.
 | `disk-path` | `string` | - | Disk cache path |
 | `disk-shards` | `u32` | `16` | Number of disk shards |
 | `disk-max-size` | `usize` | - | Disk tier max size (hybrid only) |
+
+### InferenceCacheConfig
+
+The top-level `inference-cache` block: the one in-memory store the
+`response-cache` of every inference route uses (#941). Separate from the HTTP
+cache above. Without the block, its default applies.
+
+```kdl
+inference-cache { max-size-bytes 67108864; }  // default 64 MiB
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `max-size-bytes` | `usize` | `67108864` | The most bytes the stored responses take together (each counted as its body, its two headers and 128 bytes). The least recently used are evicted to make room. `0` is an error |
+
+A reload empties the store and applies a new `max-size-bytes`; no restart is
+needed.
 
 ---
 
