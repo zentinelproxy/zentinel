@@ -114,6 +114,20 @@ for details.
 ## [Unreleased]
 
 ### Upgrade notes
+- **A route's `max-size-bytes` is applied, so by default responses over 10 MiB
+  are no longer cached** (#937). It was read but never applied, so every
+  response was stored whatever its length. Its default is 10 MiB
+  (`10485760`): a response whose `Content-Length` is larger is sent to the
+  client and not stored. To keep caching larger responses, raise
+  `max-size-bytes` in the route's `cache` block. A value a route sets now takes
+  effect too. A response without a `Content-Length` when it reaches the cache
+  (a chunked one, or one the route's `compress` filter compresses) is not
+  counted against the limit and is still stored. The responses left out are
+  counted per route in `zentinel_cache_not_stored_total{reason="too_large"}`.
+  With the cache on, `HEAD`, `Range` and conditional requests go to the
+  upstream as plain `GET`s, so a response over the limit is now fetched in
+  full from the upstream for each of them (the client still gets its `206` or
+  `304`), where it used to be stored once.
 - **A cache purge now applies for the life of the process.** It used to be
   dropped after 60 seconds, and only an entry requested within that time was
   affected. Now every entry created before the purge is fetched again when it
@@ -141,6 +155,12 @@ for details.
   compiles to more than 256 KiB with 400.
 
 ### Fixed
+- **A route's `cache { max-size-bytes }` is applied.** A response whose
+  `Content-Length` is larger than the limit is sent to the client and not
+  stored; one exactly at the limit is stored. A response without a
+  `Content-Length` is not counted against it. Responses left out for their size
+  are counted in `zentinel_cache_not_stored_total` under the new reason
+  `too_large`. (#937)
 - **A cache purge can name a URL with a query, and it applies to every entry
   that was created before it.** `PURGE /p?x=1` purged `/p`, so no request could
   name the entry of `/p?x=1`; a host with a `:` (an IPv6 literal) broke the

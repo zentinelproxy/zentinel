@@ -4314,11 +4314,28 @@ impl ProxyHttp for ZentinelProxy {
             return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
         }
 
-        // Get route cache config for stale settings
+        // Get route cache config for the size limit and the stale settings
         let config = self
             .cache_manager
             .get_route_config(route_id)
             .unwrap_or_default();
+
+        // The route's `max-size-bytes`, against the `Content-Length` of the
+        // response. The response is still sent to the client; it is only not
+        // stored, and counted in `zentinel_cache_not_stored_total` as
+        // `too_large`. A response with no usable `Content-Length` is not
+        // counted: see `CacheConfig::max_size_bytes`.
+        if let Some(content_length) = config.content_length_over_max_size(&resp.headers) {
+            crate::cache_policy::record_too_large(route_id);
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                content_length = content_length,
+                max_size_bytes = config.max_size_bytes,
+                "Response is longer than the route's max-size-bytes, not caching"
+            );
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::ResponseTooLarge));
+        }
 
         // Create timestamps for cache metadata
         let now = std::time::SystemTime::now();
