@@ -695,6 +695,7 @@ fn parse_redirect_filter(node: &kdl::KdlNode) -> Result<Filter> {
     let hostname = get_string_entry(node, "hostname")?;
     let scheme = get_string_entry(node, "scheme")?;
     let port = get_u16_entry(node, "port")?;
+    let authority_port = get_bool_entry(node, "authority-port")?.unwrap_or(false);
     let path = parse_path_modifier(node)?;
 
     Ok(Filter::Redirect(RedirectFilter {
@@ -702,6 +703,7 @@ fn parse_redirect_filter(node: &kdl::KdlNode) -> Result<Filter> {
         status_code,
         scheme,
         port,
+        authority_port,
         path,
     }))
 }
@@ -1265,5 +1267,85 @@ mod tests {
                 assert!(text.contains("'RUS'"), "{scope}: {text}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod redirect_filter_tests {
+    use super::*;
+
+    fn parse(body: &str) -> Result<RedirectFilter> {
+        let kdl = format!("filter \"r\" {{\n  type \"redirect\"\n  {body}\n}}\n");
+        let doc: kdl::KdlDocument = kdl.parse().expect("kdl parses");
+        match parse_single_filter_definition(doc.nodes().first().expect("filter node"))? {
+            Filter::Redirect(redirect) => Ok(redirect),
+            other => panic!("expected a redirect filter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn authority_port_is_off_unless_written() {
+        assert!(!parse("status-code 301").unwrap().authority_port);
+        assert!(!parse("authority-port #false").unwrap().authority_port);
+        assert!(parse("authority-port #true").unwrap().authority_port);
+    }
+
+    #[test]
+    fn authority_port_must_be_a_boolean() {
+        let err = parse("authority-port \"yes\"").expect_err("a string is not a boolean");
+        assert!(format!("{err:#}").contains("authority-port"), "{err:#}");
+    }
+
+    #[test]
+    fn authority_port_has_no_effect_with_a_port_or_a_scheme_that_has_one() {
+        for body in [
+            "authority-port #true\n  port 8443",
+            "authority-port #true\n  scheme \"https\"",
+            "authority-port #true\n  scheme \"HTTP\"",
+        ] {
+            let redirect = parse(body).unwrap();
+            let err = redirect.validate().expect_err(body);
+            assert!(err.contains("authority-port"), "{body}: {err}");
+            // It says how to fix it.
+            assert!(err.contains("remove"), "{body}: {err}");
+        }
+    }
+
+    /// Other formats read the same key as KDL does.
+    #[test]
+    fn authority_port_is_read_from_json_under_its_kebab_name() {
+        let on: RedirectFilter = serde_json::from_str(r#"{"authority-port": true}"#).unwrap();
+        let off: RedirectFilter = serde_json::from_str("{}").unwrap();
+
+        assert!(on.authority_port);
+        assert!(!off.authority_port);
+    }
+
+    #[test]
+    fn authority_port_is_valid_alone_and_with_a_scheme_without_a_well_known_port() {
+        for body in [
+            "authority-port #true",
+            "authority-port #true\n  scheme \"ws\"",
+            "authority-port #true\n  hostname \"login.example\"",
+            "port 8443\n  scheme \"https\"",
+        ] {
+            parse(body).unwrap().validate().expect(body);
+        }
+    }
+
+    #[test]
+    fn config_validation_names_the_filter() {
+        let mut config = crate::Config::default_for_testing();
+        let redirect = parse("authority-port #true\n  port 8443").unwrap();
+        config.filters.insert(
+            "to-login".to_string(),
+            crate::FilterConfig::new("to-login", Filter::Redirect(redirect)),
+        );
+
+        let err = config.validate().expect_err("a contradictory redirect");
+
+        let text = err.to_string();
+        assert!(text.contains("Filter 'to-login'"), "{text}");
+        assert!(text.contains("authority-port"), "{text}");
     }
 }

@@ -1269,6 +1269,11 @@ fn validate_filters(config: &Config, agent_ids: &HashSet<&str>, errors: &mut Vec
                 errors.push(format!("Filter '{}': {}", filter_id, e));
             }
         }
+        if let Filter::Redirect(redirect) = &filter_config.filter {
+            if let Err(e) = redirect.validate() {
+                errors.push(format!("Filter '{}': {}", filter_id, e));
+            }
+        }
         if let Filter::Agent(agent_filter) = &filter_config.filter {
             if !agent_ids.contains(agent_filter.agent.as_str()) {
                 warn!(

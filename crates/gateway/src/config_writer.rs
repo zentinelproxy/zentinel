@@ -235,6 +235,9 @@ impl ConfigWriter {
                         if let Some(port) = r.port {
                             out.push_str(&format!("        port {port}\n"));
                         }
+                        if r.authority_port {
+                            out.push_str("        authority-port #true\n");
+                        }
                         if let Some(ref path) = r.path {
                             render_path_modifier(&mut out, path, 8);
                         }
@@ -854,9 +857,25 @@ mod tests {
                     status_code: 301,
                     scheme: Some("https".to_string()),
                     port: None,
+                    authority_port: false,
                     path: Some(PathModifier::ReplaceFullPath {
                         value: "/new".to_string(),
                     }),
+                }),
+            ),
+        );
+        // What the translator makes of a RequestRedirect with no scheme or port.
+        filters.insert(
+            "redir-1".to_string(),
+            FilterConfig::new(
+                "redir-1",
+                Filter::Redirect(RedirectFilter {
+                    hostname: Some("login.example".to_string()),
+                    status_code: 302,
+                    scheme: None,
+                    port: None,
+                    authority_port: true,
+                    path: None,
                 }),
             ),
         );
@@ -1003,7 +1022,7 @@ mod tests {
         assert_eq!(parsed.upstreams.len(), 1);
         assert_eq!(parsed.upstreams["backend"].targets.len(), 2);
         assert_eq!(parsed.upstreams["backend"].targets[0].weight, 3);
-        assert_eq!(parsed.filters.len(), 1);
+        assert_eq!(parsed.filters.len(), 2);
         assert_eq!(parsed.routes[0].filters, vec!["redir-0"]);
 
         // Verify match conditions
@@ -1051,6 +1070,17 @@ mod tests {
                 assert_eq!(r.status_code, 301);
                 assert_eq!(r.hostname.as_deref(), Some("example.com"));
                 assert_eq!(r.scheme.as_deref(), Some("https"));
+                assert!(!r.authority_port);
+            }
+            other => panic!("Expected Redirect filter, got {other:?}"),
+        }
+        match &parsed.filters["redir-1"].filter {
+            Filter::Redirect(r) => {
+                assert_eq!(r.status_code, 302);
+                assert_eq!(r.hostname.as_deref(), Some("login.example"));
+                assert_eq!(r.scheme, None);
+                assert_eq!(r.port, None);
+                assert!(r.authority_port, "authority-port #true survives\n{kdl}");
             }
             other => panic!("Expected Redirect filter, got {other:?}"),
         }
@@ -1434,6 +1464,7 @@ mod tests {
                         status_code: 301,
                         scheme: Some(v.to_string()),
                         port: Some(8443),
+                        authority_port: false,
                         path: Some(PathModifier::ReplaceFullPath {
                             value: v.to_string(),
                         }),
@@ -1774,6 +1805,7 @@ mod tests {
                     status_code: 301,
                     scheme: Some(v("filter scheme")),
                     port: None,
+                    authority_port: false,
                     path: Some(PathModifier::ReplaceFullPath {
                         value: v("filter path"),
                     }),

@@ -242,7 +242,7 @@ fn client_from_chain(chain: &[&str], peer: IpAddr, trusted: &[IpCidr]) -> (IpAdd
 }
 
 /// The request's own host, port included, as `X-Forwarded-Host` carries it.
-fn request_host(req: &RequestHeader) -> Option<String> {
+pub(crate) fn request_host(req: &RequestHeader) -> Option<String> {
     if let Some(authority) = req.uri.authority() {
         return Some(authority.as_str().to_string());
     }
@@ -444,6 +444,33 @@ pub(crate) fn apply_forwarded_headers(
         req.insert_header(X_REAL_IP, client_str).ok();
     }
     client
+}
+
+/// Whether `peer` is in `trusted`, as [`apply_forwarded_headers`] decides it
+/// (an IPv4-mapped address counts as its IPv4 form).
+pub(crate) fn peer_is_trusted(peer: IpAddr, trusted: &[IpCidr]) -> bool {
+    is_trusted(canonical_ip(peer), trusted)
+}
+
+/// The scheme the client used: the first element of the `X-Forwarded-Proto`
+/// that [`apply_forwarded_headers`] left on the request, as `http` or `https`.
+///
+/// That header is Zentinel's own for a peer outside `trusted-proxies` (the
+/// connection's scheme, whatever the client sent), and for a peer inside it,
+/// what the peer sent once it is known to be `http` or `https`; the first
+/// element is the one nearest the client. Call this after
+/// [`apply_forwarded_headers`] and keep the answer: before it, the header is
+/// whatever the client wrote, and later a policy or an agent may change it.
+pub(crate) fn client_scheme(req: &RequestHeader) -> Option<&'static str> {
+    let value = req.headers.get(X_FORWARDED_PROTO)?.to_str().ok()?;
+    let first = value.split(',').next()?.trim_ascii();
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1308,5 +1335,111 @@ mod tests {
         assert!(v6.contains(ip("2001:db8:ffff::1")));
         assert!("10.0.0.0/33".parse::<IpCidr>().is_err());
         assert!("not-an-ip".parse::<IpCidr>().is_err());
+    }
+
+    /// What `client_scheme` reports after `apply_forwarded_headers` for a peer
+    /// (`tls` is the peer's connection to the listener).
+    fn scheme_after(
+        headers: &[(&str, &str)],
+        peer: &str,
+        tls: bool,
+        trusted: &[&str],
+    ) -> Option<&'static str> {
+        let mut r = req(headers);
+        apply_forwarded_headers(&mut r, ip(peer), tls, &cidrs(trusted));
+        client_scheme(&r)
+    }
+
+    #[test]
+    fn untrusted_peer_scheme_is_the_connections() {
+        let lies = [("X-Forwarded-Proto", "https")];
+        assert_eq!(scheme_after(&lies, "203.0.113.9", false, &[]), Some("http"));
+        let lies = [("X-Forwarded-Proto", "http")];
+        assert_eq!(scheme_after(&lies, "203.0.113.9", true, &[]), Some("https"));
+        assert_eq!(scheme_after(&[], "203.0.113.9", false, &[]), Some("http"));
+        assert_eq!(scheme_after(&[], "203.0.113.9", true, &[]), Some("https"));
+    }
+
+    /// A peer outside `trusted-proxies` is untrusted whatever the list holds.
+    #[test]
+    fn peer_outside_the_trusted_networks_gets_the_connections_scheme() {
+        let said = [("X-Forwarded-Proto", "https")];
+        let got = scheme_after(&said, "203.0.113.9", false, &["10.0.0.0/8"]);
+        assert_eq!(got, Some("http"));
+    }
+
+    #[test]
+    fn trusted_peer_scheme_is_what_it_sent() {
+        let trusted = ["10.0.0.0/8"];
+        let https = [("X-Forwarded-Proto", "https")];
+        let http = [("X-Forwarded-Proto", "http")];
+        assert_eq!(
+            scheme_after(&https, "10.0.0.2", false, &trusted),
+            Some("https")
+        );
+        assert_eq!(
+            scheme_after(&http, "10.0.0.2", true, &trusted),
+            Some("http")
+        );
+    }
+
+    #[test]
+    fn trusted_peer_scheme_is_the_first_element_in_lower_case() {
+        let trusted = ["10.0.0.0/8"];
+        for (lines, expected) in [
+            (vec![("X-Forwarded-Proto", "https, http")], "https"),
+            (vec![("X-Forwarded-Proto", "http, https")], "http"),
+            (vec![("X-Forwarded-Proto", "HTTPS")], "https"),
+            (
+                vec![
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Proto", "http"),
+                ],
+                "https",
+            ),
+        ] {
+            let got = scheme_after(&lines, "10.0.0.2", false, &trusted);
+            assert_eq!(got, Some(expected), "{lines:?}");
+        }
+    }
+
+    /// What a trusted peer sent that is not a scheme was replaced, so the
+    /// scheme is the connection's, as when it sent none.
+    #[test]
+    fn trusted_peer_scheme_that_is_not_a_scheme_is_the_connections() {
+        let trusted = ["10.0.0.0/8"];
+        for lines in [
+            vec![],
+            vec![("X-Forwarded-Proto", "gopher")],
+            vec![("X-Forwarded-Proto", "https, gopher")],
+            vec![("X-Forwarded-Proto", "")],
+        ] {
+            assert_eq!(
+                scheme_after(&lines, "10.0.0.2", false, &trusted),
+                Some("http"),
+                "{lines:?}"
+            );
+            assert_eq!(
+                scheme_after(&lines, "10.0.0.2", true, &trusted),
+                Some("https"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_is_trusted_follows_the_networks_and_reads_mapped_addresses_as_ipv4() {
+        let trusted = cidrs(&["10.0.0.0/8"]);
+
+        assert!(peer_is_trusted(ip("10.1.2.3"), &trusted));
+        assert!(peer_is_trusted(ip("::ffff:10.1.2.3"), &trusted));
+        assert!(!peer_is_trusted(ip("203.0.113.9"), &trusted));
+        assert!(!peer_is_trusted(ip("10.1.2.3"), &[]));
+    }
+
+    #[test]
+    fn a_request_not_yet_cleaned_has_no_scheme_to_report() {
+        assert_eq!(client_scheme(&req(&[])), None);
+        assert_eq!(client_scheme(&req(&[("X-Forwarded-Proto", "ftp")])), None);
     }
 }
