@@ -126,7 +126,7 @@ check_prerequisites() {
 
     if [[ ! -f "$ZENTINEL_BIN" ]]; then
         log_info "Building Zentinel..."
-        cargo build --package zentinel --quiet
+        cargo build --package zentinel-proxy --quiet
     fi
 
     if [[ ! -f "$ZENTINEL_BIN" ]]; then

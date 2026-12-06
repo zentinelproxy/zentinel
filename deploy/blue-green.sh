@@ -16,6 +16,8 @@ HEALTH_CHECK_INTERVAL="${HEALTH_CHECK_INTERVAL:-10}"
 TRAFFIC_SWITCH_PERCENTAGE="${TRAFFIC_SWITCH_PERCENTAGE:-10}"
 TRAFFIC_SWITCH_INTERVAL="${TRAFFIC_SWITCH_INTERVAL:-30}"
 SMOKE_TEST_DURATION="${SMOKE_TEST_DURATION:-60}"
+METRICS_READ_ATTEMPTS="${METRICS_READ_ATTEMPTS:-3}"
+METRICS_READ_INTERVAL="${METRICS_READ_INTERVAL:-2}"
 ROLLBACK_ON_ERROR="${ROLLBACK_ON_ERROR:-true}"
 
 # Colors for output
@@ -49,14 +51,25 @@ log_step() {
     echo -e "${CYAN}════════════════════════════════════════════════════════════════${NC}\n"
 }
 
+# The deployment the service pointed at when this run started. main sets it
+# once, before it changes anything, and the automatic rollback restores it. It
+# stays empty for --rollback, which switches to the other deployment.
+ORIGINAL_ACTIVE=""
+
 # Error handling
 cleanup() {
     local exit_code=$?
     if [[ $exit_code -ne 0 ]]; then
         log_error "Deployment failed with exit code $exit_code"
         if [[ "$ROLLBACK_ON_ERROR" == "true" ]]; then
-            log_warning "Initiating automatic rollback..."
-            rollback
+            if [[ -n "$ORIGINAL_ACTIVE" ]]; then
+                log_warning "Initiating automatic rollback..."
+                if ! rollback; then
+                    log_error "Automatic rollback failed, check where the service points: kubectl get service $SERVICE_NAME -n $NAMESPACE -o yaml"
+                fi
+            else
+                log_warning "No deployment was recorded in this run, so there is nothing to roll back automatically"
+            fi
         fi
     fi
 }
@@ -91,6 +104,8 @@ check_prerequisites() {
     log_success "All prerequisites met"
 }
 
+# Print the name of the deployment the service points at (blue when it points at
+# neither). The output is captured, so messages go to stderr.
 get_active_deployment() {
     local selector
     selector=$(kubectl get service "$SERVICE_NAME" -n "$NAMESPACE" -o json | jq -r '.spec.selector.deployment')
@@ -100,7 +115,7 @@ get_active_deployment() {
     elif [[ "$selector" == "green" ]]; then
         echo "$GREEN_DEPLOYMENT"
     else
-        log_warning "No active deployment found, defaulting to blue"
+        log_warning "No active deployment found, defaulting to blue" >&2
         echo "$BLUE_DEPLOYMENT"
     fi
 }
@@ -122,6 +137,117 @@ get_deployment_color() {
         echo "blue"
     else
         echo "green"
+    fi
+}
+
+# Print how many 5xx responses one pod has counted since it started: the sum
+# of every zentinel_requests_total series whose status label is 5xx.
+#
+# The metrics are read through the API server's pod proxy, so the image needs
+# no shell and no curl (the published image has neither) and no helper pod is
+# started. The caller needs permission to get pods/proxy, and the pod must
+# serve /metrics on 9090 at its pod IP.
+#
+# Prints nothing and returns 1 if the metrics cannot be read or are not
+# Zentinel's, so that a failure is never mistaken for "no errors". Messages go
+# to stderr because the output of this function is captured.
+get_pod_error_count() {
+    local pod=$1
+    local metrics
+
+    if ! metrics=$(kubectl get --raw --request-timeout=10s \
+        "/api/v1/namespaces/$NAMESPACE/pods/$pod:9090/proxy/metrics"); then
+        log_warning "Cannot read metrics from pod $pod (port 9090)" >&2
+        return 1
+    fi
+
+    # Every scrape carries zentinel_up. A reply without it (an empty body,
+    # another service on the port) is not Zentinel's metrics, and a count
+    # taken from it would be a guess.
+    if ! grep -q '^zentinel_up ' <<< "$metrics"; then
+        log_warning "Pod $pod did not return Zentinel metrics" >&2
+        return 1
+    fi
+
+    # The status label is matched wherever it sits in the label set: series
+    # are written with their labels sorted by name (method, route, status).
+    awk '/^zentinel_requests_total\{/ && /[{,]status="5[0-9][0-9]"[,}]/ { sum += $NF }
+         END { printf "%.0f\n", sum }' <<< "$metrics"
+}
+
+# One attempt at reading the 5xx count of all running pods of a deployment.
+# Returns 1, with a message on stderr, if the pods cannot be listed, there are
+# none, or any pod's count cannot be read.
+read_deployment_error_count() {
+    local deployment=$1
+    local color
+    color=$(get_deployment_color "$deployment")
+
+    # Pods that are shutting down are left out: they no longer answer
+    local pods
+    if ! pods=$(kubectl get pods -n "$NAMESPACE" -l "app=zentinel,deployment=$color" -o json |
+        jq -r '.items[]
+            | select(.metadata.deletionTimestamp == null and .status.phase == "Running")
+            | .metadata.name'); then
+        log_warning "Cannot list the pods of $deployment" >&2
+        return 1
+    fi
+
+    if [[ -z "$pods" ]]; then
+        log_warning "No running pods found for deployment $deployment" >&2
+        return 1
+    fi
+
+    local pod count
+    local total=0
+    for pod in $pods; do
+        if ! count=$(get_pod_error_count "$pod"); then
+            return 1
+        fi
+        total=$((total + count))
+    done
+
+    echo "$total"
+}
+
+# Print how many 5xx responses all running pods of a deployment have counted.
+#
+# A read can fail for a moment (a pod that went away between the listing and
+# the read, a dropped connection to the API server), so it is tried up to
+# METRICS_READ_ATTEMPTS times, METRICS_READ_INTERVAL seconds apart, listing the
+# pods again each time. After that it returns 1 and prints nothing.
+get_deployment_error_count() {
+    local deployment=$1
+    local attempt=1
+    local count
+
+    while true; do
+        if count=$(read_deployment_error_count "$deployment"); then
+            echo "$count"
+            return 0
+        fi
+
+        if [[ "$attempt" -ge "$METRICS_READ_ATTEMPTS" ]]; then
+            log_error "Cannot read the error count of $deployment after $attempt attempt(s)" >&2
+            return 1
+        fi
+
+        log_warning "Reading the error count of $deployment failed (attempt $attempt of $METRICS_READ_ATTEMPTS), retrying in ${METRICS_READ_INTERVAL}s" >&2
+        attempt=$((attempt + 1))
+        sleep "$METRICS_READ_INTERVAL"
+    done
+}
+
+# Point the service at a deployment color. Returns 1 if the patch fails: the
+# callers run inside `if !`, where set -e does not stop the script, so a failed
+# patch would otherwise be reported as done.
+point_service_at() {
+    local color=$1
+
+    if ! kubectl patch service "$SERVICE_NAME" -n "$NAMESPACE" --type merge -p \
+        "{\"spec\":{\"selector\":{\"deployment\":\"$color\"}}}"; then
+        log_error "Cannot point service $SERVICE_NAME at the $color deployment"
+        return 1
     fi
 }
 
@@ -346,6 +472,14 @@ switch_traffic() {
 
     log_step "Switching Traffic to $target_color Environment"
 
+    # Read the error count once before any traffic moves. If it cannot be
+    # read, none of the checks below can work: stop here, with the service
+    # unchanged.
+    if ! get_deployment_error_count "$target_deployment" > /dev/null; then
+        log_error "Cannot read the error count of $target_color, not switching any traffic"
+        return 1
+    fi
+
     # Progressive traffic switch
     if [[ "$TRAFFIC_SWITCH_PERCENTAGE" -gt 0 ]]; then
         log_info "Starting progressive traffic switch (${TRAFFIC_SWITCH_PERCENTAGE}% increments)"
@@ -354,18 +488,19 @@ switch_traffic() {
             log_info "Switching $percentage% of traffic to $target_color"
 
             # Update service with weighted routing (requires service mesh or ingress controller support)
-            kubectl patch service "$SERVICE_NAME" -n "$NAMESPACE" --type merge -p \
-                "{\"spec\":{\"selector\":{\"deployment\":\"$target_color\"}}}"
+            if ! point_service_at "$target_color"; then
+                return 1
+            fi
 
             # Monitor for errors
             sleep "$TRAFFIC_SWITCH_INTERVAL"
 
             # Check error rate
             local error_rate
-            error_rate=$(kubectl exec -n "$NAMESPACE" deployment/"$target_deployment" -- \
-                curl -s http://localhost:9090/metrics | \
-                grep 'zentinel_requests_total{status="5' | \
-                awk '{sum+=$2} END {print sum}' || echo "0")
+            if ! error_rate=$(get_deployment_error_count "$target_deployment"); then
+                log_error "Cannot read the error count of $target_color, stopping the traffic switch"
+                return 1
+            fi
 
             if [[ "$error_rate" -gt 100 ]]; then
                 log_error "High error rate detected: $error_rate errors"
@@ -377,8 +512,9 @@ switch_traffic() {
     else
         # Immediate switch
         log_info "Performing immediate traffic switch"
-        kubectl patch service "$SERVICE_NAME" -n "$NAMESPACE" --type merge -p \
-            "{\"spec\":{\"selector\":{\"deployment\":\"$target_color\"}}}"
+        if ! point_service_at "$target_color"; then
+            return 1
+        fi
     fi
 
     log_success "Traffic fully switched to $target_color environment"
@@ -389,17 +525,28 @@ monitor_deployment() {
 
     log_step "Monitoring New Deployment for ${duration}s"
 
+    local active_deployment
+    active_deployment=$(get_active_deployment)
+
+    # The count is cumulative since the pods started, so what the deployment
+    # already has when the monitoring begins (the traffic switch included) is
+    # the starting point. Only errors after it are new.
+    local error_count
+    if ! error_count=$(get_deployment_error_count "$active_deployment"); then
+        log_error "Cannot read the error count of $active_deployment, not monitoring"
+        return 1
+    fi
+
     local end_time=$(($(date +%s) + duration))
-    local error_count=0
     local check_interval=10
 
     while [[ $(date +%s) -lt $end_time ]]; do
         # Check error rate
         local current_errors
-        current_errors=$(kubectl exec -n "$NAMESPACE" deployment/"$(get_active_deployment)" -- \
-            curl -s http://localhost:9090/metrics 2>/dev/null | \
-            grep 'zentinel_requests_total{status="5' | \
-            awk '{sum+=$2} END {print sum}' || echo "0")
+        if ! current_errors=$(get_deployment_error_count "$active_deployment"); then
+            log_error "Cannot read the error count of $active_deployment, stopping the monitoring"
+            return 1
+        fi
 
         if [[ "$current_errors" -gt "$error_count" ]]; then
             local new_errors=$((current_errors - error_count))
@@ -410,6 +557,10 @@ monitor_deployment() {
                 log_error "Error spike detected, consider rollback"
                 return 1
             fi
+        elif [[ "$current_errors" -lt "$error_count" ]]; then
+            # Pods were replaced, so the total went down: count from here
+            log_warning "The error count went down from $error_count to $current_errors, counting from $current_errors"
+            error_count=$current_errors
         fi
 
         log_info "Monitoring... $((end_time - $(date +%s)))s remaining"
@@ -433,22 +584,48 @@ cleanup_old_deployment() {
     log_success "Old deployment cleaned up"
 }
 
+# Put traffic back on the deployment that was serving it. After a failed run
+# (ORIGINAL_ACTIVE is set) that is the deployment the service pointed at when
+# the run started. --rollback has no such record and switches to the other
+# deployment. Returns 1, with a message, if the service cannot be patched or
+# the deployment cannot be scaled up.
 rollback() {
     log_step "Rolling Back Deployment"
 
     local current_active
     current_active=$(get_active_deployment)
     local previous_active
-    previous_active=$(get_inactive_deployment)
+
+    if [[ -n "$ORIGINAL_ACTIVE" ]]; then
+        previous_active=$ORIGINAL_ACTIVE
+
+        if [[ "$current_active" == "$previous_active" ]]; then
+            # The run failed before the switch: the service still sends
+            # traffic to the original deployment, so there is nothing to
+            # restore. The new deployment is left running, without traffic,
+            # so that its pods and logs can be inspected.
+            local new_deployment
+            new_deployment=$(get_inactive_deployment)
+            log_info "Traffic still goes to $previous_active, the service is left unchanged"
+            log_warning "$new_deployment receives no traffic and is left running for inspection; scale it down with: kubectl scale deployment/$new_deployment -n $NAMESPACE --replicas=0"
+            return 0
+        fi
+    else
+        previous_active=$(get_inactive_deployment)
+    fi
 
     log_info "Rolling back from $current_active to $previous_active"
 
     # Switch traffic back
-    kubectl patch service "$SERVICE_NAME" -n "$NAMESPACE" --type merge -p \
-        "{\"spec\":{\"selector\":{\"deployment\":\"$(get_deployment_color "$previous_active")\"}}}"
+    if ! point_service_at "$(get_deployment_color "$previous_active")"; then
+        return 1
+    fi
 
     # Scale up previous deployment if needed
-    kubectl scale deployment/"$previous_active" -n "$NAMESPACE" --replicas=3
+    if ! kubectl scale deployment/"$previous_active" -n "$NAMESPACE" --replicas=3; then
+        log_error "Cannot scale up $previous_active"
+        return 1
+    fi
 
     log_success "Rollback completed"
 }
@@ -466,6 +643,7 @@ main() {
     # Determine active and target deployments
     local active_deployment
     active_deployment=$(get_active_deployment)
+    ORIGINAL_ACTIVE=$active_deployment
     local target_deployment
     target_deployment=$(get_inactive_deployment)
 
