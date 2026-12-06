@@ -362,7 +362,7 @@ agents {
     agent "auth-agent" {
         type "auth"
         grpc {
-            address "localhost:50051"
+            address "http://localhost:50051"
         }
         events "request-headers"
         timeout-ms 100

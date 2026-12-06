@@ -319,10 +319,6 @@ agents {
 
         request-body-mode "buffer"
         max-request-body-bytes 1048576
-
-        body-handling {
-            content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data"
-        }
     }
 }
 
@@ -373,7 +369,7 @@ agents {
     agent "auth-agent" {
         type "auth"
         grpc {
-            address "localhost:50051"
+            address "http://localhost:50051"
         }
         events "request-headers"
         timeout-ms 100

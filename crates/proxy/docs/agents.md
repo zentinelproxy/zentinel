@@ -474,10 +474,6 @@ agent "waf-agent" {
 
     request-body-mode "buffer"
     max-request-body-bytes 1048576  // 1MB limit
-
-    body-handling {
-        content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data"
-    }
 }
 ```
 
@@ -671,10 +667,6 @@ agents {
 
         request-body-mode "buffer"
         max-request-body-bytes 1048576
-
-        body-handling {
-            content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data" "text/xml" "application/xml"
-        }
 
         circuit-breaker {
             failure-threshold 5
