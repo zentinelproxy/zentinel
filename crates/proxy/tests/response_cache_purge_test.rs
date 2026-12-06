@@ -136,6 +136,11 @@ upstreams {{
     }}
 }}
 routes {{
+    route "metrics" {{
+        priority "high"
+        matches {{ path "/_metrics" }}
+        builtin-handler "metrics"
+    }}
     route "purge" {{
         priority "critical"
         matches {{
@@ -212,6 +217,19 @@ fn purge_wildcard(port: u16, target: &str) -> String {
     );
     assert_eq!(status, 200, "PURGE {target}: {body}");
     body
+}
+
+/// The value of the counter `name` with the label `label="value"`, from the
+/// proxy's metrics route.
+fn counter(port: u16, name: &str, label: &str, value: &str) -> u64 {
+    let (status, metrics) = request(port, "GET", "example.com", "/_metrics", "");
+    assert_eq!(status, 200, "GET /_metrics");
+    metrics
+        .lines()
+        .filter(|line| line.starts_with(&format!("{name}{{")))
+        .filter(|line| line.contains(&format!("{label}=\"{value}\"")))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>() as u64
 }
 
 /// Repeat a request until one is answered without reaching `backend`, that is,
@@ -452,4 +470,85 @@ fn a_purge_applies_to_an_entry_requested_for_an_ipv6_host() {
         "the purged entry was served from the cache"
     );
     assert_ne!(body, stored);
+}
+
+#[test]
+fn purges_and_the_hits_they_invalidate_are_counted() {
+    let backend = Backend::start(false);
+    let (port, _proxy) = start(&backend);
+    let recorded = |kind| counter(port, "zentinel_cache_purges_recorded_total", "kind", kind);
+    let dropped = |kind| counter(port, "zentinel_cache_purges_dropped_total", "kind", kind);
+    let invalidated = |reason| {
+        counter(
+            port,
+            "zentinel_cache_hits_invalidated_total",
+            "reason",
+            reason,
+        )
+    };
+
+    let by_url = cached(port, &backend, "/p");
+    let by_query = cached(port, &backend, "/p?x=1");
+    let by_glob = cached(port, &backend, "/w/a");
+    let untouched = cached(port, &backend, "/q");
+    // The series exist before anything is purged.
+    assert_eq!((recorded("exact"), recorded("wildcard")), (0, 0));
+    assert_eq!((dropped("exact"), invalidated("wildcard")), (0, 0));
+
+    purge(port, "/p");
+    purge(port, "/p?x=1");
+    purge_wildcard(port, "/w/*");
+    assert_eq!((recorded("exact"), recorded("wildcard")), (2, 1));
+    assert_eq!(invalidated("exact"), 0, "a purge alone invalidates no hit");
+
+    assert_refetched(port, &backend, "/p", &by_url);
+    assert_refetched(port, &backend, "/p?x=1", &by_query);
+    assert_refetched(port, &backend, "/w/a", &by_glob);
+    assert_still_cached(port, &backend, "/q", &untouched);
+    assert_eq!(invalidated("exact"), 2);
+    assert_eq!(invalidated("wildcard"), 1);
+    assert_eq!(invalidated("dropped_purges"), 0);
+    assert_eq!((dropped("exact"), dropped("wildcard")), (0, 0));
+}
+
+/// A URL or glob over the limit is refused before anything is recorded.
+#[test]
+fn a_purge_of_a_url_or_glob_over_the_limit_is_refused() {
+    let backend = Backend::start(false);
+    let (port, _proxy) = start(&backend);
+    let stored = cached(port, &backend, "/p");
+    let recorded = |kind| counter(port, "zentinel_cache_purges_recorded_total", "kind", kind);
+
+    // A URL a little over 4 KiB, as an exact purge and as a glob.
+    let long = format!("/p/{}", "a".repeat(4 * 1024));
+    let (status, body) = request(port, "PURGE", "example.com", &long, "");
+    assert_eq!(status, 414, "{body}");
+    assert!(body.contains("names at most 4096 bytes"), "{body}");
+    let (status, body) = request(
+        port,
+        "PURGE",
+        "example.com",
+        &long,
+        "X-Purge-Wildcard: true\r\n",
+    );
+    assert_eq!(status, 414, "{body}");
+    assert!(body.contains("names at most 4096 bytes"), "{body}");
+
+    // A short glob that compiles to more than the limit.
+    let big = format!("/{}", "?".repeat(1024));
+    let (status, body) = request(
+        port,
+        "PURGE",
+        "example.com",
+        &big,
+        "X-Purge-Wildcard: true\r\n",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("compiles to more than 262144 bytes"),
+        "{body}"
+    );
+
+    assert_eq!((recorded("exact"), recorded("wildcard")), (0, 0));
+    assert_still_cached(port, &backend, "/p", &stored);
 }

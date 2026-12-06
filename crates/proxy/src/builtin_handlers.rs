@@ -11,11 +11,11 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use zentinel_config::{BuiltinHandler, Config};
 
-use crate::cache::{CacheManager, HttpCacheStats};
+use crate::cache::{CacheManager, HttpCacheStats, MAX_GLOB_REGEX_BYTES, MAX_PURGE_URL_BYTES};
 
 /// Application state for builtin handlers
 pub struct BuiltinHandlerState {
@@ -546,7 +546,29 @@ fn cache_purge_handler(
     cache_manager: Option<&Arc<CacheManager>>,
     request_id: &str,
 ) -> Response<Full<Bytes>> {
-    let body = match (&purge_request, cache_manager) {
+    let (status, body) = match (&purge_request, cache_manager) {
+        // Nothing is recorded or compiled for a URL or glob this long, and
+        // only its length is logged.
+        (Some(request), _) if request.pattern.len() > MAX_PURGE_URL_BYTES => {
+            warn!(
+                url_bytes = request.pattern.len(),
+                limit = MAX_PURGE_URL_BYTES,
+                wildcard = request.wildcard,
+                request_id = %request_id,
+                "Cache purge refused: the URL is too long"
+            );
+            (
+                StatusCode::URI_TOO_LONG,
+                error_body(
+                    StatusCode::URI_TOO_LONG,
+                    &format!(
+                        "A cache purge names at most {MAX_PURGE_URL_BYTES} bytes of path and query; this one has {}. Purge a glob (X-Purge-Wildcard: true) for a longer URL.",
+                        request.pattern.len()
+                    ),
+                    request_id,
+                ),
+            )
+        }
         (Some(request), Some(manager)) => {
             info!(
                 pattern = %request.pattern,
@@ -564,25 +586,47 @@ fn cache_purge_handler(
                 manager.purge(&request.pattern)
             };
 
-            info!(
-                pattern = %request.pattern,
-                wildcard = request.wildcard,
-                purges_registered = registered,
-                request_id = %request_id,
-                "Cache purge recorded"
-            );
+            if registered == 0 {
+                // Only a glob can be refused here: the URL is not too long.
+                warn!(
+                    pattern = %request.pattern,
+                    request_id = %request_id,
+                    "Cache purge refused: the glob cannot be compiled within the limit"
+                );
+                (
+                    StatusCode::BAD_REQUEST,
+                    error_body(
+                        StatusCode::BAD_REQUEST,
+                        &format!(
+                            "The glob compiles to more than {MAX_GLOB_REGEX_BYTES} bytes. Use fewer wildcards."
+                        ),
+                        request_id,
+                    ),
+                )
+            } else {
+                info!(
+                    pattern = %request.pattern,
+                    wildcard = request.wildcard,
+                    purges_registered = registered,
+                    request_id = %request_id,
+                    "Cache purge recorded"
+                );
 
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "status": "ok",
-                "message": "Cache purge recorded; matching entries created before it are fetched again when next requested",
-                "pattern": request.pattern,
-                "wildcard": request.wildcard,
-                "purged_entries": registered,
-                "active_purges": manager.active_purge_count(),
-                "request_id": request_id,
-                "timestamp": chrono::Utc::now().to_rfc3339(),
-            }))
-            .unwrap_or_default()
+                (
+                    StatusCode::OK,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "message": "Cache purge recorded; matching entries created before it are fetched again when next requested",
+                        "pattern": request.pattern,
+                        "wildcard": request.wildcard,
+                        "purged_entries": registered,
+                        "active_purges": manager.active_purge_count(),
+                        "request_id": request_id,
+                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                    }))
+                    .unwrap_or_default(),
+                )
+            }
         }
         (Some(request), None) => {
             // Cache manager not available - log warning and acknowledge request
@@ -592,34 +636,31 @@ fn cache_purge_handler(
                 "Cache purge requested but cache manager not available"
             );
 
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "status": "warning",
-                "message": "Cache purge acknowledged but cache manager unavailable",
-                "pattern": request.pattern,
-                "wildcard": request.wildcard,
-                "purged_entries": 0,
-                "request_id": request_id,
-                "timestamp": chrono::Utc::now().to_rfc3339(),
-            }))
-            .unwrap_or_default()
+            (
+                StatusCode::OK,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "status": "warning",
+                    "message": "Cache purge acknowledged but cache manager unavailable",
+                    "pattern": request.pattern,
+                    "wildcard": request.wildcard,
+                    "purged_entries": 0,
+                    "request_id": request_id,
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                }))
+                .unwrap_or_default(),
+            )
         }
         (None, _) => {
             // No purge request provided - return error
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "error": "Bad Request",
-                "status": 400,
-                "message": "Cache purge requires a URL. Use PURGE /path or PURGE /path?query.",
-                "request_id": request_id,
-                "timestamp": chrono::Utc::now().to_rfc3339(),
-            }))
-            .unwrap_or_default()
+            (
+                StatusCode::BAD_REQUEST,
+                error_body(
+                    StatusCode::BAD_REQUEST,
+                    "Cache purge requires a URL. Use PURGE /path or PURGE /path?query.",
+                    request_id,
+                ),
+            )
         }
-    };
-
-    let status = if purge_request.is_some() {
-        StatusCode::OK
-    } else {
-        StatusCode::BAD_REQUEST
     };
 
     Response::builder()
@@ -629,6 +670,18 @@ fn cache_purge_handler(
         .header("Cache-Control", "no-cache, no-store, must-revalidate")
         .body(Full::new(Bytes::from(body)))
         .expect("static response builder with valid headers cannot fail")
+}
+
+/// The JSON body of a refused cache purge.
+fn error_body(status: StatusCode, message: &str, request_id: &str) -> Vec<u8> {
+    serde_json::to_vec_pretty(&serde_json::json!({
+        "error": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "message": message,
+        "request_id": request_id,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+    }))
+    .unwrap_or_default()
 }
 
 /// Cache statistics response
@@ -771,6 +824,46 @@ mod tests {
         assert!(
             cache_manager.should_invalidate("/api/users/123", std::time::SystemTime::UNIX_EPOCH)
         );
+    }
+
+    #[test]
+    fn a_cache_purge_url_over_the_limit_is_refused_with_414() {
+        let cache_manager = Arc::new(CacheManager::new());
+        for wildcard in [false, true] {
+            let request = CachePurgeRequest {
+                pattern: format!("/{}", "a".repeat(MAX_PURGE_URL_BYTES)),
+                wildcard,
+            };
+            let before = cache_manager.active_purge_count();
+            let response =
+                cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
+            assert_eq!(response.status(), StatusCode::URI_TOO_LONG, "{wildcard}");
+            assert_eq!(cache_manager.active_purge_count(), before);
+        }
+    }
+
+    #[test]
+    fn a_cache_purge_url_at_the_limit_is_recorded() {
+        let cache_manager = Arc::new(CacheManager::new());
+        let request = CachePurgeRequest {
+            pattern: format!("/{}", "a".repeat(MAX_PURGE_URL_BYTES - 1)),
+            wildcard: false,
+        };
+        let response = cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(cache_manager.active_purge_count(), 1);
+    }
+
+    #[test]
+    fn a_cache_purge_glob_that_compiles_too_large_is_refused_with_400() {
+        let cache_manager = Arc::new(CacheManager::new());
+        let request = CachePurgeRequest {
+            pattern: "?".repeat(MAX_PURGE_URL_BYTES / 4),
+            wildcard: true,
+        };
+        let response = cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(cache_manager.active_purge_count(), 0);
     }
 
     #[test]

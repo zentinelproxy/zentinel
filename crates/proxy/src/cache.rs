@@ -24,9 +24,10 @@ use pingora_cache::key::CacheKey;
 use pingora_cache::lock::CacheLock;
 use pingora_cache::storage::Storage;
 use pingora_cache::MemCache;
-use regex::Regex;
+use prometheus::{IntCounterVec, Opts};
+use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, error, info, trace, warn};
 
@@ -400,6 +401,22 @@ pub const MAX_EXACT_PURGES: usize = 10_000;
 /// dropped, as for exact purges.
 pub const MAX_WILDCARD_PURGES: usize = 256;
 
+/// The longest URL or glob a purge can name, in bytes: 4 KiB.
+///
+/// A purge is kept for the life of the process, and a request line is only
+/// limited by the request head, so the length of what is kept is limited
+/// here. A longer purge is refused and nothing is recorded or compiled. An
+/// entry whose URL is longer than this can be purged with a glob.
+pub const MAX_PURGE_URL_BYTES: usize = 4 * 1024;
+
+/// The most a glob can compile to, in bytes: 256 KiB.
+///
+/// A glob that needs more is refused. A literal of [`MAX_PURGE_URL_BYTES`]
+/// bytes takes about 128 KiB; each `?` or `**` takes about 1 KiB, and each
+/// `*` about 0.5 KiB. The same limit is set for the lazy DFA cache of a
+/// search.
+pub const MAX_GLOB_REGEX_BYTES: usize = 256 * 1024;
+
 /// How often the cache manager logs that it dropped purges.
 const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -428,6 +445,8 @@ pub enum InvalidationReason {
 }
 
 impl InvalidationReason {
+    const ALL: [Self; 3] = [Self::Exact, Self::Wildcard, Self::DroppedPurges];
+
     /// The name logged for this reason.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -437,6 +456,72 @@ impl InvalidationReason {
         }
     }
 }
+
+/// The kinds of purge, as the `kind` label of the purge counters.
+const PURGE_KINDS: [&str; 2] = ["exact", "wildcard"];
+
+/// The counters of purges and of the hits they invalidate. All of their label
+/// values are fixed, and every series exists from the start.
+#[derive(Clone)]
+struct PurgeCounters {
+    recorded: IntCounterVec,
+    dropped: IntCounterVec,
+    invalidated: IntCounterVec,
+}
+
+impl PurgeCounters {
+    /// Counters that are not registered anywhere.
+    fn unregistered() -> prometheus::Result<Self> {
+        let counters = Self {
+            recorded: IntCounterVec::new(
+                Opts::new(
+                    "zentinel_cache_purges_recorded_total",
+                    "Cache purges recorded, by kind (exact URL or wildcard glob)",
+                ),
+                &["kind"],
+            )?,
+            dropped: IntCounterVec::new(
+                Opts::new(
+                    "zentinel_cache_purges_dropped_total",
+                    "Cache purges dropped because the limit on purges kept was reached, by kind",
+                ),
+                &["kind"],
+            )?,
+            invalidated: IntCounterVec::new(
+                Opts::new(
+                    "zentinel_cache_hits_invalidated_total",
+                    "Cache hits treated as misses because of a purge, by reason",
+                ),
+                &["reason"],
+            )?,
+        };
+        for kind in PURGE_KINDS {
+            counters.recorded.with_label_values(&[kind]);
+            counters.dropped.with_label_values(&[kind]);
+        }
+        for reason in InvalidationReason::ALL {
+            counters.invalidated.with_label_values(&[reason.as_str()]);
+        }
+        Ok(counters)
+    }
+
+    /// Counters in the default registry, which the metrics route renders.
+    fn registered() -> Option<Self> {
+        let counters = Self::unregistered()
+            .and_then(|counters| {
+                for family in [&counters.recorded, &counters.dropped, &counters.invalidated] {
+                    prometheus::register(Box::new(family.clone()))?;
+                }
+                Ok(counters)
+            })
+            .map_err(|e| warn!(error = %e, "Failed to register the cache purge counters"))
+            .ok()?;
+        Some(counters)
+    }
+}
+
+/// The purge counters in the default registry, shared by every cache manager.
+static PURGE_COUNTERS: LazyLock<Option<PurgeCounters>> = LazyLock::new(PurgeCounters::registered);
 
 /// A wildcard purge: the glob it was given, compiled, and when it was recorded.
 #[derive(Debug)]
@@ -611,6 +696,8 @@ pub struct CacheManager {
     purges: RwLock<PurgeRecords>,
     /// The purges dropped for the limit, to log them
     dropped_purges: Mutex<DropLog>,
+    /// Counters of purges and of the hits they invalidate
+    purge_counters: Option<PurgeCounters>,
 }
 
 impl CacheManager {
@@ -621,6 +708,17 @@ impl CacheManager {
             stats: Arc::new(HttpCacheStats::default()),
             purges: RwLock::new(PurgeRecords::default()),
             dropped_purges: Mutex::new(DropLog::default()),
+            purge_counters: PURGE_COUNTERS.clone(),
+        }
+    }
+
+    /// A cache manager whose purge counters are its own, so that a test can
+    /// count exactly what it does.
+    #[cfg(test)]
+    fn with_private_purge_counters() -> Self {
+        Self {
+            purge_counters: Some(PurgeCounters::unregistered().unwrap()),
+            ..Self::new()
         }
     }
 
@@ -855,15 +953,24 @@ impl CacheManager {
     /// host, route or method, so `/p` purges the entry of `/p` and leaves the
     /// entry of `/p?x=1`.
     ///
-    /// Returns the number of purge records registered: always 1. No entry is
-    /// removed here. A stored response is fetched again when it is next
-    /// requested, if it was created before the purge (see
+    /// Returns the number of purge records registered: 1, or 0 when the URL
+    /// is longer than [`MAX_PURGE_URL_BYTES`], in which case nothing is
+    /// recorded. No entry is removed here. A stored response is fetched again
+    /// when it is next requested, if it was created before the purge (see
     /// [`Self::should_invalidate`]).
     pub fn purge(&self, path_and_query: &str) -> usize {
         self.purge_at(path_and_query, SystemTime::now())
     }
 
     fn purge_at(&self, path_and_query: &str, recorded_at: SystemTime) -> usize {
+        if path_and_query.len() > MAX_PURGE_URL_BYTES {
+            warn!(
+                url_bytes = path_and_query.len(),
+                limit = MAX_PURGE_URL_BYTES,
+                "Cache purge refused: the URL is too long"
+            );
+            return 0;
+        }
         let (dropped, floor) = {
             let mut purges = self.purges.write();
             let dropped = purges.insert_exact(path_and_query, recorded_at);
@@ -873,6 +980,9 @@ impl CacheManager {
 
         debug!(url = %path_and_query, "Registered cache purge");
 
+        if let Some(counters) = &self.purge_counters {
+            counters.recorded.with_label_values(&["exact"]).inc();
+        }
         self.stats.record_eviction();
         1
     }
@@ -888,23 +998,39 @@ impl CacheManager {
     /// - `**` matches any sequence of characters including `/`
     /// - `?` matches any single character
     ///
-    /// Returns the number of purge records registered: 1, or 0 when the glob
-    /// cannot be compiled. No entry is removed here; see [`Self::purge`].
+    /// Returns the number of purge records registered: 1, or 0 when nothing
+    /// is recorded because the glob is longer than [`MAX_PURGE_URL_BYTES`] or
+    /// compiles to more than [`MAX_GLOB_REGEX_BYTES`]. No entry is removed
+    /// here; see [`Self::purge`].
     pub fn purge_wildcard(&self, pattern: &str) -> usize {
         self.purge_wildcard_at(pattern, SystemTime::now())
     }
 
     fn purge_wildcard_at(&self, pattern: &str, recorded_at: SystemTime) -> usize {
+        if pattern.len() > MAX_PURGE_URL_BYTES {
+            warn!(
+                pattern_bytes = pattern.len(),
+                limit = MAX_PURGE_URL_BYTES,
+                "Cache purge refused: the glob is too long"
+            );
+            return 0;
+        }
+
         // Convert glob pattern to regex
         let regex_pattern = glob_to_regex(pattern);
 
-        let regex = match Regex::new(&regex_pattern) {
+        let regex = match RegexBuilder::new(&regex_pattern)
+            .size_limit(MAX_GLOB_REGEX_BYTES)
+            .dfa_size_limit(MAX_GLOB_REGEX_BYTES)
+            .build()
+        {
             Ok(regex) => regex,
             Err(e) => {
                 warn!(
-                    pattern = %pattern,
+                    pattern_bytes = pattern.len(),
+                    limit = MAX_GLOB_REGEX_BYTES,
                     error = %e,
-                    "Failed to compile purge pattern as regex"
+                    "Cache purge refused: the glob cannot be compiled within the limit"
                 );
                 return 0;
             }
@@ -923,6 +1049,9 @@ impl CacheManager {
             "Registered wildcard cache purge"
         );
 
+        if let Some(counters) = &self.purge_counters {
+            counters.recorded.with_label_values(&["wildcard"]).inc();
+        }
         self.stats.record_eviction();
         1
     }
@@ -938,6 +1067,12 @@ impl CacheManager {
     ) {
         if dropped == 0 {
             return;
+        }
+        if let Some(counters) = &self.purge_counters {
+            counters
+                .dropped
+                .with_label_values(&[kind])
+                .inc_by(dropped as u64);
         }
         let Some(unreported) = self
             .dropped_purges
@@ -980,6 +1115,17 @@ impl CacheManager {
         created_at: SystemTime,
     ) -> Option<InvalidationReason> {
         self.purges.read().invalidation_reason(url, created_at)
+    }
+
+    /// Count a cache hit that `cache_hit_filter` treated as a miss because of
+    /// a purge, with the reason [`Self::invalidation_reason`] gave.
+    pub fn record_invalidated_hit(&self, reason: InvalidationReason) {
+        if let Some(counters) = &self.purge_counters {
+            counters
+                .invalidated
+                .with_label_values(&[reason.as_str()])
+                .inc();
+        }
     }
 
     /// Get count of purge records held (for stats/debugging): exact purges
@@ -1967,6 +2113,156 @@ mod tests {
         assert_eq!(
             manager.invalidation_reason("/q/5", t(1_004)),
             Some(InvalidationReason::Exact)
+        );
+    }
+
+    #[test]
+    fn a_purge_url_over_the_limit_is_refused_and_nothing_is_recorded() {
+        let manager = CacheManager::with_private_purge_counters();
+        let at_limit = format!("/{}", "a".repeat(MAX_PURGE_URL_BYTES - 1));
+        let over_limit = format!("{at_limit}a");
+        assert_eq!(at_limit.len(), MAX_PURGE_URL_BYTES);
+
+        assert_eq!(manager.purge_at(&over_limit, t(100)), 0);
+        assert_eq!(manager.active_purge_count(), 0);
+        assert!(!manager.should_invalidate(&over_limit, t(1)));
+        assert_eq!(counted(&manager, Counter::Recorded, "exact"), 0);
+
+        assert_eq!(manager.purge_at(&at_limit, t(100)), 1);
+        assert!(manager.should_invalidate(&at_limit, t(1)));
+    }
+
+    #[test]
+    fn a_glob_over_the_limit_is_refused_and_nothing_is_compiled() {
+        let manager = CacheManager::with_private_purge_counters();
+        let at_limit = "a".repeat(MAX_PURGE_URL_BYTES);
+
+        assert_eq!(
+            manager.purge_wildcard_at(&format!("{at_limit}a"), t(100)),
+            0
+        );
+        assert_eq!(manager.active_purge_count(), 0);
+        assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 0);
+
+        // The longest glob that is not refused for its length compiles.
+        assert_eq!(manager.purge_wildcard_at(&at_limit, t(100)), 1);
+        assert!(manager.should_invalidate(&at_limit, t(1)));
+    }
+
+    #[test]
+    fn a_glob_that_compiles_to_more_than_the_limit_is_refused() {
+        let manager = CacheManager::with_private_purge_counters();
+
+        // About 1 KiB of program for each `?`, with the length well within
+        // the limit on its own.
+        let too_big = "?".repeat(MAX_PURGE_URL_BYTES / 4);
+        assert_eq!(manager.purge_wildcard_at(&too_big, t(100)), 0);
+        assert_eq!(manager.active_purge_count(), 0);
+
+        // Globs of the kind purges use are far below it.
+        for glob in ["/api/v1/users/*/posts/**", "/a/**/b/**/c/**?x=*", "/p?"] {
+            assert_eq!(manager.purge_wildcard_at(glob, t(100)), 1, "{glob}");
+        }
+        assert!(manager.should_invalidate("/api/v1/users/7/posts/1/2", t(1)));
+        assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 3);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Counter {
+        Recorded,
+        Dropped,
+        Invalidated,
+    }
+
+    /// What the purge counter of a manager with private counters counts.
+    fn counted(manager: &CacheManager, counter: Counter, label: &str) -> u64 {
+        let counters = manager.purge_counters.as_ref().unwrap();
+        match counter {
+            Counter::Recorded => counters.recorded.with_label_values(&[label]).get(),
+            Counter::Dropped => counters.dropped.with_label_values(&[label]).get(),
+            Counter::Invalidated => counters.invalidated.with_label_values(&[label]).get(),
+        }
+    }
+
+    #[test]
+    fn recorded_purges_are_counted_by_kind() {
+        let manager = CacheManager::with_private_purge_counters();
+        manager.purge_at("/p", t(100));
+        manager.purge_at("/p", t(101));
+        manager.purge_at("/q?x=1", t(102));
+        manager.purge_wildcard_at("/w/*", t(103));
+
+        assert_eq!(counted(&manager, Counter::Recorded, "exact"), 3);
+        assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 1);
+        assert_eq!(counted(&manager, Counter::Dropped, "exact"), 0);
+        assert_eq!(counted(&manager, Counter::Dropped, "wildcard"), 0);
+    }
+
+    #[test]
+    fn purges_dropped_at_the_limit_are_counted_by_kind() {
+        let manager = CacheManager::with_private_purge_counters();
+        for i in 0..MAX_EXACT_PURGES as u64 + 2 {
+            manager.purge_at(&format!("/p/{i}"), t(1_000 + i));
+        }
+        for i in 0..MAX_WILDCARD_PURGES as u64 + 1 {
+            manager.purge_wildcard_at(&format!("/w{i}/*"), t(1_000 + i));
+        }
+
+        // Every drop is counted, though the warning is logged once a minute.
+        assert_eq!(counted(&manager, Counter::Dropped, "exact"), 2);
+        assert_eq!(counted(&manager, Counter::Dropped, "wildcard"), 1);
+        assert_eq!(
+            counted(&manager, Counter::Recorded, "exact"),
+            MAX_EXACT_PURGES as u64 + 2
+        );
+    }
+
+    #[test]
+    fn invalidated_hits_are_counted_by_reason() {
+        let manager = CacheManager::with_private_purge_counters();
+        manager.record_invalidated_hit(InvalidationReason::Exact);
+        manager.record_invalidated_hit(InvalidationReason::Exact);
+        manager.record_invalidated_hit(InvalidationReason::Wildcard);
+        manager.record_invalidated_hit(InvalidationReason::DroppedPurges);
+
+        assert_eq!(counted(&manager, Counter::Invalidated, "exact"), 2);
+        assert_eq!(counted(&manager, Counter::Invalidated, "wildcard"), 1);
+        assert_eq!(counted(&manager, Counter::Invalidated, "dropped_purges"), 1);
+        // Asking why does not count.
+        manager.purge_at("/p", t(100));
+        assert!(manager.should_invalidate("/p", t(1)));
+        assert_eq!(counted(&manager, Counter::Invalidated, "exact"), 2);
+    }
+
+    /// A cache manager made for the proxy registers the counters, with every
+    /// series present from the start, as the metrics route renders them.
+    #[test]
+    fn the_purge_counters_are_registered_with_fixed_labels() {
+        let _manager = CacheManager::new();
+
+        let labels = |name: &str, label: &str| -> Vec<String> {
+            let mut values: Vec<String> = prometheus::gather()
+                .iter()
+                .filter(|family| family.name() == name)
+                .flat_map(|family| family.get_metric())
+                .flat_map(|metric| metric.get_label())
+                .filter(|l| l.name() == label)
+                .map(|l| l.value().to_string())
+                .collect();
+            values.sort();
+            values
+        };
+        assert_eq!(
+            labels("zentinel_cache_purges_recorded_total", "kind"),
+            ["exact", "wildcard"]
+        );
+        assert_eq!(
+            labels("zentinel_cache_purges_dropped_total", "kind"),
+            ["exact", "wildcard"]
+        );
+        assert_eq!(
+            labels("zentinel_cache_hits_invalidated_total", "reason"),
+            ["dropped_purges", "exact", "wildcard"]
         );
     }
 

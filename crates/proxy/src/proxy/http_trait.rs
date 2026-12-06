@@ -4147,7 +4147,10 @@ impl ProxyHttp for ZentinelProxy {
         let url = crate::cache::request_url(&session.req_header().uri);
 
         if let Some(reason) = self.cache_manager.invalidation_reason(url, meta.created()) {
-            info!(
+            // Counted, and logged at `debug`: after the limit on purges
+            // kept is passed, every cached entry is invalidated once.
+            self.cache_manager.record_invalidated_hit(reason);
+            debug!(
                 correlation_id = %ctx.trace_id,
                 route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
                 url = %url,

@@ -298,7 +298,12 @@ query as sent, so `PURGE /p?x=1` purges the entry of `/p?x=1` only (the route
 has to match the URL itself, for example `path-prefix "/"` with
 `method "PURGE"`). With the header `X-Purge-Wildcard: true` the URL is a glob.
 What a purge matches and how long it applies is described under
-[`cache`](../../proxy/docs/modules.md#cache).
+[`cache`](../../proxy/docs/modules.md#cache). A purge is not scoped by host or
+route, and `PURGE /**` with the wildcard header purges every entry, so declare
+the route on an admin-only listener or namespace (as the handlers marked
+"admin" above are), never at the top level of a configuration with a public
+listener: there any client could purge every tenant's entries. A URL or glob
+over 4 KiB is refused with 414.
 
 A builtin route is served on the listeners that serve the route, like any
 other: written at the top level, it answers on every listener without a

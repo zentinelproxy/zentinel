@@ -351,6 +351,12 @@ namespace "admin" {
         // `/products/42`; with `X-Purge-Wildcard: true`, `PURGE /products/*`
         // purges every entry that glob matches. No prefix is removed, so the
         // route matches every path.
+        //
+        // A purge is not scoped by host or route: `PURGE /**` with the
+        // wildcard header purges every entry. That is why this route is in
+        // the "admin" namespace, whose listener is on loopback, and must not
+        // be copied into the top-level `routes` block, which serves the
+        // public listener.
         route "cache-purge" {
             priority "critical"
 
