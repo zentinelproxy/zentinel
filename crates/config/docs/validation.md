@@ -135,8 +135,8 @@ loaded; only startup refuses.
 | `chunk-timeout-ms` | `> 0` |
 | `max-request-body-bytes` | `> 0` when set (omit for the 1 MiB default) |
 | `max-response-body-bytes` | `> 0` when set (omit for the 1 MiB default) |
-| `transport.unix-socket` | Parent directory must exist |
-| `transport.grpc.address` | Valid address format |
+| `unix-socket` | Parent directory must exist |
+| `grpc` `address`, `http` `url` | With a `tls` block, must start with `https://`, and its `ca-cert`, `client-cert` and `client-key` must be readable files |
 | `events` | At least one event |
 
 ### WAF

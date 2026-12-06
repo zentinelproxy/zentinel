@@ -127,6 +127,12 @@ Active and passive health checking.
 - `ModelStatus` - Provider-specific status endpoints
 - `QueueDepth` - Monitor queue depth
 
+`InferenceProbe`, `ModelStatus` and `QueueDepth` are the sub-checks of an
+inference check's `readiness` block. The types exist, but the active health
+check the proxy runs does not use them: it queries the check's `endpoint` and
+checks `expected-models`, and there is no completion probe (see
+[Inference Health Checks](inference.md#inference-health-checks)).
+
 **Key Structs:**
 
 ```rust
@@ -146,13 +152,14 @@ pub struct PassiveHealthChecker {
 ```kdl
 upstream "api" {
     health-check {
-        type "http"
-        path "/health"
+        type "http" {
+            path "/health"
+            expected-status 200
+        }
         interval-secs 10
         timeout-secs 5
         healthy-threshold 2
         unhealthy-threshold 3
-        expected-status 200
     }
 }
 ```
@@ -240,12 +247,20 @@ impl ScopedCircuitBreakerManager {
 
 **Configuration:**
 
+No KDL block configures this manager: there is no `scope` block, and
+`set_scope_config` is a Rust call. The breakers of a configuration file are
+the per-target breakers of each upstream, whose settings come from the
+upstream's `circuit-breaker` block (see
+[Per-Scope Circuit Breakers](rate-limiting.md#per-scope-circuit-breakers)):
+
 ```kdl
-scope "namespace/service" {
+upstream "backend" {
+    target "10.0.0.1:8080"
+
     circuit-breaker {
         failure-threshold 5
         success-threshold 2
-        timeout-secs 30
+        timeout-seconds 30
     }
 }
 ```

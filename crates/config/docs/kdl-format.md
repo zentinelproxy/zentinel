@@ -481,8 +481,9 @@ upstreams {
         load-balancing "weighted-round-robin"
 
         health-check {
-            type "http"
-            path "/health"
+            type "http" {
+                path "/health"
+            }
             interval-secs 10
             timeout-secs 5
             healthy-threshold 2
@@ -642,9 +643,7 @@ agents {
     // Unix socket agent
     agent "waf-agent" {
         type "waf"
-        transport {
-            unix-socket "/var/run/waf-agent.sock"
-        }
+        unix-socket "/var/run/waf-agent.sock"
         events "request-headers" "request-body"
         timeout-ms 50
         max-request-body-bytes 1048576
@@ -655,19 +654,17 @@ agents {
     // ca-cert, and client-cert/client-key add mTLS.
     agent "auth-agent" {
         type "auth"
-        transport {
-            grpc {
-                address "https://localhost:50051"
-                tls {
-                    ca-cert "/etc/ssl/certs/ca.crt"
-                }
+        grpc {
+            address "https://localhost:50051"
+            tls {
+                ca-cert "/etc/ssl/certs/ca.crt"
             }
         }
         events "request-headers"
         timeout-ms 100
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
 }

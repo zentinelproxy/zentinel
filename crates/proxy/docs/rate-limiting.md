@@ -390,33 +390,59 @@ upstreams {
             success-threshold 2
 
             // Time in open state before half-open
-            timeout-secs 30
+            timeout-seconds 30
 
-            // What counts as failure
-            failure-statuses 500 502 503 504
-            failure-on-timeout #true
+            // Trial requests let through while half-open
+            half-open-max-requests 1
         }
     }
 }
 ```
 
+These four are the only keys of a `circuit-breaker` block; any other key is
+refused when the configuration is loaded (`Got unknown key ...`). The values
+above are the defaults, and an upstream without the block has them. Each target
+of the upstream has its own breaker.
+
+What counts as a failure is fixed, not configurable. A request counts against
+its target's breaker when it ends with an error from the upstream side (its
+connection, a timeout, a read or write error) or when the upstream answers
+with a status of 500 or more. Any other answer (a status below 500, which
+includes 429) counts as a success. A request that ends for a reason of its own
+(the client went away, an agent refused the request or blocked the response,
+or an error raised by the proxy rather than the upstream) counts as neither.
+
 ### Per-Scope Circuit Breakers
 
-Different circuit breaker settings per scope:
+There is no `scopes` block. A breaker takes its settings from the
+`circuit-breaker` block of its upstream, and an upstream defined in a namespace
+or service is its own upstream, under its qualified id (`production:backend`).
+Two namespaces that both define an upstream `backend` therefore have separate
+breakers, each with its own settings:
 
 ```kdl
-scopes {
-    scope "production" {
-        circuit-breaker {
-            failure-threshold 10
-            timeout-secs 60
+namespace "production" {
+    upstreams {
+        upstream "backend" {
+            target "10.0.0.1:8080"
+
+            circuit-breaker {
+                failure-threshold 10
+                timeout-seconds 60
+            }
         }
     }
+}
 
-    scope "staging" {
-        circuit-breaker {
-            failure-threshold 3
-            timeout-secs 10
+namespace "staging" {
+    upstreams {
+        upstream "backend" {
+            target "10.1.0.1:8080"
+
+            circuit-breaker {
+                failure-threshold 3
+                timeout-seconds 10
+            }
         }
     }
 }
@@ -461,17 +487,20 @@ zentinel_rate_limit_backend_latency_ms{backend="redis", quantile="0.99"} 2.5
 ### Circuit Breaker Metrics
 
 ```
-# State (0=closed, 1=open, 2=half-open)
+# State of each target's breaker (0=closed, 1=open, 2=half-open)
 zentinel_circuit_breaker_state{upstream="backend", target="10.0.0.1:8080"} 0
 
-# Transitions
-zentinel_circuit_breaker_opens_total{upstream="backend"} 3
-zentinel_circuit_breaker_closes_total{upstream="backend"} 2
-
-# Current counts
-zentinel_circuit_breaker_failures{upstream="backend"} 2
-zentinel_circuit_breaker_successes{upstream="backend"} 5
+# Attempts at the upstream, and the ones that failed, which is what each
+# target's breaker counts. `reason` is, for example, connect_refused,
+# read_timeout or status_5xx
+zentinel_upstream_attempts_total{upstream="backend", route="api"} 1200
+zentinel_upstream_failures_total{upstream="backend", route="api", reason="status_5xx"} 7
 ```
+
+Each of the three is also recorded with `namespace` and `service` labels, as
+`zentinel_scoped_circuit_breaker_state`, `zentinel_scoped_upstream_attempts_total`
+and `zentinel_scoped_upstream_failures_total`. There is no counter of
+transitions: a breaker that opened shows as `1` in `zentinel_circuit_breaker_state`.
 
 ## Best Practices
 
@@ -561,16 +590,17 @@ circuit-breaker {
     failure-threshold 5
 
     // Give service time to recover
-    timeout-secs 30
+    timeout-seconds 30
 
     // Require multiple successes before closing
     success-threshold 2
-
-    // Only count real errors
-    failure-statuses 502 503 504
-    // Don't count 500 (app errors) or 429 (rate limited)
 }
 ```
+
+Failures are counted as described under [Circuit Breakers](#circuit-breakers): a
+status of 500 or more and an error from the upstream count, and nothing else
+does. There is no setting to leave a status out, so 429 (below 500) never
+counts and a 500 always does.
 
 ### 5. Monitor and Alert
 
