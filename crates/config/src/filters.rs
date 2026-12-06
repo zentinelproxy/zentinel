@@ -1272,9 +1272,9 @@ mod tests {
 /// Responds to the request with an HTTP redirect.
 ///
 /// Used to implement Gateway API's `RequestRedirect` filter. A part that is
-/// set here is used as written; one that is not is taken from the request as
-/// described on each field. The request's query string is not part of the
-/// `Location`.
+/// set here is used as written; one that is not is taken from the request and
+/// from the listener that accepted it, as described on each field. The
+/// request's query string is not part of the `Location`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedirectFilter {
     /// Hostname to use in the `Location` header.
@@ -1282,7 +1282,8 @@ pub struct RedirectFilter {
     /// `:authority`, else the `Host` header), without its port; an IPv6
     /// literal keeps its brackets. A request with no authority gets
     /// `localhost`, and so does one whose authority does not parse (a `Host`
-    /// with a space, a `/` or two `:`).
+    /// with a space, a `/`, two `:` or an empty host, or a port that is not 1
+    /// to 65535 in up to 5 digits).
     #[serde(default)]
     pub hostname: Option<String>,
 
@@ -1292,29 +1293,80 @@ pub struct RedirectFilter {
 
     /// Scheme to use in the `Location` header: `http` or `https`; any other
     /// string is written as given (it has no well-known port).
-    /// When empty, `https` if the client's connection to the listener is TLS,
-    /// else `http`. Only the connection decides: a scheme the client wrote
-    /// (`X-Forwarded-Proto`, an HTTP/2 `:scheme`) is not used, so behind a
-    /// load balancer that ends TLS (a plain connection) set `scheme` to
-    /// `https` here.
+    /// When empty, the scheme the client used: `https` if its connection to
+    /// the listener is TLS, else `http`; from a peer in the listener's
+    /// `trusted-proxies`, the scheme in the `X-Forwarded-Proto` it sent (the
+    /// first, leftmost element when it lists several, so the peer should
+    /// overwrite the header rather than append to one a client sent). What any
+    /// other client writes (`X-Forwarded-Proto`, an HTTP/2 `:scheme`) is not
+    /// used.
     #[serde(default)]
     pub scheme: Option<String>,
 
     /// Port to use in the `Location` header.
     /// When empty: the well-known port of `scheme` if that is set (a scheme
-    /// with none, such as `ws`, keeps the authority's port), else the port in
-    /// the request's authority (none: the scheme's default). The proxy may
-    /// listen on another port than the one clients use (NAT, a published
-    /// container port, a Gateway listener mapped to a container port); the
-    /// port the client used is the one in its authority. The port is left out
-    /// of the `Location` when it is the well-known port of the `Location`'s
-    /// scheme (80 for `http`, 443 for `https`).
+    /// with none, such as `ws`, is handled as if `scheme` were not set), else
+    /// the port of the listener that accepted the connection, or with
+    /// `authority_port` the port in the request's authority. The port is left
+    /// out of the `Location` when it is the well-known port of the
+    /// `Location`'s scheme (80 for `http`, 443 for `https`). Behind a trusted
+    /// proxy whose scheme is not the connection's (a load balancer that ends
+    /// TLS) the listener's port is not the client's, so there is no port
+    /// unless `port` or `authority_port` gives one.
     #[serde(default)]
     pub port: Option<u16>,
+
+    /// Take the port from the request's authority (`Host`, or HTTP/2
+    /// `:authority`; none: the scheme's default) instead of the listener's,
+    /// where `port` and `scheme` do not decide it. Off by default. It is for
+    /// a proxy that listens on another port than the one clients use (NAT, a
+    /// published container port, a Gateway listener mapped to a container
+    /// port): the port the client used is the one in its authority. The port
+    /// is then a value the client wrote, so a shared cache whose key leaves
+    /// out the `Host` port can store one client's redirect and serve it to
+    /// others.
+    #[serde(default, rename = "authority-port")]
+    pub authority_port: bool,
 
     /// Path modification for the redirect.
     #[serde(default)]
     pub path: Option<PathModifier>,
+}
+
+impl RedirectFilter {
+    /// Refuse settings that cannot take effect together, rather than ignore
+    /// one of them.
+    ///
+    /// `authority_port` only chooses the port where `port` and a `scheme`
+    /// with a well-known port (`http`, `https`) do not.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the settings and how to fix them when `authority_port`
+    /// is set together with `port`, or with a `scheme` of `http` or `https`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.authority_port && self.port.is_some() {
+            return Err(
+                "redirect filter: 'authority-port' has no effect with 'port', which sets the \
+                 port; remove one of them"
+                    .into(),
+            );
+        }
+        if self.authority_port
+            && self.scheme.as_deref().is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
+        {
+            return Err(
+                "redirect filter: 'authority-port' has no effect with 'scheme' \"http\" or \
+                 \"https\", whose well-known port (80 or 443) is used; remove \
+                 'authority-port' to keep that, or remove 'scheme' to use the port in the \
+                 request"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 fn default_redirect_status() -> u16 {

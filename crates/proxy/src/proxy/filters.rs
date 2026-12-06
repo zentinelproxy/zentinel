@@ -349,17 +349,64 @@ fn apply_headers_to_response(resp: &mut ResponseHeader, filter: &HeadersFilter, 
 // =============================================================================
 
 /// What a redirect's `Location` keeps from the request it answers.
-///
-/// The scheme comes from the connection, never from a header the client could
-/// set to say otherwise (`X-Forwarded-Proto` and the like).
 #[derive(Debug, Clone, Copy)]
 struct RedirectOrigin<'a> {
-    /// Whether the client's connection to the listener is TLS. A request in
-    /// origin-form has no scheme of its own, so this is the only source.
-    tls: bool,
+    /// `http` or `https`: the scheme the client used, as `forwarded.rs`
+    /// resolved it (the connection's, or what a trusted proxy sent), never a
+    /// header the client could set to say otherwise. A request in origin-form
+    /// has no scheme of its own.
+    scheme: &'a str,
+    /// The scheme of the client's connection to the listener, `http` or
+    /// `https`. It is not `scheme` when a trusted proxy that ends TLS sits
+    /// between the client and the listener.
+    connection_scheme: &'a str,
     /// `host[:port]` the request is addressed to: the URI's authority (the
     /// HTTP/2 `:authority`), else the `Host` header.
     authority: Option<&'a str>,
+    /// Port of the listener address that accepted the connection.
+    listener_port: Option<u16>,
+}
+
+/// A request authority as a `Location` can use it.
+#[derive(Debug, PartialEq, Eq)]
+struct RequestAuthority {
+    /// The host; an IPv6 literal keeps its brackets.
+    host: String,
+    port: Option<u16>,
+}
+
+/// The host and port of `authority` (`[userinfo@]host[:port]`), or `None`
+/// when it cannot go into a `Location`.
+///
+/// `None` for what `http::uri::Authority` refuses, for an empty host, and for
+/// a port that is not 1 to 5 ASCII digits making a number from 1 to 65535
+/// (`host:`, `host:abc`, `host:+80`, `host:0`, `host:99999`). Userinfo is
+/// dropped.
+fn parse_authority(authority: &str) -> Option<RequestAuthority> {
+    let parsed = authority.parse::<http::uri::Authority>().ok()?;
+    let host = parsed.host();
+    if host.is_empty() {
+        return None;
+    }
+    let text = parsed.as_str();
+    let host_and_port = text.rsplit_once('@').map_or(text, |(_, rest)| rest);
+    let port = match host_and_port.strip_prefix(host)? {
+        "" => None,
+        rest => {
+            let digits = rest.strip_prefix(':')?;
+            if !(1..=5).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match digits.parse::<u16>() {
+                Ok(port) if port != 0 => Some(port),
+                _ => return None,
+            }
+        }
+    };
+    Some(RequestAuthority {
+        host: host.to_string(),
+        port,
+    })
 }
 
 /// The well-known port of `scheme`, for the two schemes a redirect can name.
@@ -378,38 +425,44 @@ fn well_known_port(scheme: &str) -> Option<u16> {
 ///
 /// The filter's own `scheme`, `hostname` and `port` win. Otherwise:
 ///
-/// * scheme: `https` on a TLS connection, else `http`;
+/// * scheme: the one the client used (`RedirectOrigin::scheme`);
 /// * hostname: the request authority's host (an IPv6 literal keeps its
 ///   brackets, userinfo and port are dropped), else `localhost`, which is also
-///   what an authority that does not parse gets;
+///   what an authority that does not parse gets (see [`parse_authority`]);
 /// * port, as Gateway API's `RequestRedirect` has it: with a `scheme` set,
-///   that scheme's well-known port (one without a well-known port, such as
-///   `ws`, keeps the authority's); without one, the port of the request
-///   authority, none meaning the scheme's default. The port is left out when
-///   it is the scheme's well-known one. It is never the port the proxy
-///   listens on; `RedirectFilter::port` says why.
+///   that scheme's well-known port; without one, the listener's port. With
+///   `authority-port` on, the port of the request authority replaces the
+///   listener's, and none there means the scheme's default. A scheme without a
+///   well-known port, such as `ws`, takes the listener's or authority's port
+///   too. The port is left out when it is the scheme's well-known one.
+///   The listener's port is not used when the client's scheme is not the
+///   connection's (a trusted proxy that ends TLS): the client did not reach
+///   the listener on it, so the port is then the scheme's default.
 ///
 /// The request's query string is not part of the `Location`.
 fn redirect_location(origin: RedirectOrigin<'_>, path: &str, redirect: &RedirectFilter) -> String {
-    let scheme = redirect
-        .scheme
-        .as_deref()
-        .unwrap_or(if origin.tls { "https" } else { "http" });
+    let scheme = redirect.scheme.as_deref().unwrap_or(origin.scheme);
 
-    let authority = origin
-        .authority
-        .and_then(|a| a.parse::<http::uri::Authority>().ok());
+    let authority = origin.authority.and_then(parse_authority);
     let host = redirect
         .hostname
         .as_deref()
-        .or_else(|| authority.as_ref().map(http::uri::Authority::host))
+        .or_else(|| authority.as_ref().map(|a| a.host.as_str()))
         .unwrap_or("localhost");
 
-    let authority_port = authority.as_ref().and_then(http::uri::Authority::port_u16);
+    let listener_port = if origin.scheme == origin.connection_scheme {
+        origin.listener_port
+    } else {
+        None
+    };
+    let unset_port = if redirect.authority_port {
+        authority.as_ref().and_then(|a| a.port)
+    } else {
+        listener_port
+    };
     let port = redirect.port.or_else(|| match redirect.scheme {
-        // A scheme with no well-known port keeps the authority's.
-        Some(_) => well_known_port(scheme).or(authority_port),
-        None => authority_port,
+        Some(_) => well_known_port(scheme).or(unset_port),
+        None => unset_port,
     });
     let port_suffix = match port {
         Some(port) if Some(port) != well_known_port(scheme) => format!(":{port}"),
@@ -436,13 +489,23 @@ async fn apply_redirect(
         None => orig_path.to_string(),
     };
 
+    let authority = super::forwarded::request_host(req);
+    let connection_scheme = if session.digest().is_some_and(|d| d.ssl_digest.is_some()) {
+        "https"
+    } else {
+        "http"
+    };
     let origin = RedirectOrigin {
-        tls: session.digest().is_some_and(|d| d.ssl_digest.is_some()),
-        authority: req
-            .uri
-            .authority()
-            .map(|a| a.as_str())
-            .or_else(|| req.headers.get("host").and_then(|v| v.to_str().ok())),
+        // `early_request_filter` resolved it; the connection's own is the
+        // answer for a peer that has no IP address.
+        scheme: ctx.scheme.unwrap_or(connection_scheme),
+        connection_scheme,
+        authority: authority.as_deref(),
+        listener_port: session
+            .downstream_session
+            .server_addr()
+            .and_then(|addr| addr.as_inet())
+            .map(|addr| addr.port()),
     };
     let location = redirect_location(origin, &path, redirect);
 
@@ -1904,8 +1967,18 @@ mod tests {
     mod redirect_location {
         use super::*;
 
-        fn origin(tls: bool, authority: Option<&str>) -> RedirectOrigin<'_> {
-            RedirectOrigin { tls, authority }
+        /// A request whose client used the connection's own scheme.
+        fn origin<'a>(
+            scheme: &'a str,
+            authority: Option<&'a str>,
+            listener_port: u16,
+        ) -> RedirectOrigin<'a> {
+            RedirectOrigin {
+                scheme,
+                connection_scheme: scheme,
+                authority,
+                listener_port: Some(listener_port),
+            }
         }
 
         /// A filter that sets no part of the `Location`: all of it comes from
@@ -1916,6 +1989,7 @@ mod tests {
                 status_code: 301,
                 scheme: None,
                 port: None,
+                authority_port: false,
                 path: None,
             }
         }
@@ -1926,6 +2000,7 @@ mod tests {
             fn with_hostname(self, hostname: &str) -> Self;
             fn with_scheme(self, scheme: &str) -> Self;
             fn with_port(self, port: u16) -> Self;
+            fn with_authority_port(self) -> Self;
         }
 
         impl WithPart for RedirectFilter {
@@ -1943,42 +2018,96 @@ mod tests {
                 self.port = Some(port);
                 self
             }
-        }
 
-        #[test]
-        fn authority_port_is_kept_unless_it_is_the_default_of_the_scheme() {
-            // The scheme is the connection's: `tls` picks it.
-            let cases = [
-                (false, "example.com:8080", "http://example.com:8080/old"),
-                (false, "example.com:80", "http://example.com/old"),
-                (false, "example.com:443", "http://example.com:443/old"),
-                (true, "example.com:8443", "https://example.com:8443/old"),
-                (true, "example.com:443", "https://example.com/old"),
-                (true, "example.com:80", "https://example.com:80/old"),
-            ];
-            for (tls, authority, expected) in cases {
-                let got = redirect_location(origin(tls, Some(authority)), "/old", &keep());
-                assert_eq!(got, expected, "tls={tls} authority={authority}");
+            fn with_authority_port(mut self) -> Self {
+                self.authority_port = true;
+                self
             }
         }
 
-        /// A client that wrote no port used the scheme's default, whatever port
-        /// the proxy listens on: the `Location` has none either.
         #[test]
-        fn an_authority_without_a_port_keeps_no_port() {
-            let plain = redirect_location(origin(false, Some("example.com")), "/old", &keep());
-            let tls = redirect_location(origin(true, Some("example.com")), "/old", &keep());
+        fn listener_port_is_kept_unless_it_is_the_default_of_the_scheme() {
+            // The scheme is the one the client used.
+            let cases = [
+                ("http", 8080, "http://example.com:8080/old"),
+                ("http", 80, "http://example.com/old"),
+                ("http", 443, "http://example.com:443/old"),
+                ("https", 8443, "https://example.com:8443/old"),
+                ("https", 443, "https://example.com/old"),
+                ("https", 80, "https://example.com:80/old"),
+            ];
+            for (scheme, port, expected) in cases {
+                let got =
+                    redirect_location(origin(scheme, Some("example.com"), port), "/old", &keep());
+                assert_eq!(got, expected, "scheme={scheme} listener port={port}");
+            }
+        }
 
-            assert_eq!(plain, "http://example.com/old");
-            assert_eq!(tls, "https://example.com/old");
+        /// The client wrote another port than the one the proxy listens on
+        /// (NAT, a published container port), or none: by default the
+        /// listener's decides, and what the client wrote does not reach the
+        /// `Location`.
+        #[test]
+        fn the_authority_port_is_not_used_by_default() {
+            let with_port = redirect_location(
+                origin("https", Some("example.com:9999"), 8443),
+                "/old",
+                &keep(),
+            );
+            let without_port =
+                redirect_location(origin("https", Some("example.com"), 8443), "/old", &keep());
+
+            assert_eq!(with_port, "https://example.com:8443/old");
+            assert_eq!(without_port, "https://example.com:8443/old");
+        }
+
+        #[test]
+        fn authority_port_on_uses_the_authority_port_unless_it_is_the_default() {
+            let cases = [
+                ("http", "example.com:8080", "http://example.com:8080/old"),
+                ("http", "example.com:80", "http://example.com/old"),
+                ("http", "example.com:443", "http://example.com:443/old"),
+                ("https", "example.com:8443", "https://example.com:8443/old"),
+                ("https", "example.com:443", "https://example.com/old"),
+                ("https", "example.com:80", "https://example.com:80/old"),
+                // The listener is on 8443; the client wrote no port.
+                ("https", "example.com", "https://example.com/old"),
+                ("http", "[2001:db8::1]", "http://[2001:db8::1]/old"),
+            ];
+            for (scheme, authority, expected) in cases {
+                let got = redirect_location(
+                    origin(scheme, Some(authority), 8443),
+                    "/old",
+                    &keep().with_authority_port(),
+                );
+                assert_eq!(got, expected, "scheme={scheme} authority={authority}");
+            }
+        }
+
+        /// What `authority-port` leaves to the filter's own settings.
+        #[test]
+        fn authority_port_does_not_override_a_port_or_a_scheme_with_a_well_known_port() {
+            let at = origin("http", Some("example.com:9999"), 8080);
+
+            let port = redirect_location(at, "/old", &keep().with_authority_port().with_port(9443));
+            let scheme = redirect_location(
+                at,
+                "/old",
+                &keep().with_authority_port().with_scheme("https"),
+            );
+
+            assert_eq!(port, "http://example.com:9443/old");
+            assert_eq!(scheme, "https://example.com/old");
         }
 
         #[test]
         fn ipv6_literal_host_keeps_its_brackets() {
-            let with_port = redirect_location(origin(true, Some("[::1]:8443")), "/old", &keep());
+            let with_port =
+                redirect_location(origin("https", Some("[::1]:8443"), 8443), "/old", &keep());
             let without_port =
-                redirect_location(origin(true, Some("[2001:db8::1]")), "/old", &keep());
-            let plain = redirect_location(origin(false, Some("[::1]:8080")), "/old", &keep());
+                redirect_location(origin("https", Some("[2001:db8::1]"), 443), "/old", &keep());
+            let plain =
+                redirect_location(origin("http", Some("[::1]:8080"), 8080), "/old", &keep());
 
             assert_eq!(with_port, "https://[::1]:8443/old");
             assert_eq!(without_port, "https://[2001:db8::1]/old");
@@ -1988,7 +2117,7 @@ mod tests {
         #[test]
         fn userinfo_in_the_authority_is_dropped() {
             let got = redirect_location(
-                origin(false, Some("user:secret@example.com:8080")),
+                origin("http", Some("user:secret@example.com:8080"), 8080),
                 "/old",
                 &keep(),
             );
@@ -1996,26 +2125,81 @@ mod tests {
             assert_eq!(got, "http://example.com:8080/old");
         }
 
+        /// No authority, or one that is not a host and an optional port: the
+        /// host is `localhost`, and there is no authority port to take.
         #[test]
         fn a_missing_or_unreadable_authority_gives_localhost() {
-            let unreadable = [Some(""), Some("not a host"), Some("a/b"), Some("a:1:2")];
-            for authority in [None].into_iter().chain(unreadable) {
-                let got = redirect_location(origin(false, authority), "/old", &keep());
-                assert_eq!(got, "http://localhost/old", "authority {authority:?}");
+            let unreadable = [
+                "",
+                "not a host",
+                "a/b",
+                "a:1:2",
+                // An empty host.
+                ":8080",
+                // A port that is not 1 to 5 digits making 1 to 65535.
+                "example.com:",
+                "example.com:abc",
+                "example.com:+80",
+                "example.com:0",
+                "example.com:99999",
+                "example.com:000080",
+                "[::1]:",
+                "[::1]:99999",
+            ];
+            for authority in [None].into_iter().chain(unreadable.into_iter().map(Some)) {
+                let by_default =
+                    redirect_location(origin("http", authority, 8080), "/old", &keep());
+                let opted_in = redirect_location(
+                    origin("http", authority, 8080),
+                    "/old",
+                    &keep().with_authority_port(),
+                );
+
+                assert_eq!(
+                    by_default, "http://localhost:8080/old",
+                    "authority {authority:?}"
+                );
+                assert_eq!(opted_in, "http://localhost/old", "authority {authority:?}");
             }
+        }
+
+        #[test]
+        fn ports_from_1_to_65535_in_up_to_5_digits_are_read() {
+            for (authority, port) in [
+                ("example.com:1", 1),
+                ("example.com:8080", 8080),
+                ("example.com:00080", 80),
+                ("example.com:65535", 65535),
+            ] {
+                assert_eq!(
+                    parse_authority(authority),
+                    Some(RequestAuthority {
+                        host: "example.com".to_string(),
+                        port: Some(port),
+                    }),
+                    "{authority}"
+                );
+            }
+            assert_eq!(
+                parse_authority("[::1]"),
+                Some(RequestAuthority {
+                    host: "[::1]".to_string(),
+                    port: None,
+                })
+            );
         }
 
         #[test]
         fn scheme_override_wins_over_the_connection_and_takes_its_well_known_port() {
             // A plain request on 8080 redirected to https.
             let upgrade = redirect_location(
-                origin(false, Some("example.com:8080")),
+                origin("http", Some("example.com:8080"), 8080),
                 "/old",
                 &keep().with_scheme("https"),
             );
             // A TLS request on 8443 redirected to http.
             let downgrade = redirect_location(
-                origin(true, Some("example.com:8443")),
+                origin("https", Some("example.com:8443"), 8443),
                 "/old",
                 &keep().with_scheme("http"),
             );
@@ -2025,20 +2209,15 @@ mod tests {
         }
 
         #[test]
-        fn scheme_without_a_well_known_port_keeps_the_authority_port() {
-            let with_port = redirect_location(
-                origin(false, Some("example.com:8080")),
-                "/old",
-                &keep().with_scheme("ws"),
-            );
-            let without_port = redirect_location(
-                origin(false, Some("example.com")),
-                "/old",
-                &keep().with_scheme("ws"),
-            );
+        fn scheme_without_a_well_known_port_takes_the_listener_port_or_the_authority_port() {
+            let at = origin("http", Some("example.com:9999"), 8080);
 
-            assert_eq!(with_port, "ws://example.com:8080/old");
-            assert_eq!(without_port, "ws://example.com/old");
+            let by_default = redirect_location(at, "/old", &keep().with_scheme("ws"));
+            let opted_in =
+                redirect_location(at, "/old", &keep().with_scheme("ws").with_authority_port());
+
+            assert_eq!(by_default, "ws://example.com:8080/old");
+            assert_eq!(opted_in, "ws://example.com:9999/old");
         }
 
         /// The scheme is written as the filter has it, but its well-known port
@@ -2061,8 +2240,11 @@ mod tests {
                 ),
             ];
             for (filter, expected) in cases {
-                let got =
-                    redirect_location(origin(false, Some("example.com:8080")), "/old", &filter);
+                let got = redirect_location(
+                    origin("http", Some("example.com:8080"), 8080),
+                    "/old",
+                    &filter,
+                );
                 assert_eq!(got, expected, "{filter:?}");
             }
         }
@@ -2089,8 +2271,11 @@ mod tests {
                 ),
             ];
             for (filter, expected) in cases {
-                let got =
-                    redirect_location(origin(false, Some("example.com:8080")), "/old", &filter);
+                let got = redirect_location(
+                    origin("http", Some("example.com:9999"), 8080),
+                    "/old",
+                    &filter,
+                );
                 assert_eq!(got, expected, "{filter:?}");
             }
         }
@@ -2098,30 +2283,24 @@ mod tests {
         #[test]
         fn explicit_hostname_does_not_change_the_port() {
             let kept = redirect_location(
-                origin(true, Some("example.com:8443")),
-                "/old",
-                &keep().with_hostname("login.example"),
-            );
-            let no_port = redirect_location(
-                origin(true, Some("example.com")),
+                origin("https", Some("example.com:9999"), 8443),
                 "/old",
                 &keep().with_hostname("login.example"),
             );
             let upgraded = redirect_location(
-                origin(false, Some("example.com:8080")),
+                origin("http", Some("example.com:9999"), 8080),
                 "/old",
                 &keep().with_hostname("login.example").with_scheme("https"),
             );
 
             assert_eq!(kept, "https://login.example:8443/old");
-            assert_eq!(no_port, "https://login.example/old");
             assert_eq!(upgraded, "https://login.example/old");
         }
 
         #[test]
         fn explicit_hostname_needs_no_request_authority() {
             let got = redirect_location(
-                origin(true, None),
+                origin("https", None, 443),
                 "/old",
                 &keep().with_hostname("login.example"),
             );
@@ -2129,9 +2308,76 @@ mod tests {
             assert_eq!(got, "https://login.example/old");
         }
 
+        /// A trusted proxy that ends TLS: the client used `https` (on 443),
+        /// the proxy spoke plain HTTP to a listener on 8080. That port is not
+        /// the one the client used, so the `Location` has the scheme's own.
+        #[test]
+        fn a_client_scheme_that_is_not_the_connections_gets_no_listener_port() {
+            let ends_tls = RedirectOrigin {
+                scheme: "https",
+                connection_scheme: "http",
+                authority: Some("example.com"),
+                listener_port: Some(8080),
+            };
+            let with_port_written = RedirectOrigin {
+                authority: Some("example.com:8080"),
+                ..ends_tls
+            };
+            // The reverse, `http` over a TLS connection, is no more the
+            // listener's port.
+            let adds_tls = RedirectOrigin {
+                scheme: "http",
+                connection_scheme: "https",
+                ..ends_tls
+            };
+
+            let got = |origin, filter: &RedirectFilter| redirect_location(origin, "/old", filter);
+
+            assert_eq!(got(ends_tls, &keep()), "https://example.com/old");
+            assert_eq!(got(with_port_written, &keep()), "https://example.com/old");
+            assert_eq!(got(adds_tls, &keep()), "http://example.com/old");
+            // What the filter sets, or the opt-in, still gives a port.
+            assert_eq!(
+                got(ends_tls, &keep().with_port(9443)),
+                "https://example.com:9443/old"
+            );
+            assert_eq!(
+                got(with_port_written, &keep().with_authority_port()),
+                "https://example.com:8080/old"
+            );
+            assert_eq!(
+                got(ends_tls, &keep().with_authority_port()),
+                "https://example.com/old"
+            );
+            assert_eq!(
+                got(ends_tls, &keep().with_scheme("ws")),
+                "ws://example.com/old"
+            );
+        }
+
+        #[test]
+        fn without_a_listener_address_there_is_no_port_unless_the_authority_gives_one() {
+            let no_listener = RedirectOrigin {
+                scheme: "http",
+                connection_scheme: "http",
+                authority: Some("example.com:9999"),
+                listener_port: None,
+            };
+
+            let by_default = redirect_location(no_listener, "/old", &keep());
+            let opted_in = redirect_location(no_listener, "/old", &keep().with_authority_port());
+
+            assert_eq!(by_default, "http://example.com/old");
+            assert_eq!(opted_in, "http://example.com:9999/old");
+        }
+
         #[test]
         fn the_path_is_used_as_given() {
-            let got = redirect_location(origin(false, Some("example.com")), "/new/page", &keep());
+            let got = redirect_location(
+                origin("http", Some("example.com"), 80),
+                "/new/page",
+                &keep(),
+            );
 
             assert_eq!(got, "http://example.com/new/page");
         }

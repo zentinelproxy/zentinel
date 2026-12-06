@@ -6,11 +6,12 @@
 //! was sent to `http://`. It took its host from the `Host` header alone, so an
 //! HTTP/2 request (which has `:authority` and usually no `Host`) was sent to
 //! `localhost`, and it cut an IPv6 literal at its first `:`. It also dropped
-//! the port in the request's authority.
+//! the port the request came in on.
 //!
-//! One proxy, three listeners (plain HTTP/1.1, TLS with HTTP/1.1 or h2, h2c)
-//! and three redirect filters: one with nothing set, one with only a
-//! `scheme`, one with every part set.
+//! One proxy, five listeners (plain HTTP/1.1, TLS with HTTP/1.1 or h2, h2c,
+//! and a plain and an h2c one whose peer, `127.0.0.1`, is a trusted proxy) and
+//! four redirect filters: one with nothing set, one with only a `scheme`, one
+//! with every part set, one with `authority-port`.
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
@@ -27,6 +28,9 @@ struct Proxy {
     plain: u16,
     tls: u16,
     h2c: u16,
+    /// Listeners whose peer, `127.0.0.1`, is in `trusted-proxies`.
+    lb_plain: u16,
+    lb_h2c: u16,
     _child: ProxyProcess,
     _dir: tempfile::TempDir,
 }
@@ -34,8 +38,9 @@ struct Proxy {
 fn run_proxy() -> Proxy {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls");
     let dir = tempfile::tempdir().unwrap();
-    let (child, ports) = start_proxy(dir.path(), 3, |ports| {
-        let (plain, tls, h2c) = (ports[0], ports[1], ports[2]);
+    let (child, ports) = start_proxy(dir.path(), 5, |ports| {
+        let (plain, tls, h2c, lb_plain, lb_h2c) =
+            (ports[0], ports[1], ports[2], ports[3], ports[4]);
         format!(
             r#"
 system {{ worker-threads 1 }}
@@ -56,6 +61,16 @@ listeners {{
         address "127.0.0.1:{h2c}"
         protocol "h2c"
     }}
+    listener "behind-lb" {{
+        address "127.0.0.1:{lb_plain}"
+        protocol "http"
+        trusted-proxies "127.0.0.1"
+    }}
+    listener "behind-lb-h2c" {{
+        address "127.0.0.1:{lb_h2c}"
+        protocol "h2c"
+        trusted-proxies "127.0.0.1"
+    }}
 }}
 filters {{
     filter "keep" {{
@@ -74,6 +89,11 @@ filters {{
         hostname "login.example"
         port 8443
     }}
+    filter "authority" {{
+        type "redirect"
+        status-code 301
+        authority-port #true
+    }}
 }}
 routes {{
     route "keep" {{
@@ -88,6 +108,10 @@ routes {{
         matches {{ path-prefix "/fixed" }}
         filters "fixed"
     }}
+    route "authority" {{
+        matches {{ path-prefix "/authority" }}
+        filters "authority"
+    }}
 }}
 observability {{
     metrics {{ enabled #false }}
@@ -101,6 +125,8 @@ observability {{
         plain: ports[0],
         tls: ports[1],
         h2c: ports[2],
+        lb_plain: ports[3],
+        lb_h2c: ports[4],
         _child: child,
         _dir: dir,
     }
@@ -185,10 +211,10 @@ fn get_tls(port: u16, path: &str, headers: &str) -> Redirect {
     parse_head(&raw)
 }
 
-/// One HTTP/2 `GET` over `io`, with `uri` as the request's URI: the client
-/// sends its scheme and authority as `:scheme` and `:authority`, and no `Host`
-/// header.
-async fn h2_get<T>(io: T, uri: &str) -> Result<Redirect, String>
+/// One HTTP/2 `GET` over `io`, with `uri` as the request's URI and `headers`
+/// besides: the client sends its scheme and authority as `:scheme` and
+/// `:authority`, and no `Host` header.
+async fn h2_get<T>(io: T, uri: &str, headers: &[(&str, &str)]) -> Result<Redirect, String>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -199,7 +225,11 @@ where
         let _ = connection.await;
     });
     let mut client = client.ready().await.map_err(|e| format!("ready: {e}"))?;
-    let request = http::Request::builder().uri(uri).body(()).unwrap();
+    let mut request = http::Request::builder().uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(()).unwrap();
     let (response, _) = client
         .send_request(request, true)
         .map_err(|e| format!("send: {e}"))?;
@@ -231,11 +261,16 @@ fn run_h2(
 
 /// `GET` with HTTP/2 prior knowledge (h2c).
 fn get_h2c(port: u16, uri: &str) -> Redirect {
+    get_h2c_with(port, uri, &[])
+}
+
+/// [`get_h2c`] with request headers.
+fn get_h2c_with(port: u16, uri: &str, headers: &[(&str, &str)]) -> Redirect {
     run_h2("h2c", async {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        h2_get(tcp, uri).await
+        h2_get(tcp, uri, headers).await
     })
 }
 
@@ -251,7 +286,7 @@ fn get_h2_tls(port: u16, uri: &str) -> Redirect {
             .connect("localhost".try_into().unwrap(), tcp)
             .await
             .map_err(|e| format!("tls: {e}"))?;
-        h2_get(tls, uri).await
+        h2_get(tls, uri, &[]).await
     })
 }
 
@@ -282,8 +317,60 @@ fn a_tls_listener_redirect_keeps_https_and_the_port() {
     assert_eq!(got, moved(&format!("https://localhost:{port}/old/page")));
 }
 
+/// By default the port is the listener's: what the client wrote in its
+/// authority, another port (NAT, a published container port) or none, does not
+/// reach the `Location`, so a cache keyed without the `Host` port cannot be
+/// handed one client's value.
+#[test]
+fn the_port_is_the_listeners_not_the_one_the_client_wrote() {
+    let proxy = run_proxy();
+
+    let plain = get_plain(proxy.plain, "/old/page", "Host: example.com:9999\r\n");
+    let tls = get_tls(proxy.tls, "/old/page", "Host: localhost:9999\r\n");
+    let h2 = get_h2c(proxy.h2c, "http://h2.example:9999/old/page");
+    let no_port = get_plain(proxy.plain, "/old/page", "Host: example.com\r\n");
+
+    assert_eq!(
+        plain,
+        moved(&format!("http://example.com:{}/old/page", proxy.plain))
+    );
+    assert_eq!(
+        tls,
+        moved(&format!("https://localhost:{}/old/page", proxy.tls))
+    );
+    assert_eq!(
+        h2,
+        moved(&format!("http://h2.example:{}/old/page", proxy.h2c))
+    );
+    assert_eq!(
+        no_port,
+        moved(&format!("http://example.com:{}/old/page", proxy.plain))
+    );
+}
+
+/// With `authority-port #true` the port is the one the client wrote, and none
+/// there means the scheme's default, whatever port the proxy listens on.
+#[test]
+fn authority_port_takes_the_port_the_client_wrote() {
+    let proxy = run_proxy();
+
+    let plain = get_plain(proxy.plain, "/authority/page", "Host: example.com:9999\r\n");
+    let tls = get_tls(proxy.tls, "/authority/page", "Host: localhost:9999\r\n");
+    let h2 = get_h2c(proxy.h2c, "http://h2.example:9999/authority/page");
+    let plain_no_port = get_plain(proxy.plain, "/authority/page", "Host: example.com\r\n");
+    let tls_no_port = get_tls(proxy.tls, "/authority/page", "Host: localhost\r\n");
+    let h2_no_port = get_h2c(proxy.h2c, "http://h2.example/authority/page");
+
+    assert_eq!(plain, moved("http://example.com:9999/authority/page"));
+    assert_eq!(tls, moved("https://localhost:9999/authority/page"));
+    assert_eq!(h2, moved("http://h2.example:9999/authority/page"));
+    assert_eq!(plain_no_port, moved("http://example.com/authority/page"));
+    assert_eq!(tls_no_port, moved("https://localhost/authority/page"));
+    assert_eq!(h2_no_port, moved("http://h2.example/authority/page"));
+}
+
 /// A client says what it likes in `X-Forwarded-Proto`; the connection is what
-/// decides the scheme.
+/// decides the scheme when the peer is not a trusted proxy.
 #[test]
 fn the_scheme_is_the_connections_not_a_header_the_client_sent() {
     let proxy = run_proxy();
@@ -315,9 +402,8 @@ fn the_scheme_is_the_connections_not_a_header_the_client_sent() {
     );
 }
 
-/// The same for HTTP/2, whose request carries a `:scheme` of its own: a
-/// cleartext (h2c) request that says `https` still gets `http`, as one behind
-/// a load balancer that ends TLS does.
+/// The same for HTTP/2, whose request carries a `:scheme` of its own: an h2c
+/// request from an untrusted peer that says `https` still gets `http`.
 #[test]
 fn an_http2_scheme_pseudo_header_does_not_decide_the_scheme() {
     let proxy = run_proxy();
@@ -326,6 +412,94 @@ fn an_http2_scheme_pseudo_header_does_not_decide_the_scheme() {
     let got = get_h2c(port, &format!("https://h2.example:{port}/old/page"));
 
     assert_eq!(got, moved(&format!("http://h2.example:{port}/old/page")));
+}
+
+/// A peer in the listener's `trusted-proxies` (a load balancer that ends TLS)
+/// says what the client used, in the `X-Forwarded-Proto` the proxy has
+/// checked; a value that is not `http` or `https` is the connection's instead.
+/// With `https` over this plain listener, the listener's port is not the one
+/// the client used: the `Location` has no port.
+#[test]
+fn a_trusted_proxy_decides_the_scheme_with_x_forwarded_proto() {
+    let proxy = run_proxy();
+    let port = proxy.lb_plain;
+    let get = |forwarded: &str| {
+        let headers = format!("Host: example.com:{port}\r\n{forwarded}");
+        get_plain(port, "/old/page", &headers)
+    };
+
+    let https = get("X-Forwarded-Proto: https\r\n");
+    let chain = get("X-Forwarded-Proto: https, http\r\n");
+    let upper = get("X-Forwarded-Proto: HTTPS\r\n");
+    let nonsense = get("X-Forwarded-Proto: gopher\r\n");
+    let none = get("");
+
+    assert_eq!(https, moved("https://example.com/old/page"));
+    assert_eq!(chain, moved("https://example.com/old/page"));
+    assert_eq!(upper, moved("https://example.com/old/page"));
+    // The connection's scheme: the listener's port is the client's.
+    let http_location = format!("http://example.com:{port}/old/page");
+    assert_eq!(nonsense, moved(&http_location));
+    assert_eq!(none, moved(&http_location));
+}
+
+/// The usual load balancer: the client reached it on 443, it forwards plain
+/// HTTP to a listener on another port with the `Host` the client wrote.
+#[test]
+fn a_trusted_proxy_that_ends_tls_gets_no_listener_port() {
+    let proxy = run_proxy();
+    let port = proxy.lb_plain;
+
+    let got = get_plain(
+        port,
+        "/old/page",
+        "Host: example.com\r\nX-Forwarded-Proto: https\r\n",
+    );
+
+    assert_eq!(got, moved("https://example.com/old/page"));
+}
+
+/// `authority-port` for the same load balancer: the port the client wrote, and
+/// none when it wrote none.
+#[test]
+fn authority_port_behind_a_trusted_proxy_that_ends_tls_takes_the_clients_port() {
+    let proxy = run_proxy();
+    let port = proxy.lb_plain;
+
+    let default_port = get_plain(
+        port,
+        "/authority/page",
+        "Host: example.com\r\nX-Forwarded-Proto: https\r\n",
+    );
+    let other_port = get_plain(
+        port,
+        "/authority/page",
+        "Host: example.com:8443\r\nX-Forwarded-Proto: https\r\n",
+    );
+
+    assert_eq!(default_port, moved("https://example.com/authority/page"));
+    assert_eq!(other_port, moved("https://example.com:8443/authority/page"));
+}
+
+/// A TLS-terminating load balancer that speaks h2c to the proxy: the
+/// `:scheme https` it sends is not read, its `X-Forwarded-Proto` is.
+#[test]
+fn a_trusted_proxy_speaking_h2c_decides_the_scheme_with_x_forwarded_proto() {
+    let proxy = run_proxy();
+    let port = proxy.lb_h2c;
+
+    let said_https = get_h2c_with(
+        port,
+        &format!("http://h2.example:{port}/old/page"),
+        &[("x-forwarded-proto", "https")],
+    );
+    let said_nothing = get_h2c_with(port, &format!("https://h2.example:{port}/old/page"), &[]);
+
+    assert_eq!(said_https, moved("https://h2.example/old/page"));
+    assert_eq!(
+        said_nothing,
+        moved(&format!("http://h2.example:{port}/old/page"))
+    );
 }
 
 /// An HTTP/2 request carries its authority in `:authority` and, from most
@@ -341,7 +515,7 @@ fn an_http2_request_keeps_its_authority() {
 }
 
 /// HTTP/2 inside TLS (negotiated by ALPN): the TLS connection gives `https`
-/// and `:authority` gives the host and the port.
+/// and `:authority` gives the host.
 #[test]
 fn an_http2_request_over_tls_keeps_https_and_its_authority() {
     let proxy = run_proxy();
@@ -359,39 +533,31 @@ fn an_ipv6_host_keeps_its_literal() {
 
     let with_port = get_plain(port, "/old/page", &format!("Host: [::1]:{port}\r\n"));
     let without_port = get_plain(port, "/old/page", "Host: [2001:db8::1]\r\n");
+    let opted_in = get_plain(port, "/authority/page", "Host: [2001:db8::1]\r\n");
 
     assert_eq!(with_port, moved(&format!("http://[::1]:{port}/old/page")));
-    assert_eq!(without_port, moved("http://[2001:db8::1]/old/page"));
+    assert_eq!(
+        without_port,
+        moved(&format!("http://[2001:db8::1]:{port}/old/page"))
+    );
+    assert_eq!(opted_in, moved("http://[2001:db8::1]/authority/page"));
 }
 
-/// The port is the one the client wrote in its authority, not the one the
-/// proxy listens on (NAT, a published container port): here the two differ.
+/// An authority that is not a host with an optional port, or whose port is not
+/// 1 to 65535 in digits, is not copied into the `Location`.
 #[test]
-fn the_port_is_the_one_the_client_used_not_the_listeners() {
+fn an_authority_that_does_not_parse_gives_localhost() {
     let proxy = run_proxy();
+    let port = proxy.plain;
 
-    let plain = get_plain(proxy.plain, "/old/page", "Host: example.com:9999\r\n");
-    let tls = get_tls(proxy.tls, "/old/page", "Host: localhost:9999\r\n");
-    let h2 = get_h2c(proxy.h2c, "http://h2.example:9999/old/page");
-
-    assert_eq!(plain, moved("http://example.com:9999/old/page"));
-    assert_eq!(tls, moved("https://localhost:9999/old/page"));
-    assert_eq!(h2, moved("http://h2.example:9999/old/page"));
-}
-
-/// A client that wrote no port used the scheme's default, whatever port the
-/// proxy listens on: the `Location` has none either.
-#[test]
-fn an_authority_without_a_port_keeps_no_port() {
-    let proxy = run_proxy();
-
-    let plain = get_plain(proxy.plain, "/old/page", "Host: example.com\r\n");
-    let tls = get_tls(proxy.tls, "/old/page", "Host: localhost\r\n");
-    let h2 = get_h2c(proxy.h2c, "http://h2.example/old/page");
-
-    assert_eq!(plain, moved("http://example.com/old/page"));
-    assert_eq!(tls, moved("https://localhost/old/page"));
-    assert_eq!(h2, moved("http://h2.example/old/page"));
+    for host in ["example.com:99999", "example.com:abc", "example.com:0"] {
+        let got = get_plain(port, "/old/page", &format!("Host: {host}\r\n"));
+        assert_eq!(
+            got,
+            moved(&format!("http://localhost:{port}/old/page")),
+            "Host: {host}"
+        );
+    }
 }
 
 /// With a `scheme` and no `port`, the redirect goes to that scheme's

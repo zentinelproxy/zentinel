@@ -113,6 +113,19 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **A `redirect` filter with no `scheme` and no `port` now writes the port the
+  listener accepted the connection on** (#951), where it wrote none: a
+  redirect from a plain listener on 8080 goes to `http://host:8080/...`, which
+  is right when clients connect to 8080. If they reach Zentinel on another
+  port, as behind a container's published port or a Service that maps 80 to
+  8080, set `authority-port #true` on the filter to take the port from the
+  request's `Host`, or set `port`. The Gateway API controller sets
+  `authority-port` for a `RequestRedirect` with neither `scheme` nor `port`.
+  Behind a trusted load balancer that ends TLS there is no port unless one of
+  these is set. A cache in front that ignores the `Host` port should not
+  cache a redirect built with `authority-port`.
+
 ### Changed
 - **An incoming trace ID is used only if it is 1 to 128 bytes of ASCII
   letters, digits and `-._:+/=@`** (#947). The `X-Trace-Id`,
@@ -126,6 +139,16 @@ for details.
   raw digest (add `t:hexEncode` to compare with hex), and
   `SecRuleUpdateTargetByTag`/`SecRuleUpdateTargetByMsg` now take effect. See
   the agent's "Upgrading to 0.8.0" notes.
+- **A `redirect` filter builds its `Location` from the request** (#951). A
+  request that came in over TLS gets `https` (every HTTP/1.1 request got
+  `http`), and behind a load balancer in `trusted-proxies` that ends TLS its
+  `X-Forwarded-Proto` decides; one that speaks h2c and is not listed gets
+  `http` where its `:scheme` used to give `https`, so list it or set `scheme`.
+  The host is the HTTP/2 `:authority`, else `Host`: an HTTP/2 request is no
+  longer sent to `localhost`, an IPv6 literal is kept, and an authority that
+  does not parse gives `localhost` (a `Host` was copied as written). A
+  `scheme` on the filter gives that scheme's well-known port, as Gateway API
+  says. The query string is still not carried over.
 
 ## [26.12_6] - 2026-12-05
 

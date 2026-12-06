@@ -281,6 +281,10 @@ impl ZentinelProxy {
             trusted,
         );
         ctx.client_ip = client.to_string();
+        // The scheme as the header now stands: the connection's, or what a
+        // trusted peer sent. Kept here because a policy or an agent can still
+        // change the header before a filter reads it.
+        ctx.scheme = super::forwarded::client_scheme(session.req_header());
     }
 
     /// The client as agents see it: the same address rate limiting and the

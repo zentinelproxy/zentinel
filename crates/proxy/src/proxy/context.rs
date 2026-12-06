@@ -356,6 +356,11 @@ pub struct RequestContext {
     // === Client info ===
     /// Client IP address
     pub(crate) client_ip: String,
+    /// The scheme the client used, `http` or `https`, as `X-Forwarded-Proto`
+    /// carries it once `early_request_filter` has cleaned it: the
+    /// connection's own, or what a peer in the listener's `trusted-proxies`
+    /// sent. `None` before that, or when the peer has no IP address.
+    pub(crate) scheme: Option<&'static str>,
     /// User-Agent header
     pub(crate) user_agent: Option<String>,
     /// Referer header
@@ -824,6 +829,7 @@ impl RequestContext {
             path: String::new(),
             query: None,
             client_ip: String::new(),
+            scheme: None,
             user_agent: None,
             referer: None,
             host: None,

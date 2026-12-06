@@ -617,7 +617,7 @@ filters {
     }
 
     // Redirect filter: scheme, hostname and port that are not set are taken
-    // from the request (see the schema reference)
+    // from the request and the listener (see the schema reference)
     filter "to-https" {
         type "redirect"
         status-code 301
