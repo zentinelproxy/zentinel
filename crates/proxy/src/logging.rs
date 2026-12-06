@@ -93,6 +93,10 @@ pub struct AccessLogEntry {
     /// GeoIP country code (ISO 3166-1 alpha-2)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geo_country: Option<String>,
+    /// What the inference response cache did, on a route with a
+    /// `response-cache`: `hit`, `miss` or `bypass` (#941)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<&'static str>,
 }
 
 impl AccessLogEntry {
@@ -229,12 +233,18 @@ impl AccessLogEntry {
             "instance_id".to_string(),
             serde_json::Value::String(self.instance_id.clone()),
         );
+        if let Some(cache) = self.cache {
+            map.insert(
+                "cache".to_string(),
+                serde_json::Value::String(cache.to_string()),
+            );
+        }
 
         serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
     }
 
     /// Format as Combined Log Format with trace_id extension
-    /// Format: client_ip - - [timestamp] "method path?query protocol" status bytes "referer" "user_agent" trace_id duration_ms
+    /// Format: client_ip - - [timestamp] "method path?query protocol" status bytes "referer" "user_agent" trace_id duration_ms [cache=<outcome>]
     ///
     /// `?query` is left out when `fields` disables `query`. The request line,
     /// referer and user agent are written as `escape_quoted_value` does.
@@ -260,8 +270,10 @@ impl AccessLogEntry {
         let referer = escape_quoted_value(self.referer.as_deref().unwrap_or("-"));
         let user_agent = escape_quoted_value(self.user_agent.as_deref().unwrap_or("-"));
 
-        // Combined format with trace_id and duration extensions
-        format!(
+        // Combined format with trace_id and duration extensions, and
+        // `cache=<hit|miss|bypass>` on a route with an inference
+        // `response-cache`
+        let mut line = format!(
             "{} - - [{}] \"{}\" {} {} \"{}\" \"{}\" {} {}ms",
             self.client_ip,
             clf_timestamp,
@@ -272,7 +284,12 @@ impl AccessLogEntry {
             user_agent,
             self.trace_id,
             self.duration_ms
-        )
+        );
+        if let Some(cache) = self.cache {
+            line.push_str(" cache=");
+            line.push_str(cache);
+        }
+        line
     }
 
     /// Convert RFC3339 timestamp to Common Log Format timestamp
@@ -1117,6 +1134,7 @@ mod tests {
             connection_reused: true,
             rate_limit_hit: false,
             geo_country: None,
+            cache: None,
         };
 
         let json = serde_json::to_string(&entry).unwrap();
@@ -1151,6 +1169,7 @@ mod tests {
             connection_reused: false,
             rate_limit_hit: false,
             geo_country: Some("US".to_string()),
+            cache: None,
         };
 
         let json = serde_json::to_string(&entry).unwrap();
@@ -1325,6 +1344,7 @@ mod tests {
             connection_reused: true,
             rate_limit_hit: false,
             geo_country: Some("US".to_string()),
+            cache: None,
         };
 
         let combined = entry.format(AccessLogFormat::Combined, None);
@@ -1397,6 +1417,7 @@ mod tests {
             connection_reused: false,
             rate_limit_hit: true,
             geo_country: Some("DE".to_string()),
+            cache: None,
         }
     }
 
@@ -1747,6 +1768,7 @@ mod tests {
             connection_reused: false,
             rate_limit_hit: false,
             geo_country: None,
+            cache: None,
         };
 
         let combined = entry.format(AccessLogFormat::Combined, None);
@@ -1785,6 +1807,7 @@ mod tests {
             connection_reused: false,
             rate_limit_hit: false,
             geo_country: None,
+            cache: None,
         };
 
         // Full serialization (no field filter) uses skip_serializing_if
@@ -1864,6 +1887,7 @@ mod tests {
             connection_reused: false,
             rate_limit_hit: false,
             geo_country: None,
+            cache: None,
         };
         manager.log_access(&entry);
         entry.trace_id = "trace-574-2".to_string();

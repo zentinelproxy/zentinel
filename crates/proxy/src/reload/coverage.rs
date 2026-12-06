@@ -66,6 +66,7 @@ pub fn blocks(config: &Config) -> Vec<Block> {
         observability,
         rate_limits,
         cache,
+        inference_cache,
         default_upstream: _,
         scope_index: _,
     } = config;
@@ -152,6 +153,14 @@ pub fn blocks(config: &Config) -> Vec<Block> {
             ),
             cache,
         ),
+        block(
+            "inference-cache",
+            Reconciled(
+                "the inference response cache is emptied on every reload and takes the new \
+                 size",
+            ),
+            inference_cache,
+        ),
     ]
 }
 
@@ -212,6 +221,7 @@ mod tests {
                 "agents",
                 "cache",
                 "filters",
+                "inference-cache",
                 "limits",
                 "listeners",
                 "namespaces",

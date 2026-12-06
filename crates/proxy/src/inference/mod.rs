@@ -50,6 +50,7 @@ mod manager;
 mod metrics;
 mod providers;
 mod rate_limit;
+pub mod response_cache;
 mod streaming;
 mod tiktoken;
 mod tokens;
@@ -68,6 +69,9 @@ pub use manager::{
 pub use metrics::{get_inference_metrics, init_inference_metrics, InferenceMetrics};
 pub use providers::{create_provider, InferenceProviderAdapter};
 pub use rate_limit::{TokenRateLimitResult, TokenRateLimiter};
+pub use response_cache::{
+    CacheOutcome, InferenceCacheRequest, InferenceResponseCache, CACHE_STATUS_HEADER,
+};
 pub use streaming::{
     is_sse_response, StreamingTokenCounter, StreamingTokenResult, TokenCountSource,
 };

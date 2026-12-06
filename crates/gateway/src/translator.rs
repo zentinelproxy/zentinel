@@ -353,6 +353,7 @@ impl ConfigTranslator {
             observability: Default::default(),
             rate_limits: Default::default(),
             cache: None,
+            inference_cache: None,
             default_upstream: None,
         };
 

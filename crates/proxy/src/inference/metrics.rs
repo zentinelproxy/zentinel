@@ -7,8 +7,9 @@
 
 use anyhow::{Context, Result};
 use prometheus::{
-    register_counter_vec, register_histogram_vec, register_int_counter_vec, register_int_gauge_vec,
-    CounterVec, HistogramVec, IntCounterVec, IntGaugeVec,
+    register_counter_vec, register_histogram_vec, register_int_counter, register_int_counter_vec,
+    register_int_gauge, register_int_gauge_vec, CounterVec, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge, IntGaugeVec,
 };
 
 use std::sync::{Arc, OnceLock};
@@ -67,6 +68,20 @@ pub struct InferenceMetrics {
     key_cost_total: CounterVec,
     /// Tokens by virtual key and direction (counter)
     key_tokens_total: IntCounterVec,
+
+    // Exact-match response cache metrics (#941)
+    /// Requests answered from the cache, by route
+    cache_hits: IntCounterVec,
+    /// Cacheable requests not in the cache, by route
+    cache_misses: IntCounterVec,
+    /// Responses stored, by route
+    cache_stores: IntCounterVec,
+    /// Responses to misses not stored, by route and reason
+    cache_not_stored: IntCounterVec,
+    /// Entries evicted to make room
+    cache_evictions: IntCounter,
+    /// Bytes the stored entries are counted as
+    cache_bytes: IntGauge,
 }
 
 impl InferenceMetrics {
@@ -155,6 +170,46 @@ impl InferenceMetrics {
         )
         .context("Failed to register inference_key_tokens_total metric")?;
 
+        let cache_hits = register_int_counter_vec!(
+            "zentinel_inference_cache_hits_total",
+            "Inference requests answered from the response cache",
+            &["route"]
+        )
+        .context("Failed to register inference_cache_hits metric")?;
+
+        let cache_misses = register_int_counter_vec!(
+            "zentinel_inference_cache_misses_total",
+            "Cacheable inference requests not found in the response cache",
+            &["route"]
+        )
+        .context("Failed to register inference_cache_misses metric")?;
+
+        let cache_stores = register_int_counter_vec!(
+            "zentinel_inference_cache_stores_total",
+            "Inference responses stored in the response cache",
+            &["route"]
+        )
+        .context("Failed to register inference_cache_stores metric")?;
+
+        let cache_not_stored = register_int_counter_vec!(
+            "zentinel_inference_cache_not_stored_total",
+            "Responses to cache misses that were not stored, by reason",
+            &["route", "reason"]
+        )
+        .context("Failed to register inference_cache_not_stored metric")?;
+
+        let cache_evictions = register_int_counter!(
+            "zentinel_inference_cache_evictions_total",
+            "Entries evicted from the inference response cache to make room"
+        )
+        .context("Failed to register inference_cache_evictions metric")?;
+
+        let cache_bytes = register_int_gauge!(
+            "zentinel_inference_cache_bytes",
+            "Bytes held by the inference response cache"
+        )
+        .context("Failed to register inference_cache_bytes metric")?;
+
         Ok(Self {
             budget_limit,
             budget_used,
@@ -167,7 +222,46 @@ impl InferenceMetrics {
             cost_per_request,
             key_cost_total,
             key_tokens_total,
+            cache_hits,
+            cache_misses,
+            cache_stores,
+            cache_not_stored,
+            cache_evictions,
+            cache_bytes,
         })
+    }
+
+    /// Record a request on `route` answered from the response cache.
+    pub fn record_cache_hit(&self, route: &str) {
+        self.cache_hits.with_label_values(&[route]).inc();
+    }
+
+    /// Record a cacheable request on `route` not found in the response cache.
+    pub fn record_cache_miss(&self, route: &str) {
+        self.cache_misses.with_label_values(&[route]).inc();
+    }
+
+    /// Record a response of `route` stored in the response cache.
+    pub fn record_cache_store(&self, route: &str) {
+        self.cache_stores.with_label_values(&[route]).inc();
+    }
+
+    /// Record a response to a miss on `route` that was not stored.
+    pub fn record_cache_not_stored(&self, route: &str, reason: &str) {
+        self.cache_not_stored
+            .with_label_values(&[route, reason])
+            .inc();
+    }
+
+    /// Record entries evicted from the response cache.
+    pub fn record_cache_evictions(&self, count: u64) {
+        self.cache_evictions.inc_by(count);
+    }
+
+    /// Set the bytes the response cache holds.
+    pub fn set_cache_bytes(&self, bytes: usize) {
+        self.cache_bytes
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
     /// Extract namespace and service strings from a scope.

@@ -103,12 +103,13 @@ pub use observability::{
 pub use routes::{
     ApiSchemaConfig, BuiltinHandler, CacheBackend, CacheStorageConfig, ErrorFormat, ErrorPage,
     ErrorPageConfig, FailureMode, FallbackConfig, FallbackTriggers, FallbackUpstream,
-    GuardrailAction, GuardrailFailureMode, GuardrailsConfig, HeaderModifications, InferenceConfig,
-    InferenceKey, InferenceKeyCredential, InferenceProvider, InferenceRouting,
-    InferenceRoutingStrategy, MatchCondition, ModelRoutingConfig, ModelUpstreamMapping, PiiAction,
-    PiiDetectionConfig, PromptInjectionConfig, RateLimitPolicy, RouteCacheConfig, RouteConfig,
-    RoutePolicies, ServiceType, StaticFileConfig, TokenEstimation, TokenRateLimit,
-    UnknownKeyAction, DEFAULT_WEBSOCKET_MAX_FRAME_SIZE, MAX_WEBSOCKET_MAX_FRAME_SIZE,
+    GuardrailAction, GuardrailFailureMode, GuardrailsConfig, HeaderModifications,
+    InferenceCacheConfig, InferenceConfig, InferenceKey, InferenceKeyCredential, InferenceProvider,
+    InferenceResponseCacheConfig, InferenceRouting, InferenceRoutingStrategy, MatchCondition,
+    ModelRoutingConfig, ModelUpstreamMapping, PiiAction, PiiDetectionConfig, PromptInjectionConfig,
+    RateLimitPolicy, RouteCacheConfig, RouteConfig, RoutePolicies, ServiceType, StaticFileConfig,
+    TokenEstimation, TokenRateLimit, UnknownKeyAction, DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
+    MAX_WEBSOCKET_MAX_FRAME_SIZE,
 };
 
 // Server
@@ -212,6 +213,11 @@ pub struct Config {
     /// Global cache storage configuration
     #[serde(default)]
     pub cache: Option<CacheStorageConfig>,
+
+    /// The store of the inference routes' `response-cache` (#941). Its
+    /// defaults apply when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_cache: Option<InferenceCacheConfig>,
 
     /// Default upstream for Phase 0 testing
     #[serde(skip)]
@@ -1088,6 +1094,7 @@ impl Config {
             observability: ObservabilityConfig::default(),
             rate_limits: GlobalRateLimitConfig::default(),
             cache: None,
+            inference_cache: None,
             default_upstream: Some(UpstreamPeer {
                 address: "127.0.0.1:8081".to_string(),
                 tls: false,

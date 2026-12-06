@@ -141,6 +141,31 @@ for details.
   to write a port. A cache in front that ignores the `Host` port should not
   cache a redirect built with `authority-port`.
 
+### Added
+- **Exact-match response caching on inference routes** (#941). `inference {
+  response-cache { ttl-seconds 600 } }` answers a request identical to an
+  earlier one from memory, without the provider, with `x-zentinel-cache: hit`
+  (`miss` or `bypass` otherwise, and `cache` in the access log). Off unless
+  written. The key is the SHA-256 of the route, provider, path, requested
+  model, tenant (the virtual key's name; without one, the client address and a
+  hash of the credential the client presented), the provider's
+  response-affecting headers (`anthropic-version`, `anthropic-beta`,
+  `openai-organization`, `openai-project`) and the body with JSON keys sorted
+  and whitespace removed; tenants never share an entry, and a request without a
+  virtual key or a credential is not cached.
+  Only non-streamed `POST`s with `temperature` set to `0` are cached
+  (`cache-sampled #true` also caches sampling requests), and only `200` JSON
+  responses up to `max-entry-bytes` (default 1 MiB) are stored, as the client
+  received them, with only `content-type` and `content-encoding` (a fallback's
+  response is not stored). A hit is
+  counted against neither the token rate limit, the budget nor cost
+  attribution. All routes share one store, bounded by the new top-level
+  `inference-cache { max-size-bytes }` (default 64 MiB) with least-recently-used
+  eviction, and emptied by every reload. Metrics:
+  `zentinel_inference_cache_{hits,misses,stores,not_stored,evictions}_total`
+  and `zentinel_inference_cache_bytes`. See the inference docs, "Response
+  caching".
+
 ### Fixed
 - **A route's `cache { max-size-bytes }` is applied.** A response whose
   `Content-Length` is larger than the limit is sent to the client and not
@@ -150,6 +175,11 @@ for details.
   `too_large`. (#937)
 
 ### Changed
+- **On an inference route with a `response-cache`, the prompt and PII
+  guardrails run before the token rate limit and budget** (#941), so that a
+  cache hit never skips a guardrail; routes without one keep their order. Such
+  a route whose filters send request bodies to agents is refused at load
+  unless those agents use `request-body-mode "inspect-first"`.
 - **An incoming trace ID is used only if it is 1 to 128 bytes of ASCII
   letters, digits and `-._:+/=@`** (#947). The `X-Trace-Id`,
   `X-Correlation-Id` or `X-Request-Id` a client sends became the request's
