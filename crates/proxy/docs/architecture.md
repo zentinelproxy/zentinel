@@ -259,16 +259,17 @@ the first step, so a route that no longer has a component of a kind (its
 files) loses that component there. Only the components of a route the new
 configuration drops stay until the swap.
 
-A route's `cache` settings (whether it is cached, `default-ttl-secs`, the stale
-periods, `cacheable-methods`, `cacheable-status-codes`, `exclude-extensions` and
-`exclude-paths`) are read again from every reloaded configuration, and the
-reload logs one `Route cache settings reloaded` line with the number of routes
-registered, how many of them are cached, and how many registrations were
-removed. A `default-ttl-secs` above the longest lifetime the cache applies is
-warned about at each reload, as it is at startup. A reload does not touch the
-cache storage (the top-level `cache` block still needs a restart), the purge
-state or the statistics, and it does not remove a response that is already
-stored. What the settings decide about such a response differs by side:
+A route's `cache` settings (whether it is cached, `default-ttl-secs`,
+`max-size-bytes`, the stale periods, `cacheable-methods`,
+`cacheable-status-codes`, `exclude-extensions` and `exclude-paths`) are read
+again from every reloaded configuration, and the reload logs one
+`Route cache settings reloaded` line with the number of routes registered, how
+many of them are cached, and how many registrations were removed. A
+`default-ttl-secs` above the longest lifetime the cache applies is warned about
+at each reload, as it is at startup. A reload does not touch the cache storage
+(the top-level `cache` block still needs a restart), the purge state or the
+statistics, and it does not remove a response that is already stored. What the
+settings decide about such a response differs by side:
 
 - The request side applies at once: whether the route is cached,
   `cacheable-methods`, `exclude-extensions` and `exclude-paths` decide whether a
@@ -276,9 +277,13 @@ stored. What the settings decide about such a response differs by side:
   cache is turned off does not serve its stored responses, and serves them again
   if the cache is turned on before they expire or are evicted.
 - The response side applies when a response is stored: `cacheable-status-codes`,
-  `default-ttl-secs` and the stale periods apply to the responses stored after
-  the reload. A response stored earlier is served until the lifetime it was
-  stored with ends or it is evicted.
+  `default-ttl-secs`, `max-size-bytes` and the stale periods apply to the
+  responses stored after the reload. A response stored earlier is served until
+  the lifetime it was stored with ends or it is evicted. When a reload lowers
+  `max-size-bytes` below the length of such a response, revalidating it once it
+  is stale does not store the refreshed copy: the stale copy is still served,
+  each later request for it revalidates with the upstream until it is evicted,
+  and each counts as `too_large`.
 
 A route's token limits (the `rate-limit`, `budget` and `cost-attribution` of an
 inference route, and the `provider` that decides how tokens are counted) are
@@ -804,6 +809,8 @@ as a new trial. No setting controls this; it reuses `timeout_secs`.
   │                                                                  │
   │  Request Body Buffer     │  max_body_size_bytes (config)        │
   │  Response Cache          │  max_size_bytes (100MB default)      │
+  │                          │  route max-size-bytes (10MB default, │
+  │                          │    by Content-Length)                │
   │  Static File Cache       │  max 1MB per file (mmap > 10MB)      │
   │  Route Match Cache       │  LRU with max_items                  │
   │  Agent Call Queue        │  Semaphore (100 concurrent default)  │
