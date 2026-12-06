@@ -16,7 +16,8 @@ use gateway_api::gateways::Gateway;
 use gateway_api::grpcroutes::{GrpcRoute as GRPCRoute, GrpcRouteParentRefs};
 use gateway_api::httproutes::{
     HttpRoute as HTTPRoute, HttpRouteRulesBackendRefs, HttpRouteRulesFilters,
-    HttpRouteRulesFiltersType, HttpRouteRulesMatches, HttpRouteRulesMatchesPathType,
+    HttpRouteRulesFiltersRequestRedirect, HttpRouteRulesFiltersType, HttpRouteRulesMatches,
+    HttpRouteRulesMatchesPathType,
 };
 use kube::api::ListParams;
 use kube::{Api, Client, ResourceExt};
@@ -1027,38 +1028,7 @@ impl ConfigTranslator {
 
             let filter_id = format!("{rule_id}-redirect-{i}");
 
-            let scheme = redirect.scheme.as_ref().map(|s| {
-                serde_json::to_value(s)
-                    .ok()
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .unwrap_or_else(|| format!("{s:?}"))
-            });
-
-            let status_code = redirect.status_code.map(|c| c as u16).unwrap_or(302);
-
-            let path = redirect.path.as_ref().map(|p| {
-                if let Some(ref full) = p.replace_full_path {
-                    PathModifier::ReplaceFullPath {
-                        value: full.clone(),
-                    }
-                } else if let Some(ref prefix) = p.replace_prefix_match {
-                    PathModifier::ReplacePrefixMatch {
-                        value: prefix.clone(),
-                    }
-                } else {
-                    PathModifier::ReplaceFullPath {
-                        value: "/".to_string(),
-                    }
-                }
-            });
-
-            let redirect_filter = RedirectFilter {
-                hostname: redirect.hostname.clone(),
-                status_code,
-                scheme,
-                port: redirect.port.map(|p| p as u16),
-                path,
-            };
+            let redirect_filter = redirect_filter_for(redirect);
 
             filter_configs.insert(
                 filter_id.clone(),
@@ -1639,6 +1609,56 @@ fn is_writable(
     }
 }
 
+/// The Zentinel redirect filter for an HTTPRoute `RequestRedirect`.
+///
+/// Gateway API sends a redirect with neither `scheme` nor `port` to the
+/// Gateway listener's port, which is the port clients use. The proxy cannot
+/// see it: every Gateway listener is bound to `PROXY_HTTP_PORT` or
+/// `PROXY_HTTPS_PORT` (8080 and 8443 by default), and a Service maps 80 and
+/// 443 onto them. So such a redirect takes the port from the request's
+/// authority, where the client wrote the port it used (`authority-port`). With
+/// a `scheme` the port is that scheme's well-known one, and a `port` is used
+/// as written; `authority-port` has no effect with either, and the filter's
+/// validation refuses the combination.
+fn redirect_filter_for(redirect: &HttpRouteRulesFiltersRequestRedirect) -> RedirectFilter {
+    let scheme = redirect.scheme.as_ref().map(|s| {
+        serde_json::to_value(s)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("{s:?}"))
+    });
+
+    let status_code = redirect.status_code.map(|c| c as u16).unwrap_or(302);
+
+    let path = redirect.path.as_ref().map(|p| {
+        if let Some(ref full) = p.replace_full_path {
+            PathModifier::ReplaceFullPath {
+                value: full.clone(),
+            }
+        } else if let Some(ref prefix) = p.replace_prefix_match {
+            PathModifier::ReplacePrefixMatch {
+                value: prefix.clone(),
+            }
+        } else {
+            PathModifier::ReplaceFullPath {
+                value: "/".to_string(),
+            }
+        }
+    });
+
+    let port = redirect.port.map(|p| p as u16);
+    let authority_port = port.is_none() && scheme.is_none();
+
+    RedirectFilter {
+        hostname: redirect.hostname.clone(),
+        status_code,
+        scheme,
+        port,
+        authority_port,
+        path,
+    }
+}
+
 /// Count the number of match entries in a rule's matches array.
 fn match_sets_count(matches: &Option<Vec<HttpRouteRulesMatches>>) -> usize {
     matches.as_ref().map_or(1, |m| m.len().max(1))
@@ -1750,6 +1770,89 @@ mod tests {
             }))
             .expect("valid Ingress");
         translate_ingresses(std::slice::from_ref(&ingress))
+    }
+
+    mod request_redirect {
+        use super::*;
+        use gateway_api::httproutes::{
+            HttpRouteRulesFiltersRequestRedirectPath, HttpRouteRulesFiltersRequestRedirectPathType,
+            HttpRouteRulesFiltersRequestRedirectScheme,
+        };
+
+        fn request_redirect(
+            scheme: Option<HttpRouteRulesFiltersRequestRedirectScheme>,
+            port: Option<i32>,
+        ) -> HttpRouteRulesFiltersRequestRedirect {
+            HttpRouteRulesFiltersRequestRedirect {
+                hostname: Some("login.example".to_string()),
+                path: None,
+                port,
+                scheme,
+                status_code: Some(301),
+            }
+        }
+
+        /// No `scheme` and no `port`: the Gateway listener's port, which the
+        /// proxy cannot see (its listeners are bound to 8080 and 8443), is the
+        /// one the client wrote.
+        #[test]
+        fn a_redirect_with_neither_scheme_nor_port_takes_the_authority_port() {
+            let by_hostname = redirect_filter_for(&request_redirect(None, None));
+            let by_path = redirect_filter_for(&HttpRouteRulesFiltersRequestRedirect {
+                hostname: None,
+                path: Some(HttpRouteRulesFiltersRequestRedirectPath {
+                    replace_full_path: Some("/new".to_string()),
+                    replace_prefix_match: None,
+                    r#type: HttpRouteRulesFiltersRequestRedirectPathType::ReplaceFullPath,
+                }),
+                port: None,
+                scheme: None,
+                status_code: None,
+            });
+
+            assert!(by_hostname.authority_port);
+            assert!(by_path.authority_port);
+            assert_eq!(by_path.status_code, 302);
+        }
+
+        #[test]
+        fn a_redirect_with_a_scheme_or_a_port_leaves_the_port_to_them() {
+            let cases = [
+                (
+                    Some(HttpRouteRulesFiltersRequestRedirectScheme::Https),
+                    None,
+                ),
+                (Some(HttpRouteRulesFiltersRequestRedirectScheme::Http), None),
+                (None, Some(8443)),
+                (
+                    Some(HttpRouteRulesFiltersRequestRedirectScheme::Https),
+                    Some(8443),
+                ),
+            ];
+            for (scheme, port) in cases {
+                let filter = redirect_filter_for(&request_redirect(scheme.clone(), port));
+
+                assert!(!filter.authority_port, "{scheme:?} {port:?}");
+                assert_eq!(filter.port, port.map(|p| p as u16));
+            }
+        }
+
+        #[test]
+        fn every_redirect_it_makes_passes_the_filters_validation() {
+            for scheme in [
+                None,
+                Some(HttpRouteRulesFiltersRequestRedirectScheme::Http),
+                Some(HttpRouteRulesFiltersRequestRedirectScheme::Https),
+            ] {
+                for port in [None, Some(80), Some(8443)] {
+                    let filter = redirect_filter_for(&request_redirect(scheme.clone(), port));
+
+                    filter
+                        .validate()
+                        .unwrap_or_else(|e| panic!("{scheme:?} {port:?}: {e}"));
+                }
+            }
+        }
     }
 
     #[test]

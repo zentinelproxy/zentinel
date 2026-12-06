@@ -122,6 +122,7 @@ loaded; only startup refuses.
 | `geo.action` | `block`, `allow` or `log-only`; any other value is an error |
 | `geo.countries` | Each entry two uppercase ASCII letters (an ISO 3166-1 alpha-2 code). KDL upper-cases what is written; JSON and TOML are not changed, so a lower-case code there is an error. Every argument and every comma-separated part is checked. Non-empty when `action` is `allow` |
 | `geo.on-failure` | `open` or `closed`; any other value is an error |
+| `redirect.authority-port` | A boolean. An error together with `port`, or with a `scheme` of `http` or `https`, which decide the port |
 | `agent.agent` | Must reference existing agent |
 
 ### Agents

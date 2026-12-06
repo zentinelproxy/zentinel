@@ -1445,6 +1445,20 @@ Reusable filter definitions.
 | `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
+#### redirect
+
+Answers the request with an HTTP redirect (Gateway API's `RequestRedirect`); a route with this filter needs no upstream. What is not set is taken from the request and the listener that accepted it, and the request's query string is not part of the `Location`.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `status-code` | `u16` | `302` | Redirect status (100 to 599) |
+| `scheme` | `string` | - | `http` or `https`; any other string is written as given and has no well-known port. Unset: the scheme the client used, `https` when its connection to the listener is TLS, else `http`; from a peer in the listener's `trusted-proxies` (a load balancer that ends TLS), the first (leftmost) element of the `X-Forwarded-Proto` it sent, so the peer should overwrite that header rather than append to one a client sent. `X-Forwarded-Proto` from any other peer and an HTTP/2 `:scheme` are not used |
+| `hostname` | `string` | - | Unset: the host of the request's authority (HTTP/2 `:authority`, else the `Host` header), without its port; an IPv6 literal keeps its brackets. `localhost` when the request has no authority, and also when it does not parse (a `Host` with a space, a `/`, two `:` or an empty host, or a port that is not 1 to 65535 in up to 5 digits) |
+| `port` | `u16` | - | Unset: the well-known port of `scheme` when that is set (a scheme with none, such as `ws`, is treated as unset), else the port of the listener that accepted the connection, or with `authority-port` the port in the request's authority. Left out of the `Location` when it is the well-known port of its scheme (80 for `http`, 443 for `https`). For a request from a peer in the listener's `trusted-proxies` (a load balancer) the listener's port is not the one the client used, whether or not the peer changes the scheme, so there is no port unless `port` or `authority-port` gives one |
+| `authority-port` | `bool` | `false` | Take the port from the request's authority (`Host`, or HTTP/2 `:authority`; none means the scheme's default) instead of the listener's. Use it when the proxy listens on another port than the one clients use (NAT, a published container port, a Gateway listener mapped to a container port). The port is then a value the client wrote, so a shared cache whose key leaves out the `Host` port can store one client's redirect and serve it to others. It is an error with `port`, or with a `scheme` of `http` or `https`, which decide the port. The Gateway API controller sets it for a `RequestRedirect` with neither `scheme` nor `port`, since its Gateway listeners are bound to the proxy's own ports (8080 and 8443 by default) |
+| `replace-full-path` | `string` | - | The `Location` path. Wins over `replace-prefix-match` when both are set |
+| `replace-prefix-match` | `string` | - | Replaces the route's matched `path-prefix` and keeps the rest of the path. Neither set: the request path |
+
 #### agent
 
 | Property | Type | Default | Description |
