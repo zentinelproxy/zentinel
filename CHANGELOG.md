@@ -124,6 +124,10 @@ for details.
   (a chunked one, or one the route's `compress` filter compresses) is not
   counted against the limit and is still stored. The responses left out are
   counted per route in `zentinel_cache_not_stored_total{reason="too_large"}`.
+  With the cache on, `HEAD`, `Range` and conditional requests go to the
+  upstream as plain `GET`s, so a response over the limit is now fetched in
+  full from the upstream for each of them (the client still gets its `206` or
+  `304`), where it used to be stored once.
 
 ### Fixed
 - **A route's `cache { max-size-bytes }` is applied.** A response whose

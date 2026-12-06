@@ -279,7 +279,11 @@ settings decide about such a response differs by side:
 - The response side applies when a response is stored: `cacheable-status-codes`,
   `default-ttl-secs`, `max-size-bytes` and the stale periods apply to the
   responses stored after the reload. A response stored earlier is served until
-  the lifetime it was stored with ends or it is evicted.
+  the lifetime it was stored with ends or it is evicted. When a reload lowers
+  `max-size-bytes` below the length of such a response, revalidating it once it
+  is stale does not store the refreshed copy: the stale copy is still served,
+  each later request for it revalidates with the upstream until it is evicted,
+  and each counts as `too_large`.
 
 A route's token limits (the `rate-limit`, `budget` and `cost-attribution` of an
 inference route, and the `provider` that decides how tokens are counted) are

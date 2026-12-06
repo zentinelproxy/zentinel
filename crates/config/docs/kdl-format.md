@@ -855,7 +855,9 @@ A route's `max-size-bytes` is the largest response it stores. It is `10485760` (
 | `Content-Length` equal to or smaller than `max-size-bytes` | Yes, if the other rules allow it |
 | No `Content-Length`, such as a chunked response or one the route's `compress` filter compresses | Yes, if the other rules allow it. The body is not counted against `max-size-bytes` |
 
-The check is on the length the response declares, so a response that has no `Content-Length` is stored whatever its length. The `compress` filter runs before the cache and removes the `Content-Length` of a response it compresses, so that response is stored, compressed, whatever its original length; a client that does not ask for compression gets an uncompressed response, which is checked against the limit. To keep long responses of that kind out of the cache, exclude their paths with `exclude-paths` or `exclude-extensions`. For a chunked response the upstream can also send a `Content-Length`.
+The check is on the length the response declares, so a response that has no `Content-Length` is stored whatever its length. The `compress` filter runs before the cache and removes the `Content-Length` of a response it compresses, so that response is stored, compressed, whatever its original length; on a miss, a client that does not ask for compression gets an uncompressed response, which is checked against the limit, but on a hit it can be served the compressed copy another client caused to be stored, since both requests have the same key. To keep long responses of that kind out of the cache, exclude their paths with `exclude-paths` or `exclude-extensions`.
+
+With the cache on, Zentinel sends `HEAD`, `Range` and conditional requests to the upstream as plain `GET`s, so that the response can be stored. A response over the limit is never stored and its refusal is not remembered, so each such request for it fetches the whole body from the upstream (the client still gets its `206` or `304`).
 
 `max-size-bytes 0` refuses every response that declares a non-empty `Content-Length`; one without a `Content-Length` is still stored. To turn the cache off, use `enabled #false`.
 
