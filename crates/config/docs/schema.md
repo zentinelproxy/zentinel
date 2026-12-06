@@ -293,6 +293,13 @@ route "v2-api" {
 | `cache-purge` | Cache purge (admin) |
 | `cache-stats` | Cache statistics (admin) |
 
+A `cache-purge` route purges the URL of the request it answers: its path and
+query as sent, so `PURGE /p?x=1` purges the entry of `/p?x=1` only (the route
+has to match the URL itself, for example `path-prefix "/"` with
+`method "PURGE"`). With the header `X-Purge-Wildcard: true` the URL is a glob.
+What a purge matches and how long it applies is described under
+[`cache`](../../proxy/docs/modules.md#cache).
+
 A builtin route is served on the listeners that serve the route, like any
 other: written at the top level, it answers on every listener without a
 `namespace`. Declare `metrics` and the handlers marked "admin" in a namespace

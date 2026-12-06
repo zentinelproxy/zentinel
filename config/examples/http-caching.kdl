@@ -346,12 +346,17 @@ namespace "admin" {
     }
 
     routes {
+        // A purge names the URL of its own request, path and query as sent:
+        // `PURGE /products/42?lang=en` purges that entry and not
+        // `/products/42`; with `X-Purge-Wildcard: true`, `PURGE /products/*`
+        // purges every entry that glob matches. No prefix is removed, so the
+        // route matches every path.
         route "cache-purge" {
             priority "critical"
 
             matches {
-                path-prefix "/_cache/purge"
-                method "POST" "DELETE"
+                path-prefix "/"
+                method "PURGE"
             }
 
             builtin-handler "cache-purge"

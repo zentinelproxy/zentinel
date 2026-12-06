@@ -137,9 +137,12 @@ pub enum TargetHealthStatus {
 /// Cache purge request details
 #[derive(Debug, Clone)]
 pub struct CachePurgeRequest {
-    /// Pattern to purge (URL path or wildcard pattern)
+    /// The URL to purge: a path and an optional query (`/p`, `/p?x=1`), or,
+    /// for a wildcard purge, a glob matched against the path and the path
+    /// with its query
     pub pattern: String,
-    /// Whether this is a wildcard purge (purge all matching pattern)
+    /// Whether `pattern` is a glob (`X-Purge-Wildcard: true`), purging every
+    /// entry it matches
     pub wildcard: bool,
 }
 
@@ -532,8 +535,12 @@ fn upstreams_handler(
 
 /// Cache purge handler
 ///
-/// Handles PURGE requests to invalidate cache entries. Accepts a pattern
-/// and optionally purges all matching entries if wildcard is enabled.
+/// Handles PURGE requests to invalidate cache entries. A purge names a URL
+/// (path and optional query), or a glob over URLs when wildcard is enabled.
+/// It is recorded, and a stored response it matches is fetched again when it
+/// is next requested if it was created before the purge. The response's
+/// `purged_entries` is the number of purge records registered, not of entries
+/// removed.
 fn cache_purge_handler(
     purge_request: Option<CachePurgeRequest>,
     cache_manager: Option<&Arc<CacheManager>>,
@@ -548,29 +555,29 @@ fn cache_purge_handler(
                 "Processing cache purge request"
             );
 
-            // Execute the actual purge via CacheManager
-            let purged_count = if request.wildcard {
+            // Register the purge with the CacheManager
+            let registered = if request.wildcard {
                 // Wildcard purge - register pattern for matching
                 manager.purge_wildcard(&request.pattern)
             } else {
-                // Single entry purge
+                // Exact purge - register the URL
                 manager.purge(&request.pattern)
             };
 
             info!(
                 pattern = %request.pattern,
                 wildcard = request.wildcard,
-                purged_count = purged_count,
+                purges_registered = registered,
                 request_id = %request_id,
-                "Cache purge completed"
+                "Cache purge recorded"
             );
 
             serde_json::to_vec_pretty(&serde_json::json!({
                 "status": "ok",
-                "message": "Cache purge request processed",
+                "message": "Cache purge recorded; matching entries created before it are fetched again when next requested",
                 "pattern": request.pattern,
                 "wildcard": request.wildcard,
-                "purged_entries": purged_count,
+                "purged_entries": registered,
                 "active_purges": manager.active_purge_count(),
                 "request_id": request_id,
                 "timestamp": chrono::Utc::now().to_rfc3339(),
@@ -601,10 +608,11 @@ fn cache_purge_handler(
             serde_json::to_vec_pretty(&serde_json::json!({
                 "error": "Bad Request",
                 "status": 400,
-                "message": "Cache purge requires a pattern. Use PURGE /path or X-Purge-Pattern header.",
+                "message": "Cache purge requires a URL. Use PURGE /path or PURGE /path?query.",
                 "request_id": request_id,
                 "timestamp": chrono::Utc::now().to_rfc3339(),
-            })).unwrap_or_default()
+            }))
+            .unwrap_or_default()
         }
     };
 
@@ -760,7 +768,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         // Verify the purge was registered
-        assert!(cache_manager.should_invalidate("/api/users/123"));
+        assert!(
+            cache_manager.should_invalidate("/api/users/123", std::time::SystemTime::UNIX_EPOCH)
+        );
     }
 
     #[test]
