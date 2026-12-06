@@ -645,13 +645,14 @@ is read once. The upstream is contacted only once both have passed.
   its answer is unusable) or `block-status` (the body has no text to
   check), counted in `zentinel_blocked_requests_total{reason="pii_check_failed"}`.
 
-**Streamed response, any action.** Only a streamed (SSE) response of a
-route that counts tokens (`rate-limit`, `budget` or `cost-attribution`) is
-checked, on the text accumulated from the stream, when the request is
-logged, after the response was sent to the client. A detection is logged
-and counted in `zentinel_pii_detected_total{route, category}`; it changes
-nothing the client received. An agent failure or timeout is logged, and
-`failure-mode` does not apply. A non-streamed response is not checked.
+**Streamed response, any action.** A streamed (SSE) response is checked on
+every route with an enabled `pii-detection`, whether or not the route also
+counts tokens (`rate-limit`, `budget` or `cost-attribution`). The check runs
+on the text accumulated from the stream, when the request is logged, after the
+response was sent to the client. A detection is logged and counted in
+`zentinel_pii_detected_total{route, category}`; it changes nothing the client
+received. An agent failure or timeout is logged, and `failure-mode` does not
+apply. A non-streamed response is not checked.
 
 ## Response caching
 
@@ -909,16 +910,12 @@ Specialized health checks for inference endpoints:
 ```kdl
 upstream "openai" {
     health-check {
-        type "inference"
+        type "inference" {
+            // Query this path (default /v1/models)
+            endpoint "/v1/models"
 
-        // Query /v1/models endpoint
-        models-endpoint "/v1/models"
-
-        // Or send a minimal completion probe
-        probe {
-            model "gpt-3.5-turbo"
-            prompt "hi"
-            max-tokens 1
+            // Healthy only while every listed model is in the answer
+            expected-models "gpt-4" "gpt-3.5-turbo"
         }
 
         interval-secs 30
@@ -926,6 +923,12 @@ upstream "openai" {
     }
 }
 ```
+
+`endpoint` and `expected-models` are the settings of `type "inference"` that
+the check applies. A `readiness { ... }` block inside it (`inference-probe`,
+`model-status`, `queue-depth`, `warmth-detection`) is read when the
+configuration is loaded, but the active health check the proxy runs does not
+use it: there is no completion probe.
 
 ## Reload
 
@@ -1039,8 +1042,9 @@ upstreams {
             sni "api.openai.com"
         }
         health-check {
-            type "inference"
-            models-endpoint "/v1/models"
+            type "inference" {
+                endpoint "/v1/models"
+            }
             interval-secs 30
         }
     }
@@ -1056,9 +1060,7 @@ upstreams {
 agents {
     agent "guardrail-agent" {
         type "custom"
-        transport {
-            unix-socket "/var/run/guardrail.sock"
-        }
+        unix-socket "/var/run/guardrail.sock"
         events "request-body"
         timeout-ms 100
     }

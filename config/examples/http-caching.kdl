@@ -132,7 +132,8 @@ routes {
             // Long TTL for static assets, for responses without Cache-Control
             default-ttl-secs 86400  // 24 hours
 
-            // Largest response to keep (2MB)
+            // Largest response to keep (2MB): a response whose Content-Length
+            // is larger is sent to the client and not stored
             max-size-bytes 2097152
 
             // Long stale times for availability

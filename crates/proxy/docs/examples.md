@@ -114,8 +114,9 @@ upstreams {
         load-balancing "weighted-round-robin"
 
         health-check {
-            type "http"
-            path "/health"
+            type "http" {
+                path "/health"
+            }
             interval-secs 10
             timeout-secs 5
             healthy-threshold 2
@@ -135,8 +136,8 @@ routes {
         }
         upstream "api-cluster"
         retry-policy {
-            max-retries 2
-            retry-on "5xx" "connection-error"
+            max-attempts 3
+            retryable-status-codes 502 503 504
         }
     }
 }
@@ -312,17 +313,12 @@ schema-version "1.0"
 agents {
     agent "waf-agent" {
         type "waf"
-        transport {
-            unix-socket "/var/run/waf-agent.sock"
-        }
+        unix-socket "/var/run/waf-agent.sock"
         events "request-headers" "request-body"
         timeout-ms 50
 
-        body-handling {
-            mode "buffer"
-            max-bytes 1048576
-            content-types "application/json" "application/x-www-form-urlencoded" "multipart/form-data"
-        }
+        request-body-mode "buffer"
+        max-request-body-bytes 1048576
     }
 }
 
@@ -372,16 +368,14 @@ schema-version "1.0"
 agents {
     agent "auth-agent" {
         type "auth"
-        transport {
-            grpc {
-                address "localhost:50051"
-            }
+        grpc {
+            address "http://localhost:50051"
         }
         events "request-headers"
         timeout-ms 100
         circuit-breaker {
             failure-threshold 5
-            recovery-timeout-secs 30
+            timeout-seconds 30
         }
     }
 }
@@ -433,8 +427,9 @@ upstreams {
             sni "api.openai.com"
         }
         health-check {
-            type "inference"
-            models-endpoint "/v1/models"
+            type "inference" {
+                endpoint "/v1/models"
+            }
             interval-secs 30
         }
     }
@@ -766,8 +761,9 @@ upstreams {
         }
 
         health-check {
-            type "http"
-            path "/health"
+            type "http" {
+                path "/health"
+            }
             interval-secs 10
         }
     }

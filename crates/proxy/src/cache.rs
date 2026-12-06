@@ -235,7 +235,14 @@ pub struct CacheConfig {
     pub enabled: bool,
     /// Default TTL in seconds if no Cache-Control header
     pub default_ttl_secs: u64,
-    /// Maximum cacheable response size in bytes
+    /// Largest response the route stores, in bytes: the route's
+    /// `max-size-bytes`. A response whose `Content-Length` is larger is sent
+    /// to the client and not stored; one without a `Content-Length` when it
+    /// reaches the cache, such as a chunked one or one the route's `compress`
+    /// filter compresses, is not counted against the limit and is stored.
+    ///
+    /// This is not the size of the cache storage; that is the `max-size` of
+    /// the top-level `cache` block.
     pub max_size_bytes: usize,
     /// Whether to cache private responses
     pub cache_private: bool,
@@ -276,6 +283,41 @@ impl CacheConfig {
     pub(crate) fn applied_default_ttl_secs(&self) -> u64 {
         self.default_ttl_secs.min(MAX_FRESHNESS_LIFETIME_SECS)
     }
+
+    /// The `Content-Length` of a response, when it is larger than
+    /// `max_size_bytes`: the response is not stored.
+    ///
+    /// `None` means the response may be stored as far as its size goes: its
+    /// declared length is at most `max_size_bytes`, or it declares none (see
+    /// [`declared_content_length`]). The body is not counted as it passes.
+    pub(crate) fn content_length_over_max_size(&self, headers: &http::HeaderMap) -> Option<usize> {
+        declared_content_length(headers).filter(|length| *length > self.max_size_bytes)
+    }
+}
+
+/// The body length a response declares in its `Content-Length` field, in
+/// bytes, or `None` when it declares none.
+///
+/// Only ASCII digits are a length: `+5`, `-1`, `1.5` and an empty value are
+/// read as no length. Equal values on several lines, or in a comma-separated
+/// list, are read as one value, as the proxy's upstream clients pass them on.
+/// Digits too many for `usize` are read as `usize::MAX`, which is over any
+/// limit.
+pub(crate) fn declared_content_length(headers: &http::HeaderMap) -> Option<usize> {
+    headers
+        .get_all(http::header::CONTENT_LENGTH)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .filter_map(|value| {
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(value.parse::<usize>().unwrap_or(usize::MAX))
+        })
+        // Values that differ do not reach here; the largest stores less.
+        .max()
 }
 
 /// A stale grace period, in seconds, as the `u32` that Pingora's `CacheMeta`
@@ -1550,5 +1592,195 @@ mod tests {
         assert_eq!(manager.stats().evictions(), initial_evictions + 3);
 
         manager.clear_purges();
+    }
+
+    // ---- `max-size-bytes`: the Content-Length of a response against the limit
+
+    fn config_with_max_size(max_size_bytes: usize) -> CacheConfig {
+        CacheConfig {
+            enabled: true,
+            default_ttl_secs: 60,
+            max_size_bytes,
+            cache_private: false,
+            stale_while_revalidate_secs: 0,
+            stale_if_error_secs: 0,
+            cacheable_methods: vec!["GET".to_string()],
+            cacheable_status_codes: vec![200],
+            exclude_extensions: Vec::new(),
+            exclude_paths: Vec::new(),
+        }
+    }
+
+    /// A header map with one `Content-Length` line for each of `lines`.
+    fn headers_with_content_length(lines: &[&str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for line in lines {
+            headers.append(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_str(line).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn a_content_length_over_max_size_bytes_is_reported() {
+        let config = config_with_max_size(1024);
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&["1025"])),
+            Some(1025)
+        );
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&["2048"])),
+            Some(2048)
+        );
+    }
+
+    #[test]
+    fn a_content_length_at_max_size_bytes_is_not_over_it() {
+        let config = config_with_max_size(1024);
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&["1024"])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_content_length_under_max_size_bytes_is_not_over_it() {
+        let config = config_with_max_size(1024);
+        for value in ["0", "1", "1023", "000100"] {
+            assert_eq!(
+                config.content_length_over_max_size(&headers_with_content_length(&[value])),
+                None,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_without_content_length_is_not_over_max_size_bytes() {
+        let config = config_with_max_size(0);
+        assert_eq!(
+            config.content_length_over_max_size(&http::HeaderMap::new()),
+            None
+        );
+
+        // A chunked response declares no length.
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+        assert_eq!(config.content_length_over_max_size(&headers), None);
+    }
+
+    #[test]
+    fn a_content_length_that_cannot_be_read_is_not_over_max_size_bytes() {
+        let config = config_with_max_size(10);
+        for value in [
+            "",
+            " ",
+            "abc",
+            "-1",
+            "+5000",
+            "1.5e3",
+            "5000 bytes",
+            "0x2000",
+        ] {
+            assert_eq!(
+                declared_content_length(&headers_with_content_length(&[value])),
+                None,
+                "{value:?}"
+            );
+            assert_eq!(
+                config.content_length_over_max_size(&headers_with_content_length(&[value])),
+                None,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_content_length_that_is_not_text_cannot_be_read() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_bytes(b"20\xff48").unwrap(),
+        );
+        assert_eq!(declared_content_length(&headers), None);
+    }
+
+    #[test]
+    fn a_content_length_with_spaces_around_it_is_read() {
+        assert_eq!(
+            declared_content_length(&headers_with_content_length(&[" 2048 "])),
+            Some(2048)
+        );
+    }
+
+    #[test]
+    fn equal_content_length_values_on_several_lines_or_in_a_list_are_read_as_one() {
+        let config = config_with_max_size(1024);
+        for lines in [&["2048", "2048"][..], &["2048, 2048"][..]] {
+            assert_eq!(
+                declared_content_length(&headers_with_content_length(lines)),
+                Some(2048),
+                "{lines:?}"
+            );
+            assert_eq!(
+                config.content_length_over_max_size(&headers_with_content_length(lines)),
+                Some(2048),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_content_length_too_large_for_usize_is_over_any_max_size() {
+        let config = config_with_max_size(usize::MAX - 1);
+        for value in ["18446744073709551616", "99999999999999999999999"] {
+            assert_eq!(
+                declared_content_length(&headers_with_content_length(&[value])),
+                Some(usize::MAX),
+                "{value}"
+            );
+            assert_eq!(
+                config.content_length_over_max_size(&headers_with_content_length(&[value])),
+                Some(usize::MAX),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_a_max_size_of_zero_a_non_empty_content_length_is_over_it() {
+        let config = config_with_max_size(0);
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&["0"])),
+            None
+        );
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&["1"])),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn the_default_max_size_is_10_mib() {
+        let config = CacheConfig::default();
+        let ten_mib = 10 * 1024 * 1024;
+        assert_eq!(config.max_size_bytes, ten_mib);
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&[
+                &ten_mib.to_string()
+            ])),
+            None
+        );
+        assert_eq!(
+            config.content_length_over_max_size(&headers_with_content_length(&[
+                &(ten_mib + 1).to_string()
+            ])),
+            Some(ten_mib + 1)
+        );
     }
 }
