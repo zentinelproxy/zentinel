@@ -204,6 +204,14 @@ for details.
   notes), and a `scheme` on the filter gives that scheme's well-known port, as
   Gateway API says. The query string is still not carried over.
 
+### Removed
+
+- `deploy/blue-green.sh`. Its error-rate checks always read 0 on the published
+  image and its rollback could switch traffic to the failed deployment (#954).
+  For Kubernetes, roll out with the Helm chart (`deploy/helm`) or Gateway API
+  traffic splitting; for hosts, switch upstreams and hot-reload as in
+  `config/examples/load-balancer.kdl`.
+
 ## [26.12_6] - 2026-12-05
 
 **Crate version:** 0.6.73
