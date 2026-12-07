@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_7](#26127---2026-12-07) | 0.6.74 | 2026-12-07 | **Exact-match response cache on inference routes**, off by default; cache `max-size-bytes` applied, purges last the process's life; redirects keep scheme, host and port; bundle pins ZentinelSec 0.8.0 (**read the upgrade notes**: responses over 10 MiB are no longer cached by default, and redirect ports and the purge route changed) |
 | [26.12_6](#26126---2026-12-05) | 0.6.73 | 2026-12-05 | **Virtual keys on inference routes**: Zentinel-issued keys mapped to a tenant, a provider credential, a model allowlist and its own limits; bundle pins ZentinelSec 0.7.0 (**read its upgrade notes**: body directives in rule files now take effect) |
 | [26.12_5](#26125---2026-12-04) | 0.6.72 | 2026-12-04 | Frames an agent allowed before its WebSocket close are forwarded; an agent's close is sent in a frame clients accept; bundle pins ZentinelSec 0.6.4 |
 | [26.12_4](#26124---2026-12-03) | 0.6.71 | 2026-12-03 | **Security fix: requests with `Upgrade: websocket` on WebSocket routes no longer skip body inspection** |
@@ -112,6 +113,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_7] - 2026-12-07
+
+**Crate version:** 0.6.74
 
 ### Upgrade notes
 - **A route's `max-size-bytes` is applied, so by default responses over 10 MiB
