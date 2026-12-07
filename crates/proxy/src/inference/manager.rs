@@ -848,6 +848,7 @@ mod tests {
             guardrails: None,
             keys: Vec::new(),
             unknown_key: Default::default(),
+            response_cache: None,
         }
     }
 
@@ -920,6 +921,7 @@ mod tests {
             guardrails: None,
             keys: Vec::new(),
             unknown_key: Default::default(),
+            response_cache: None,
         };
         manager.register_route("no-limit-route", &config);
 
@@ -953,6 +955,7 @@ mod tests {
             guardrails: None,
             keys: Vec::new(),
             unknown_key: Default::default(),
+            response_cache: None,
         };
         manager.register_route("budget-route", &config);
 
@@ -1149,6 +1152,7 @@ mod tests {
             guardrails: None,
             keys: Vec::new(),
             unknown_key: Default::default(),
+            response_cache: None,
         }
     }
 

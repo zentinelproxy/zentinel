@@ -470,6 +470,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Validating inference keys");
     validate_inference_keys(config, &mut errors);
 
+    // Exact-match response caching of inference routes
+    trace!("Validating inference response caches");
+    validate_inference_response_cache(config, &mut errors);
+
     // Validate namespaces and services
     trace!("Validating namespaces");
     let ctx = ValidationContext::from_config(config);
@@ -661,6 +665,138 @@ fn validate_inference_keys(config: &Config, errors: &mut Vec<String>) {
             );
         }
     }
+}
+
+/// Check the `response-cache` of every inference route, in every scope, and
+/// the top-level `inference-cache` (#941).
+///
+/// - `response-cache` is only taken on a route with `service-type
+///   "inference"`, with a non-zero `ttl-seconds` and `max-entry-bytes` no
+///   larger than the store's `max-size-bytes`.
+/// - A route with a `response-cache` whose filters send request bodies to
+///   agents is refused unless every such agent has `request-body-mode
+///   "inspect-first"`. In the other modes the body reaches the agents only
+///   as it is forwarded upstream, which a cache hit never is: the hit would
+///   skip them. With `inspect-first` they decide on the whole body before the
+///   hit is served.
+fn validate_inference_response_cache(config: &Config, errors: &mut Vec<String>) {
+    let store = config.inference_cache.clone().unwrap_or_default();
+    if store.max_size_bytes == 0 {
+        errors
+            .push("inference-cache 'max-size-bytes' is 0: no response could be stored".to_string());
+    }
+    // Whether bodies reach agents at all: `waf { body-inspection {
+    // inspect-request-body #false } }` turns it off for every route.
+    let bodies_inspected = config
+        .waf
+        .as_ref()
+        .map(|w| w.body_inspection.inspect_request_body)
+        .unwrap_or(true);
+    for (place, route, filters, agents) in routes_with_their_filters(config) {
+        let Some(cache) = route
+            .inference
+            .as_ref()
+            .and_then(|i| i.response_cache.as_ref())
+        else {
+            continue;
+        };
+        if route.service_type != ServiceType::Inference {
+            errors.push(format!(
+                "{place} has an inference 'response-cache' but is not an inference route: set \
+                 service-type \"inference\""
+            ));
+            continue;
+        }
+        for e in cache.validate() {
+            errors.push(format!("{place}: {e}"));
+        }
+        if store.max_size_bytes > 0 && cache.max_entry_bytes > store.max_size_bytes {
+            errors.push(format!(
+                "{place}: inference response-cache 'max-entry-bytes' ({}) is larger than \
+                 inference-cache 'max-size-bytes' ({}): a response that size could not be \
+                 stored",
+                cache.max_entry_bytes, store.max_size_bytes
+            ));
+        }
+        if !bodies_inspected {
+            continue;
+        }
+        for filter_id in &route.filters {
+            let Some(crate::Filter::Agent(agent_filter)) = filters
+                .iter()
+                .find_map(|f| f.get(filter_id))
+                .map(|f| &f.filter)
+            else {
+                continue;
+            };
+            if !agent_filter.sends_request_body() {
+                continue;
+            }
+            let Some(agent) = agents
+                .iter()
+                .flat_map(|a| a.iter())
+                .find(|a| a.id == agent_filter.agent)
+            else {
+                continue;
+            };
+            if agent.events.contains(&crate::AgentEvent::RequestBody)
+                && agent.request_body_mode != crate::BodyStreamingMode::InspectFirst
+            {
+                errors.push(format!(
+                    "{place} has an inference 'response-cache' and its filter '{filter_id}' sends \
+                     request bodies to agent '{}', whose request-body-mode is not \
+                     \"inspect-first\": a cache hit is answered before any body is forwarded, so \
+                     the agent would not see it. Set request-body-mode \"inspect-first\" on the \
+                     agent, or 'inspect-body #false' on the filter",
+                    agent.id
+                ));
+            }
+        }
+    }
+}
+
+/// Every route of the configuration, in every scope, with how to name it in
+/// a message, and the filters and agents its filter ids may name: those of
+/// its service, its namespace and the top level, innermost first.
+#[allow(clippy::type_complexity)]
+fn routes_with_their_filters(
+    config: &Config,
+) -> Vec<(
+    String,
+    &RouteConfig,
+    Vec<&HashMap<String, crate::FilterConfig>>,
+    Vec<&Vec<crate::AgentConfig>>,
+)> {
+    let mut routes = Vec::new();
+    for r in &config.routes {
+        routes.push((
+            format!("Route '{}'", r.id),
+            r,
+            vec![&config.filters],
+            vec![&config.agents],
+        ));
+    }
+    for ns in &config.namespaces {
+        for r in &ns.routes {
+            routes.push((
+                format!("Route '{}' in namespace '{}'", r.id, ns.id),
+                r,
+                vec![&ns.filters, &config.filters],
+                vec![&ns.agents, &config.agents],
+            ));
+        }
+        for svc in &ns.services {
+            for r in &svc.routes {
+                routes.push((
+                    format!("Route '{}' in service '{}:{}'", r.id, ns.id, svc.id),
+                    r,
+                    vec![&svc.filters, &ns.filters, &config.filters],
+                    vec![&svc.agents, &ns.agents, &config.agents],
+                ));
+            }
+        }
+    }
+    routes
 }
 
 /// Check the `authorization` block, the `grant` entries and the
@@ -1130,6 +1266,11 @@ fn validate_filters(config: &Config, agent_ids: &HashSet<&str>, errors: &mut Vec
         }
         if let Filter::Geo(geo) = &filter_config.filter {
             if let Err(e) = geo.validate() {
+                errors.push(format!("Filter '{}': {}", filter_id, e));
+            }
+        }
+        if let Filter::Redirect(redirect) = &filter_config.filter {
+            if let Err(e) = redirect.validate() {
                 errors.push(format!("Filter '{}': {}", filter_id, e));
             }
         }

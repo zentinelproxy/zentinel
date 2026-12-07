@@ -16,6 +16,7 @@ Complete reference for all Zentinel configuration options.
 - [Observability](#observability)
 - [Limits](#limits)
 - [Cache](#cache)
+  - [Inference response cache](#inferencecacheconfig)
 - [Accepted but not applied](#accepted-but-not-applied)
 
 ---
@@ -388,6 +389,7 @@ Responses to requests with `Authorization` (unless `Cache-Control` has `public`,
 | `guardrails` | `GuardrailsConfig` | - | Semantic guardrails |
 | `keys` | `[InferenceKey]` | - | Virtual keys: the keys clients present instead of a provider key, each mapped to a tenant and a provider credential. Only on a route with `service-type "inference"` |
 | `unknown-key` | `string` | `"reject"` | A request without one of the `keys` (none presented, or one not listed): `reject` answers `401`; `pass` forwards it as if the route had no keys, with the client's own credential (for migrations only). Only with `keys` |
+| `response-cache` | `InferenceResponseCacheConfig` | - | Exact-match response caching: an identical request is answered from memory, without the provider. Off unless written. Only on a route with `service-type "inference"` |
 
 On a route with a `rate-limit`, a `budget` or `cost-attribution` (and
 `service-type "inference"`), and on a route with `model-routing` when no
@@ -475,6 +477,32 @@ rejects a reload.
 | `bearer-env` | `string` | - | The environment variable holding the provider token |
 | `bearer-file` | `string` | - | The file holding the provider token (surrounding whitespace is ignored) |
 | `header` | `string` | provider's | The header the token is sent in. By default `Authorization: Bearer <token>` for `openai` and `generic`, `x-api-key: <token>` for `anthropic`. Another header (`api-key` for Azure OpenAI) gets the token as it is; `Authorization` gets `Bearer <token>` |
+
+### InferenceResponseCacheConfig
+
+The `response-cache` block of an inference block (#941). See
+[Response caching](../../proxy/docs/inference.md#response-caching).
+
+```kdl
+response-cache {
+    ttl-seconds 600          // default 300
+    max-entry-bytes 1048576  // default 1 MiB
+    cache-sampled #false     // default
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `ttl-seconds` | `u64` | `300` | How long a stored response is served. `0`, or more than `2592000` (30 days), is an error |
+| `max-entry-bytes` | `usize` | `1048576` | The largest response body stored; a larger one is passed on and not stored. `0`, or more than the top-level `inference-cache { max-size-bytes }`, is an error |
+| `cache-sampled` | `bool` | `false` | Also cache requests that sample: `temperature` above `0`, or unset (the providers' default is above `0`) |
+
+`response-cache` written without a block turns caching on with the defaults.
+A route with a `response-cache` whose `filters` send request bodies to agents
+is refused at load unless each of those agents has `request-body-mode
+"inspect-first"`: a hit is answered before any body is forwarded, so an agent
+in another mode would not see it. On such a route the prompt and PII
+guardrails run before the token rate limit and budget, not after.
 
 ### GuardrailsConfig
 
@@ -1457,6 +1485,20 @@ Reusable filter definitions.
 | `status-code` | `u16` | `403` | Block status code (100 to 599) |
 | `cache-ttl-secs` | `u64` | `3600` | Lookup cache TTL |
 
+#### redirect
+
+Answers the request with an HTTP redirect (Gateway API's `RequestRedirect`); a route with this filter needs no upstream. What is not set is taken from the request and the listener that accepted it, and the request's query string is not part of the `Location`.
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `status-code` | `u16` | `302` | Redirect status (100 to 599) |
+| `scheme` | `string` | - | `http` or `https`; any other string is written as given and has no well-known port. Unset: the scheme the client used, `https` when its connection to the listener is TLS, else `http`; from a peer in the listener's `trusted-proxies` (a load balancer that ends TLS), the first (leftmost) element of the `X-Forwarded-Proto` it sent, so the peer should overwrite that header rather than append to one a client sent. `X-Forwarded-Proto` from any other peer and an HTTP/2 `:scheme` are not used |
+| `hostname` | `string` | - | Unset: the host of the request's authority (HTTP/2 `:authority`, else the `Host` header), without its port; an IPv6 literal keeps its brackets. `localhost` when the request has no authority, and also when it does not parse (a `Host` with a space, a `/`, two `:` or an empty host, or a port that is not 1 to 65535 in up to 5 digits) |
+| `port` | `u16` | - | Unset: the well-known port of `scheme` when that is set (a scheme with none, such as `ws`, is treated as unset), else the port of the listener that accepted the connection, or with `authority-port` the port in the request's authority. Left out of the `Location` when it is the well-known port of its scheme (80 for `http`, 443 for `https`). For a request from a peer in the listener's `trusted-proxies` (a load balancer) the listener's port is not the one the client used, whether or not the peer changes the scheme, so there is no port unless `port` or `authority-port` gives one |
+| `authority-port` | `bool` | `false` | Take the port from the request's authority (`Host`, or HTTP/2 `:authority`; none means the scheme's default) instead of the listener's. Use it when the proxy listens on another port than the one clients use (NAT, a published container port, a Gateway listener mapped to a container port). The port is then a value the client wrote, so a shared cache whose key leaves out the `Host` port can store one client's redirect and serve it to others. It is an error with `port`, or with a `scheme` of `http` or `https`, which decide the port. The Gateway API controller sets it for a `RequestRedirect` with neither `scheme` nor `port`, since its Gateway listeners are bound to the proxy's own ports (8080 and 8443 by default) |
+| `replace-full-path` | `string` | - | The `Location` path. Wins over `replace-prefix-match` when both are set |
+| `replace-prefix-match` | `string` | - | Replaces the route's matched `path-prefix` and keeps the rest of the path. Neither set: the request path |
+
 #### agent
 
 | Property | Type | Default | Description |
@@ -1891,6 +1933,11 @@ written stays on.
 | `connection-reused` | `connection_reused` |
 | `rate-limit-hit` | `rate_limit_hit` |
 | `geo-country` | `geo_country` |
+
+On a route with an inference `response-cache`, every entry also has `cache`
+(`hit`, `miss` or `bypass`), in the `json` format as a field and in the
+`combined` format as ` cache=<value>` at the end of the line. It is not
+affected by `fields`.
 | `user-agent` | `user_agent` |
 | `referer` | `referer` |
 | `client-ip` | `client_ip` |
@@ -1971,6 +2018,23 @@ HTTP response caching configuration.
 | `disk-path` | `string` | - | Disk cache path |
 | `disk-shards` | `u32` | `16` | Number of disk shards |
 | `disk-max-size` | `usize` | - | Disk tier max size (hybrid only) |
+
+### InferenceCacheConfig
+
+The top-level `inference-cache` block: the one in-memory store the
+`response-cache` of every inference route uses (#941). Separate from the HTTP
+cache above. Without the block, its default applies.
+
+```kdl
+inference-cache { max-size-bytes 67108864; }  // default 64 MiB
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `max-size-bytes` | `usize` | `67108864` | The most bytes the stored responses take together (each counted as its body, its two headers and 128 bytes). The least recently used are evicted to make room. `0` is an error |
+
+A reload empties the store and applies a new `max-size-bytes`; no restart is
+needed.
 
 ---
 

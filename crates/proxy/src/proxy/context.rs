@@ -356,6 +356,16 @@ pub struct RequestContext {
     // === Client info ===
     /// Client IP address
     pub(crate) client_ip: String,
+    /// The scheme the client used, `http` or `https`, as `X-Forwarded-Proto`
+    /// carries it once `early_request_filter` has cleaned it: the
+    /// connection's own, or what a peer in the listener's `trusted-proxies`
+    /// sent. `None` before that, or when the peer has no IP address.
+    pub(crate) scheme: Option<&'static str>,
+    /// Whether the peer is in the listener's `trusted-proxies`, as
+    /// `early_request_filter` decided it: a load balancer or CDN, so the
+    /// listener's port is not necessarily the one the client used. `false`
+    /// before that, and when the peer has no IP address.
+    pub(crate) trusted_peer: bool,
     /// User-Agent header
     pub(crate) user_agent: Option<String>,
     /// Referer header
@@ -631,6 +641,15 @@ pub struct RequestContext {
     /// `keys`: its tenant and the provider credential sent upstream in place
     /// of the client's (see `check_inference_key`). Never the key itself.
     pub(crate) inference_virtual_key: Option<std::sync::Arc<crate::inference::VirtualKey>>,
+    /// The generation of the inference response cache when the request was
+    /// matched to its route (#941): it is served and stores only entries of
+    /// that generation, so a reload in between serves it nothing stored
+    /// under the old configuration.
+    pub(crate) inference_cache_generation: u64,
+    /// The cache's part in a request on a route with a `response-cache`:
+    /// hit, miss or bypass, the response of a hit, and where a miss's
+    /// response is stored.
+    pub(crate) inference_cache: Option<crate::inference::InferenceCacheRequest>,
     /// Whether inference rate limiting is enabled for this route
     pub(crate) inference_rate_limit_enabled: bool,
     /// Estimated tokens for this request (used for rate limiting)
@@ -824,6 +843,8 @@ impl RequestContext {
             path: String::new(),
             query: None,
             client_ip: String::new(),
+            scheme: None,
+            trusted_peer: false,
             user_agent: None,
             referer: None,
             host: None,
@@ -895,6 +916,8 @@ impl RequestContext {
             otel_span: None,
             trace_context: None,
             inference_virtual_key: None,
+            inference_cache_generation: 0,
+            inference_cache: None,
             inference_rate_limit_enabled: false,
             inference_estimated_tokens: 0,
             inference_rate_limit_key: None,

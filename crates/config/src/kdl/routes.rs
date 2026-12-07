@@ -1999,7 +1999,12 @@ pub(crate) const RECOGNIZED_INFERENCE_KEYS: &[&str] = &[
     "guardrails",
     "keys",
     "unknown-key",
+    "response-cache",
 ];
+
+/// Every child node `parse_inference_response_cache` reads.
+pub(crate) const RECOGNIZED_INFERENCE_RESPONSE_CACHE_KEYS: &[&str] =
+    &["ttl-seconds", "max-entry-bytes", "cache-sampled"];
 
 /// Every child node `parse_token_rate_limit` reads.
 pub(crate) const RECOGNIZED_TOKEN_RATE_LIMIT_KEYS: &[&str] = &[
@@ -2522,6 +2527,15 @@ fn parse_inference_config(node: &kdl::KdlNode) -> Result<InferenceConfig> {
         }
     };
 
+    // Exact-match response caching
+    let response_cache = match node.children() {
+        Some(children) => match get_unique(children, "response-cache")? {
+            Some(cache_node) => Some(parse_inference_response_cache(cache_node)?),
+            None => None,
+        },
+        None => None,
+    };
+
     Ok(InferenceConfig {
         provider,
         model_header,
@@ -2533,7 +2547,51 @@ fn parse_inference_config(node: &kdl::KdlNode) -> Result<InferenceConfig> {
         guardrails,
         keys,
         unknown_key,
+        response_cache,
     })
+}
+
+/// Parse the `response-cache` block of an inference block (#941).
+///
+/// ```kdl
+/// response-cache {
+///     ttl-seconds 600          // default 300
+///     max-entry-bytes 1048576  // default 1 MiB
+///     cache-sampled #false     // default
+/// }
+/// ```
+///
+/// Every setting is optional; `response-cache` alone turns caching on with
+/// the defaults. The values are checked by
+/// [`InferenceResponseCacheConfig::validate`] when the configuration is
+/// validated, as for JSON and TOML.
+fn parse_inference_response_cache(node: &kdl::KdlNode) -> Result<InferenceResponseCacheConfig> {
+    if node.entries().iter().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "inference response-cache takes a block of settings, not values on the same line: \
+             response-cache {{ ttl-seconds 600 }}"
+        ));
+    }
+    for child in node.children().into_iter().flat_map(|c| c.nodes()) {
+        let setting = child.name().value();
+        if !RECOGNIZED_INFERENCE_RESPONSE_CACHE_KEYS.contains(&setting) {
+            return Err(anyhow::anyhow!(
+                "Unknown setting '{setting}' in inference response-cache. Valid settings: {}",
+                RECOGNIZED_INFERENCE_RESPONSE_CACHE_KEYS.join(", ")
+            ));
+        }
+    }
+    let mut config = InferenceResponseCacheConfig::default();
+    if let Some(ttl) = get_u64_entry(node, "ttl-seconds")? {
+        config.ttl_seconds = ttl;
+    }
+    if let Some(max) = get_usize_entry(node, "max-entry-bytes")? {
+        config.max_entry_bytes = max;
+    }
+    if let Some(sampled) = get_bool_entry(node, "cache-sampled")? {
+        config.cache_sampled = sampled;
+    }
+    Ok(config)
 }
 
 /// Settings a `keys { key "<name>" { } }` entry takes.
@@ -5793,6 +5851,306 @@ mod tests {
             assert!(
                 Config::from_json(&bad.to_string()).is_err(),
                 "an unknown credential field is refused"
+            );
+        }
+    }
+
+    /// Exact-match response caching of an inference route (#941): the
+    /// route's `response-cache` and the top-level `inference-cache`, read
+    /// from KDL, JSON and TOML, and checked when validated.
+    mod inference_response_cache {
+        use crate::{Config, InferenceCacheConfig, InferenceResponseCacheConfig};
+
+        fn config_with(route_extra: &str, inference: &str, top: &str) -> anyhow::Result<Config> {
+            Config::from_kdl(&format!(
+                r#"
+                system {{ worker-threads 2 }}
+                listeners {{
+                    listener "http" {{
+                        address "127.0.0.1:8080"
+                        protocol "http"
+                    }}
+                }}
+                upstreams {{
+                    upstream "backend" {{ target "127.0.0.1:9000" }}
+                }}
+                agents {{
+                    agent "buffered" type="custom" {{
+                        unix-socket "/tmp/buffered.sock"
+                        events "request_headers" "request_body"
+                    }}
+                    agent "first" type="custom" {{
+                        unix-socket "/tmp/first.sock"
+                        events "request_headers" "request_body"
+                        request-body-mode "inspect-first"
+                    }}
+                    agent "headers" type="custom" {{
+                        unix-socket "/tmp/headers.sock"
+                        events "request_headers"
+                    }}
+                }}
+                filters {{
+                    filter "buffered" {{ type "agent"; agent "buffered"; }}
+                    filter "buffered-no-body" {{
+                        type "agent"
+                        agent "buffered"
+                        inspect-body #false
+                    }}
+                    filter "first" {{ type "agent"; agent "first"; }}
+                    filter "headers" {{ type "agent"; agent "headers"; }}
+                }}
+                routes {{
+                    route "chat" {{
+                        matches {{ path-prefix "/chat" }}
+                        upstream "backend"
+                        {route_extra}
+                        inference {{
+                            provider "openai"
+                            {inference}
+                        }}
+                    }}
+                }}
+                {top}
+                "#
+            ))
+        }
+
+        fn validation_error(route_extra: &str, inference: &str, top: &str) -> String {
+            config_with(route_extra, inference, top)
+                .expect("parses")
+                .validate()
+                .expect_err("is refused")
+                .to_string()
+        }
+
+        const INFERENCE: &str = r#"service-type "inference""#;
+
+        #[test]
+        fn the_block_is_read_with_its_settings_and_defaults() {
+            let config = config_with(
+                INFERENCE,
+                "response-cache {
+                    ttl-seconds 600
+                    max-entry-bytes 2048
+                    cache-sampled #true
+                }",
+                "inference-cache { max-size-bytes 1000000 }",
+            )
+            .unwrap();
+            config.validate().expect("valid");
+            assert_eq!(
+                config.routes[0].inference.as_ref().unwrap().response_cache,
+                Some(InferenceResponseCacheConfig {
+                    ttl_seconds: 600,
+                    max_entry_bytes: 2048,
+                    cache_sampled: true,
+                })
+            );
+            assert_eq!(
+                config.inference_cache,
+                Some(InferenceCacheConfig {
+                    max_size_bytes: 1_000_000
+                })
+            );
+
+            let defaults = config_with(INFERENCE, "response-cache", "").unwrap();
+            defaults.validate().expect("valid");
+            assert_eq!(
+                defaults.routes[0]
+                    .inference
+                    .as_ref()
+                    .unwrap()
+                    .response_cache,
+                Some(InferenceResponseCacheConfig {
+                    ttl_seconds: 300,
+                    max_entry_bytes: 1024 * 1024,
+                    cache_sampled: false,
+                })
+            );
+            assert_eq!(defaults.inference_cache, None);
+            assert_eq!(
+                InferenceCacheConfig::default().max_size_bytes,
+                64 * 1024 * 1024
+            );
+
+            let off = config_with(INFERENCE, "", "").unwrap();
+            assert_eq!(
+                off.routes[0].inference.as_ref().unwrap().response_cache,
+                None
+            );
+        }
+
+        #[test]
+        fn unknown_settings_are_errors() {
+            let error = format!(
+                "{:#}",
+                config_with(INFERENCE, "response-cache { ttl 60 }", "").unwrap_err()
+            );
+            assert!(
+                error.contains("Unknown setting 'ttl' in inference response-cache"),
+                "{error}"
+            );
+            let error = format!(
+                "{:#}",
+                config_with(INFERENCE, "", "inference-cache { max-size 10 }").unwrap_err()
+            );
+            assert!(
+                error.contains("Unknown setting 'max-size' in inference-cache"),
+                "{error}"
+            );
+            let error = format!(
+                "{:#}",
+                config_with(INFERENCE, "response-cache 60", "").unwrap_err()
+            );
+            assert!(error.contains("takes a block of settings"), "{error}");
+        }
+
+        #[test]
+        fn values_that_cache_nothing_are_errors() {
+            let error = validation_error(INFERENCE, "response-cache { ttl-seconds 0 }", "");
+            assert!(error.contains("'ttl-seconds' is 0"), "{error}");
+            let error = validation_error(INFERENCE, "response-cache { ttl-seconds 2592001 }", "");
+            assert!(error.contains("at most 2592000 (30 days)"), "{error}");
+            config_with(INFERENCE, "response-cache { ttl-seconds 2592000 }", "")
+                .unwrap()
+                .validate()
+                .expect("30 days is allowed");
+            let error = validation_error(INFERENCE, "response-cache { max-entry-bytes 0 }", "");
+            assert!(error.contains("'max-entry-bytes' is 0"), "{error}");
+            let error = validation_error(
+                INFERENCE,
+                "response-cache",
+                "inference-cache { max-size-bytes 0 }",
+            );
+            assert!(error.contains("'max-size-bytes' is 0"), "{error}");
+            let error = validation_error(
+                INFERENCE,
+                "response-cache",
+                "inference-cache { max-size-bytes 1000 }",
+            );
+            assert!(
+                error.contains("'max-entry-bytes' (1048576) is larger than inference-cache"),
+                "{error}"
+            );
+        }
+
+        /// A KDL route with an `inference` block is an inference route; a
+        /// JSON one can say otherwise.
+        #[test]
+        fn only_an_inference_route_takes_a_response_cache() {
+            let config = config_with(INFERENCE, "response-cache", "").unwrap();
+            let mut value = serde_json::to_value(&config).unwrap();
+            value["routes"][0]["service_type"] = "web".into();
+            let error = Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a response cache on a web route is refused")
+                .to_string();
+            assert!(
+                error.contains("has an inference 'response-cache' but is not an inference route"),
+                "{error}"
+            );
+        }
+
+        /// A hit is answered before any body is forwarded, so an agent that
+        /// sees bodies only as they are forwarded would be skipped.
+        #[test]
+        fn body_agents_must_inspect_first() {
+            let error = validation_error(
+                &format!(
+                    r#"{INFERENCE}
+                filters "headers" "buffered""#
+                ),
+                "response-cache",
+                "",
+            );
+            assert!(
+                error.contains(
+                    "its filter 'buffered' sends request bodies to agent 'buffered', whose \
+                     request-body-mode is not \"inspect-first\""
+                ),
+                "{error}"
+            );
+            for filters in [
+                r#"filters "first""#,
+                r#"filters "headers""#,
+                r#"filters "buffered-no-body""#,
+            ] {
+                config_with(&format!("{INFERENCE}\n{filters}"), "response-cache", "")
+                    .unwrap()
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{filters}: {e}"));
+            }
+            // Without a response-cache a buffered body agent is fine.
+            config_with(&format!("{INFERENCE}\nfilters \"buffered\""), "", "")
+                .unwrap()
+                .validate()
+                .unwrap();
+            // Nor does it matter when no request body goes to any agent.
+            config_with(
+                &format!("{INFERENCE}\nfilters \"buffered\""),
+                "response-cache",
+                r#"waf { mode "off"; body-inspection { inspect-request-body #false; }; }"#,
+            )
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+
+        /// JSON and TOML read the same blocks, and get the same checks.
+        #[test]
+        fn json_and_toml_read_the_cache_and_are_validated() {
+            let config = config_with(
+                INFERENCE,
+                "response-cache { ttl-seconds 60; cache-sampled #true; }",
+                "inference-cache { max-size-bytes 4194304 }",
+            )
+            .unwrap();
+            let value = serde_json::to_value(&config).unwrap();
+            let cache = &value["routes"][0]["inference"]["response_cache"];
+            assert_eq!(cache["ttl_seconds"], 60);
+            assert_eq!(cache["max_entry_bytes"], 1024 * 1024);
+            assert_eq!(cache["cache_sampled"], true);
+            assert_eq!(value["inference_cache"]["max_size_bytes"], 4194304);
+
+            let from_json = Config::from_json(&value.to_string()).expect("json loads");
+            from_json.validate().expect("json is valid");
+            assert_eq!(
+                from_json.routes[0]
+                    .inference
+                    .as_ref()
+                    .unwrap()
+                    .response_cache,
+                config.routes[0].inference.as_ref().unwrap().response_cache
+            );
+            assert_eq!(from_json.inference_cache, config.inference_cache);
+
+            let toml = toml::to_string(&config).expect("serializes to toml");
+            let from_toml = Config::from_toml(&toml).expect("toml loads");
+            from_toml.validate().expect("toml is valid");
+            assert_eq!(
+                from_toml.routes[0]
+                    .inference
+                    .as_ref()
+                    .unwrap()
+                    .response_cache,
+                config.routes[0].inference.as_ref().unwrap().response_cache
+            );
+
+            let mut bad = value.clone();
+            bad["routes"][0]["inference"]["response_cache"]["ttl_seconds"] = 0.into();
+            let error = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a zero ttl is refused")
+                .to_string();
+            assert!(error.contains("'ttl-seconds' is 0"), "{error}");
+
+            let mut bad = value;
+            bad["routes"][0]["inference"]["response_cache"]["ttl"] = 1.into();
+            assert!(
+                Config::from_json(&bad.to_string()).is_err(),
+                "an unknown field is refused"
             );
         }
     }

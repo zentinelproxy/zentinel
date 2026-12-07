@@ -258,6 +258,12 @@ const CLOSED_BLOCKS: &[ClosedBlock] = &[
         ],
     },
     ClosedBlock {
+        // The store of the inference routes' `response-cache` (#941).
+        name: "inference-cache",
+        nesting: Nesting::Root,
+        keys: crate::kdl::RECOGNIZED_INFERENCE_CACHE_KEYS,
+    },
+    ClosedBlock {
         // Per-route cache policy. `backend`, `disk-path` and the other storage
         // settings belong in the top-level block and do nothing here -- #90.
         name: "cache",
@@ -1383,6 +1389,15 @@ mod tests {
             }
         "#;
         assert!(warnings_about_keys_for(kdl).is_empty());
+    }
+
+    /// The top-level `inference-cache` block takes one setting (#941).
+    #[test]
+    fn the_inference_cache_block_is_checked() {
+        assert!(warnings_about_keys_for("inference-cache { max-size-bytes 1024 }").is_empty());
+        let warnings = warnings_about_keys_for("inference-cache { max-size 1024 }");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("max-size"), "{warnings:?}");
     }
 
     /// The bug this check exists for: a name one hyphen away from the real one.
@@ -3267,9 +3282,17 @@ mod tests {
                     r#"inference { routing { strategy "least_latency" } }"#,
                     "routing",
                 ),
+                (
+                    r#"inference { response-cache { ttl-seconds 60; ttl 60 } }"#,
+                    "ttl",
+                ),
             ] {
                 assert_one_for(&route(body), setting, "route 'api'");
             }
+            assert!(unapplied(&route(
+                r#"inference { response-cache { ttl-seconds 60; max-entry-bytes 10; cache-sampled #true } }"#
+            ))
+            .is_empty());
             assert!(unapplied(&route(
                 r#"inference { rate-limit { tokens-per-minute 1; estimation-method "words"; key "header:X-API-Key"; missing-key "reject" }
                    budget { limit 1; period "daily"; alert-thresholds 0.5; key "client-ip"; missing-key "client-ip" }

@@ -128,6 +128,18 @@ for details.
   upstream as plain `GET`s, so a response over the limit is now fetched in
   full from the upstream for each of them (the client still gets its `206` or
   `304`), where it used to be stored once.
+- **A `redirect` filter with no `scheme` and no `port` now writes the port the
+  listener accepted the connection on** (#951), where it wrote none: a
+  redirect from a plain listener on 8080 goes to `http://host:8080/...`, which
+  is right when clients connect to 8080. If they reach Zentinel on another
+  port, as behind a container's published port or a Service that maps 80 to
+  8080, set `authority-port #true` on the filter to take the port from the
+  request's `Host`, or set `port`. The Gateway API controller sets
+  `authority-port` for a `RequestRedirect` with neither `scheme` nor `port`.
+  A request from a peer in `trusted-proxies` (a load balancer) gets no port,
+  since the listener's port is not the one its client used; set one of these
+  to write a port. A cache in front that ignores the `Host` port should not
+  cache a redirect built with `authority-port`.
 - **A cache purge now applies for the life of the process.** It used to be
   dropped after 60 seconds, and only an entry requested within that time was
   affected. Now every entry created before the purge is fetched again when it
@@ -154,6 +166,31 @@ for details.
   is new. A purge URL or glob over 4 KiB is refused with 414, and a glob that
   compiles to more than 256 KiB with 400.
 
+### Added
+- **Exact-match response caching on inference routes** (#941). `inference {
+  response-cache { ttl-seconds 600 } }` answers a request identical to an
+  earlier one from memory, without the provider, with `x-zentinel-cache: hit`
+  (`miss` or `bypass` otherwise, and `cache` in the access log). Off unless
+  written. The key is the SHA-256 of the route, provider, path, requested
+  model, tenant (the virtual key's name; without one, the client address and a
+  hash of the credential the client presented), the provider's
+  response-affecting headers (`anthropic-version`, `anthropic-beta`,
+  `openai-organization`, `openai-project`) and the body with JSON keys sorted
+  and whitespace removed; tenants never share an entry, and a request without a
+  virtual key or a credential is not cached.
+  Only non-streamed `POST`s with `temperature` set to `0` are cached
+  (`cache-sampled #true` also caches sampling requests), and only `200` JSON
+  responses up to `max-entry-bytes` (default 1 MiB) are stored, as the client
+  received them, with only `content-type` and `content-encoding` (a fallback's
+  response is not stored). A hit is
+  counted against neither the token rate limit, the budget nor cost
+  attribution. All routes share one store, bounded by the new top-level
+  `inference-cache { max-size-bytes }` (default 64 MiB) with least-recently-used
+  eviction, and emptied by every reload. Metrics:
+  `zentinel_inference_cache_{hits,misses,stores,not_stored,evictions}_total`
+  and `zentinel_inference_cache_bytes`. See the inference docs, "Response
+  caching".
+
 ### Fixed
 - **A route's `cache { max-size-bytes }` is applied.** A response whose
   `Content-Length` is larger than the limit is sent to the client and not
@@ -175,6 +212,11 @@ for details.
   invalidate. (#956)
 
 ### Changed
+- **On an inference route with a `response-cache`, the prompt and PII
+  guardrails run before the token rate limit and budget** (#941), so that a
+  cache hit never skips a guardrail; routes without one keep their order. Such
+  a route whose filters send request bodies to agents is refused at load
+  unless those agents use `request-body-mode "inspect-first"`.
 - **An incoming trace ID is used only if it is 1 to 128 bytes of ASCII
   letters, digits and `-._:+/=@`** (#947). The `X-Trace-Id`,
   `X-Correlation-Id` or `X-Request-Id` a client sends became the request's
@@ -187,6 +229,25 @@ for details.
   raw digest (add `t:hexEncode` to compare with hex), and
   `SecRuleUpdateTargetByTag`/`SecRuleUpdateTargetByMsg` now take effect. See
   the agent's "Upgrading to 0.8.0" notes.
+- **A `redirect` filter builds its `Location` from the request** (#951). A
+  request that came in over TLS gets `https` (every HTTP/1.1 request got
+  `http`), and behind a load balancer in `trusted-proxies` that ends TLS its
+  `X-Forwarded-Proto` decides; one that speaks h2c and is not listed gets
+  `http` where its `:scheme` used to give `https`, so list it or set `scheme`.
+  The host is the HTTP/2 `:authority`, else `Host`: an HTTP/2 request is no
+  longer sent to `localhost`, an IPv6 literal is kept, and an authority that
+  does not parse gives `localhost` (a `Host` was copied as written). The port
+  is the listener's (none for a trusted proxy's request, see the upgrade
+  notes), and a `scheme` on the filter gives that scheme's well-known port, as
+  Gateway API says. The query string is still not carried over.
+
+### Removed
+
+- `deploy/blue-green.sh`. Its error-rate checks always read 0 on the published
+  image and its rollback could switch traffic to the failed deployment (#954).
+  For Kubernetes, roll out with the Helm chart (`deploy/helm`) or Gateway API
+  traffic splitting; for hosts, switch upstreams and hot-reload as in
+  `config/examples/load-balancer.kdl`.
 
 ## [26.12_6] - 2026-12-05
 
