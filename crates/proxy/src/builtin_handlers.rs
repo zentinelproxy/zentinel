@@ -589,7 +589,8 @@ fn cache_purge_handler(
             if registered == 0 {
                 // Only a glob can be refused here: the URL is not too long.
                 warn!(
-                    pattern = %request.pattern,
+                    pattern_bytes = request.pattern.len(),
+                    limit = MAX_GLOB_REGEX_BYTES,
                     request_id = %request_id,
                     "Cache purge refused: the glob cannot be compiled within the limit"
                 );

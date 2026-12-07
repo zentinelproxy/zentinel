@@ -1068,11 +1068,12 @@ impl CacheManager {
         {
             Ok(regex) => regex,
             Err(e) => {
-                warn!(
+                // The purge handler logs the refusal as a warning.
+                debug!(
                     pattern_bytes = pattern.len(),
                     limit = MAX_GLOB_REGEX_BYTES,
                     error = %e,
-                    "Cache purge refused: the glob cannot be compiled within the limit"
+                    "Cache purge glob cannot be compiled within the limit"
                 );
                 return 0;
             }
