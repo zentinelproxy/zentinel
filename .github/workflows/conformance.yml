@@ -105,6 +105,17 @@ jobs:
           cluster_name: ${{ env.CLUSTER_NAME }}
           config: /tmp/kind-config.yaml
 
+      # The conformance suite runs on the runner, outside the cluster, and
+      # sends its requests to the address in the Gateway's status. Without a
+      # load balancer that address is the Service's ClusterIP, which the
+      # runner cannot reach, so every request times out. cloud-provider-kind
+      # gives LoadBalancer Services an address on the kind network, reachable
+      # from the runner, and the controller reports that address instead.
+      - name: Start cloud-provider-kind
+        run: |
+          go install sigs.k8s.io/cloud-provider-kind@v0.6.0
+          nohup sudo "$(go env GOPATH)/bin/cloud-provider-kind" > /tmp/cloud-provider-kind.log 2>&1 &
+
       - name: Load images into kind
         run: |
           kind load docker-image $GATEWAY_IMAGE --name $CLUSTER_NAME
@@ -177,6 +188,20 @@ jobs:
           echo "GatewayClass status:"
           kubectl get gatewayclass zentinel -o yaml
 
+          echo "=== Waiting for the proxy Service's load balancer address ==="
+          for i in $(seq 1 60); do
+            ip=$(kubectl get svc zentinel-gateway-proxy -n zentinel-system \
+              -o jsonpath='{.status.loadBalancer.ingress[*].ip}')
+            [ -n "$ip" ] && break
+            sleep 5
+          done
+          kubectl get svc -n zentinel-system -o wide
+          if [ -z "$ip" ]; then
+            echo "::error::No load balancer address after 300s"
+            cat /tmp/cloud-provider-kind.log
+            exit 1
+          fi
+
       - name: Run conformance tests
         working-directory: conformance
         run: |
@@ -208,6 +233,9 @@ jobs:
           # never reached the corresponding state. Do not exit on error so
           # we collect every signal we can.
           set +e
+
+          echo "=== cloud-provider-kind ==="
+          tail -100 /tmp/cloud-provider-kind.log
 
           echo "=== Pod state ==="
           kubectl get pods -n zentinel-system -o wide

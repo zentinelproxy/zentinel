@@ -116,6 +116,12 @@ for details.
 ## [Unreleased]
 
 ### Fixed
+- **Gateway API: an HTTPS listener without a usable certificate no longer
+  takes down every route.** The controller wrote it as an `https` listener
+  with no `tls` block, which the proxy refuses, and since the proxy loads its
+  configuration as a whole, it kept serving the previous one (at startup,
+  nothing). Such a listener is now left out and reported with
+  `ResolvedRefs: False`, as before.
 - **A response the cache refused for its size is remembered** (#953). Since
   26.12_7, each `HEAD`, `Range` or conditional request for a response over a
   route's `max-size-bytes` fetched the whole body from the upstream. Now the
