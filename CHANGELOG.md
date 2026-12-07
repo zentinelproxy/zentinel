@@ -114,6 +114,21 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **ZentinelSec 0.9.0 refuses a `SecUnicodeMapFile` it cannot load.** It was
+  skipped before. A copy of `modsecurity.conf-recommended` names
+  `unicode.mapping` beside it; if that file is missing, remove the line (the
+  agent now loads the same map itself). See the agent's "Upgrading to 0.9.0"
+  notes.
+
+### Changed
+- **The bundle pins ZentinelSec 0.9.0**, built on zentinel-modsec 0.17.0
+  (stock CRS: 5,063 of 5,184 regression cases, up from 5,060). The agent loads
+  ModSecurity's unicode map, so `t:urlDecodeUni` decodes `%u2019` as v3 with
+  its recommended configuration does. `SecRuleUpdateActionById` now takes
+  effect, `^`/`$` in `@rx` match per line, and `@verifyCC`, `@verifySSN` and
+  `@verifyCPF` now match.
+
 ## [26.12_7] - 2026-12-07
 
 **Crate version:** 0.6.74
