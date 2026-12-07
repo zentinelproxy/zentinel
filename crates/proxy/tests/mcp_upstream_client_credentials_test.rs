@@ -828,7 +828,7 @@ observability {{ metrics {{ enabled #false }} }}
     let reloads = |proxy: &ProxyProcess| {
         proxy
             .output()
-            .matches("MCP upstream credentials loaded")
+            .matches("Upstream credentials loaded")
             .count()
     };
     let sighup = |proxy: &mut ProxyProcess| {
