@@ -115,6 +115,14 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **Gateway API: an HTTPS listener without a usable certificate no longer
+  takes down every route.** The controller wrote it as an `https` listener
+  with no `tls` block, which the proxy refuses, and since the proxy loads its
+  configuration as a whole, it kept serving the previous one (at startup,
+  nothing). Such a listener is now left out and reported with
+  `ResolvedRefs: False`, as before.
+
 ## [26.12_8] - 2026-12-07
 
 **Crate version:** 0.6.75

@@ -416,6 +416,22 @@ impl ConfigTranslator {
                 None
             };
 
+            // An HTTPS listener whose certificate cannot be resolved is left
+            // out. The proxy refuses an `https` listener without TLS, and it
+            // loads the whole file or nothing, so one Gateway with a missing
+            // or malformed certificate would otherwise stop every route from
+            // being served. The Gateway reconciler reports the listener with
+            // `ResolvedRefs: False` (`InvalidCertificateRef`).
+            if protocol == ListenerProtocol::Https && tls.is_none() {
+                warn!(
+                    gateway = %gw_name,
+                    namespace = %gw_ns,
+                    listener = %listener.name,
+                    "HTTPS listener has no usable certificate; leaving it out of the proxy configuration"
+                );
+                continue;
+            }
+
             listeners.push(ListenerConfig {
                 service: None,
                 id,
