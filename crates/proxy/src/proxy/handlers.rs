@@ -138,10 +138,11 @@ impl ZentinelProxy {
 
             // Parse cache purge request for PURGE handler
             let cache_purge = if matches!(handler, zentinel_config::BuiltinHandler::CachePurge) {
-                // Extract purge pattern from request path or X-Purge-Pattern header
-                let path = session.req_header().uri.path().to_string();
+                // The purge names the URL of the request: its path and query
+                // as sent, with no route prefix removed.
+                let url = crate::cache::request_url(&session.req_header().uri).to_string();
                 Some(builtin_handlers::CachePurgeRequest {
-                    pattern: path,
+                    pattern: url,
                     wildcard: session
                         .req_header()
                         .headers

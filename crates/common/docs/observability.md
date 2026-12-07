@@ -482,6 +482,9 @@ refusals are `zentinel_blocked_requests_total{reason="rate_limited"}` and
 | `zentinel_shadow_requests_total` | Counter | route, upstream, result | Shadow requests |
 | `zentinel_pii_detected_total` | Counter | route, category | PII detections |
 | `zentinel_cache_not_stored_total` | Counter | route, reason | Responses the response cache did not store: under the shared-cache rules, or for being longer than the route's `max-size-bytes`. `reason` is `authorization`, `set_cookie`, `vary_any`, `vary_invalid` or `too_large` |
+| `zentinel_cache_purges_recorded_total` | Counter | kind | Cache purges recorded. `kind` is `exact` or `wildcard` |
+| `zentinel_cache_purges_dropped_total` | Counter | kind | Cache purges dropped because the limit on purges kept was reached (10,000 exact, 256 wildcard). After a drop, every entry created before the newest dropped purge is fetched again. `kind` is `exact` or `wildcard` |
+| `zentinel_cache_hits_invalidated_total` | Counter | reason | Cache hits treated as misses because of a purge. `reason` is `exact`, `wildcard`, or `dropped_purges` for an entry older than a purge that was dropped at the limit |
 
 ## Structured Logging
 
