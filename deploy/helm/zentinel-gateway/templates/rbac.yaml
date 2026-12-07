@@ -35,6 +35,10 @@ rules:
   - apiGroups: [""]
     resources: ["services", "endpoints"]
     verbs: ["get", "list", "watch"]
+  # EndpointSlices give the pod addresses of headless Services
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
   # Namespaces for cross-namespace reference validation
   - apiGroups: [""]
     resources: ["namespaces"]

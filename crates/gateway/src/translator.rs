@@ -4,8 +4,8 @@
 //! from the cluster and produces a complete `zentinel_config::Config` that
 //! the proxy can hot-reload via `ArcSwap`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
 use gateway_api::experimental::tlsroutes::v1alpha3::{
@@ -49,6 +49,11 @@ pub struct ConfigTranslator {
     reference_grants: Arc<ReferenceGrantIndex>,
     cert_manager: Arc<SecretCertificateManager>,
     config_writer: Option<ConfigWriter>,
+    /// `(namespace, name)` of every headless Service a route has used as a
+    /// backend. Their targets come from EndpointSlices, so a change to one of
+    /// their slices needs a rebuild. Only grows: a Service that stopped being
+    /// a backend costs an unneeded rebuild, never a missed one.
+    headless_services: RwLock<HashSet<(String, String)>>,
 }
 
 impl ConfigTranslator {
@@ -62,7 +67,17 @@ impl ConfigTranslator {
             reference_grants,
             cert_manager,
             config_writer: None,
+            headless_services: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Whether `namespace/name` is a headless Service some route uses as a
+    /// backend, so a change to its EndpointSlices needs a rebuild.
+    pub fn uses_headless_service(&self, namespace: &str, name: &str) -> bool {
+        self.headless_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(namespace.to_string(), name.to_string()))
     }
 
     /// Enable writing translated config to a KDL file for the proxy sidecar.
@@ -832,24 +847,45 @@ impl ConfigTranslator {
             // since there's no ClusterIP for kube-proxy to route through.
             let svc_api: Api<k8s_openapi::api::core::v1::Service> =
                 Api::namespaced(client.clone(), svc_ns);
-            let is_headless = svc_api
-                .get(svc_name)
-                .await
-                .ok()
-                .and_then(|svc| svc.spec)
-                .and_then(|spec| spec.cluster_ip)
+            let svc_spec = svc_api.get(svc_name).await.ok().and_then(|svc| svc.spec);
+            let is_headless = svc_spec
+                .as_ref()
+                .and_then(|spec| spec.cluster_ip.as_deref())
                 .is_some_and(|ip| ip == "None" || ip.is_empty());
 
             if is_headless {
+                self.headless_services
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((svc_ns.to_string(), svc_name.clone()));
+
+                // The Service port the backendRef names; an EndpointSlice
+                // lists the matching target port under the same name.
+                let service_port = svc_spec
+                    .as_ref()
+                    .and_then(|spec| spec.ports.as_ref())
+                    .and_then(|ports| ports.iter().find(|p| p.port == svc_port));
+                let port_name = service_port.and_then(|p| p.name.clone());
+
                 // For headless services, look up EndpointSlices to get pod IPs
                 let ep_api: Api<k8s_openapi::api::discovery::v1::EndpointSlice> =
                     Api::namespaced(client.clone(), svc_ns);
                 let label_selector = format!("kubernetes.io/service-name={svc_name}");
-                let eps = ep_api
+                let eps = match ep_api
                     .list(&ListParams::default().labels(&label_selector))
                     .await
-                    .map(|list| list.items)
-                    .unwrap_or_default();
+                {
+                    Ok(list) => list.items,
+                    Err(e) => {
+                        warn!(
+                            service = %svc_name,
+                            namespace = %svc_ns,
+                            error = %e,
+                            "Cannot list the EndpointSlices of a headless Service; it has no targets"
+                        );
+                        Vec::new()
+                    }
+                };
 
                 for ep_slice in &eps {
                     // Only use IPv4 endpoints
@@ -857,13 +893,11 @@ impl ConfigTranslator {
                         continue;
                     }
 
-                    // Find the target port from the EndpointSlice ports
-                    let target_port = ep_slice
-                        .ports
-                        .as_ref()
-                        .and_then(|ports| ports.first())
-                        .and_then(|p| p.port)
-                        .unwrap_or(svc_port) as u16;
+                    let Some(target_port) =
+                        endpoint_slice_port(ep_slice, port_name.as_deref(), svc_port)
+                    else {
+                        continue;
+                    };
 
                     // `endpoints` is optional since Kubernetes 1.36 (k8s-openapi 0.29).
                     for endpoint in ep_slice.endpoints.iter().flatten() {
@@ -1759,8 +1793,79 @@ fn hostname_match(a: &str, b: &str) -> Option<String> {
     }
 }
 
+/// The target port of an EndpointSlice for the Service port `port_name`
+/// (`svc_port` is its number). The slice lists one port per Service port,
+/// under the same name, or without a name when the Service has a single
+/// unnamed port. `None` when the slice has no such port.
+fn endpoint_slice_port(
+    slice: &k8s_openapi::api::discovery::v1::EndpointSlice,
+    port_name: Option<&str>,
+    svc_port: i32,
+) -> Option<u16> {
+    let ports = slice.ports.as_deref().unwrap_or_default();
+    let port = match port_name {
+        Some(name) => ports.iter().find(|p| p.name.as_deref() == Some(name)),
+        None => ports
+            .iter()
+            .find(|p| p.name.as_deref().unwrap_or_default().is_empty()),
+    };
+    match (port, ports) {
+        (Some(p), _) => p.port.and_then(|n| u16::try_from(n).ok()),
+        // A slice written by hand may leave its only port unnamed.
+        (None, [only]) => only.port.and_then(|n| u16::try_from(n).ok()),
+        // A slice without ports: the Service port.
+        (None, []) => u16::try_from(svc_port).ok(),
+        (None, _) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    fn slice_with_ports(
+        ports: &[(Option<&str>, i32)],
+    ) -> k8s_openapi::api::discovery::v1::EndpointSlice {
+        k8s_openapi::api::discovery::v1::EndpointSlice {
+            address_type: "IPv4".to_string(),
+            ports: Some(
+                ports
+                    .iter()
+                    .map(
+                        |(name, port)| k8s_openapi::api::discovery::v1::EndpointPort {
+                            name: name.map(str::to_string),
+                            port: Some(*port),
+                            ..Default::default()
+                        },
+                    )
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn endpoint_slice_port_matches_the_service_port_by_name() {
+        let slice = slice_with_ports(&[(Some("metrics"), 9090), (Some("http"), 3000)]);
+        assert_eq!(endpoint_slice_port(&slice, Some("http"), 8080), Some(3000));
+        assert_eq!(
+            endpoint_slice_port(&slice, Some("metrics"), 9100),
+            Some(9090)
+        );
+        assert_eq!(endpoint_slice_port(&slice, Some("grpc"), 50051), None);
+    }
+
+    #[test]
+    fn endpoint_slice_port_for_an_unnamed_or_single_port() {
+        let unnamed = slice_with_ports(&[(None, 3000)]);
+        assert_eq!(endpoint_slice_port(&unnamed, None, 8080), Some(3000));
+        // A hand-written slice may leave its only port unnamed.
+        assert_eq!(
+            endpoint_slice_port(&unnamed, Some("http"), 8080),
+            Some(3000)
+        );
+        let empty = slice_with_ports(&[]);
+        assert_eq!(endpoint_slice_port(&empty, Some("http"), 8080), Some(8080));
+    }
     use super::*;
 
     fn translated_ingress(path: &str) -> (Vec<RouteConfig>, HashMap<String, UpstreamConfig>) {
