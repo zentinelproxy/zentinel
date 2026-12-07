@@ -346,7 +346,7 @@ beside `policies`. A `cache` block inside `policies` is not read.
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable caching for this route |
 | `default-ttl-secs` | `u64` | `3600` | Default TTL in seconds, for a response without `max-age` or `s-maxage`. At most 2147483648 (2^31); a larger value is applied as 2147483648, with a warning at startup and at every reload |
-| `max-size-bytes` | `usize` | `10485760` | Largest response the route stores, in bytes (10 MiB by default). A response whose `Content-Length` is larger is sent to the client and not stored. A response without a `Content-Length` when it reaches the cache (a chunked one, or one the route's `compress` filter compresses) is not counted against `max-size-bytes`: it is stored, whatever its length. See [Largest Response a Route Stores](kdl-format.md#largest-response-a-route-stores) |
+| `max-size-bytes` | `usize` | `10485760` | Largest response the route stores, in bytes (10 MiB by default). A response whose `Content-Length` is larger is sent to the client and not stored, and later requests for it skip the cache and go to the upstream as sent. A response without a `Content-Length` when it reaches the cache (a chunked one, or one the route's `compress` filter compresses) is not counted against `max-size-bytes`: it is stored, whatever its length. See [Largest Response a Route Stores](kdl-format.md#largest-response-a-route-stores) |
 | `cacheable-methods` | `[string]` | `["GET", "HEAD"]` | HTTP methods to cache |
 | `cacheable-status-codes` | `[u16]` | `[200, 203, 204, 206, 300, 301]` | Status codes to cache (each 100 to 599) |
 | `stale-while-revalidate-secs` | `u32` | - | Serve stale while refreshing (at most `4294967295`) |

@@ -467,6 +467,7 @@ fn cache_status_member(cache_name: &str, status: &super::context::CacheStatus) -
             "method" => format!("{cache_name}; fwd=bypass; detail=method"),
             "disabled" => format!("{cache_name}; fwd=bypass; detail=disabled"),
             "no-route" => format!("{cache_name}; fwd=bypass; detail=no-route"),
+            "too-large" => format!("{cache_name}; fwd=bypass; detail=too-large"),
             _ => format!("{cache_name}; fwd=bypass"),
         },
     }
@@ -4087,11 +4088,12 @@ impl ProxyHttp for ZentinelProxy {
         let eviction = get_cache_eviction();
         let cache_lock = get_cache_lock();
 
-        // Enable the cache with storage, eviction, and lock
+        // Enable the cache with storage, eviction, lock and the predictor
+        // that remembers the keys refused for their size
         session.cache.enable(
             storage,
             Some(eviction),
-            None, // predictor - optional
+            Some(crate::cache_predictor::predictor()),
             Some(cache_lock),
             None, // option overrides
         );
@@ -4135,7 +4137,12 @@ impl ProxyHttp for ZentinelProxy {
         let host = ctx.host.as_deref().unwrap_or("");
         let query = req_header.uri.query();
 
-        let cache_key = crate::cache::response_cache_key(route_id, method, host, path, query);
+        let mut cache_key = crate::cache::response_cache_key(route_id, method, host, path, query);
+        // The route's limit now, for the predictor of the keys refused for
+        // their size: it remembers the limit a response was refused under.
+        if let Some(max_size_bytes) = self.cache_manager.max_size_bytes(route_id) {
+            crate::cache_predictor::tag_key(&mut cache_key, max_size_bytes);
+        }
 
         trace!(
             correlation_id = %ctx.trace_id,
@@ -4149,6 +4156,38 @@ impl ProxyHttp for ZentinelProxy {
         );
 
         Ok(cache_key)
+    }
+
+    /// Note a request that skips the response cache.
+    ///
+    /// Pingora calls this once for a request that was not answered from the
+    /// cache, before it goes upstream. The one reason this proxy's cache
+    /// skips the lookup of an enabled request is that its key was remembered
+    /// as refused for its size (see `cache_predictor`). The request goes to
+    /// the upstream as the client sent it, and is counted in
+    /// `zentinel_cache_too_large_predicted_total` here, once, whatever its
+    /// response turns out to be.
+    async fn proxy_upstream_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> Result<bool>
+    where
+        Self::CTX: Send + Sync,
+    {
+        if session.cache.bypassing() {
+            ctx.cache_status = Some(super::context::CacheStatus::Bypass("too-large"));
+            let route_id = ctx.route_id.as_deref().unwrap_or("unknown");
+            crate::cache_predictor::record_skipped(route_id);
+            debug!(
+                correlation_id = %ctx.trace_id,
+                route_id = %route_id,
+                method = %ctx.method,
+                path = %ctx.path,
+                "Skipping the cache: this key was refused for its size under a max-size-bytes the route still has"
+            );
+        }
+        Ok(true)
     }
 
     /// Called when a cache miss occurs.
@@ -4375,16 +4414,50 @@ impl ProxyHttp for ZentinelProxy {
         // stored, and counted in `zentinel_cache_not_stored_total` as
         // `too_large`. A response with no usable `Content-Length` is not
         // counted: see `CacheConfig::max_size_bytes`.
-        if let Some(content_length) = config.content_length_over_max_size(&resp.headers) {
-            crate::cache_policy::record_too_large(route_id);
+        //
+        // A request that skipped the cache (see `cache_predictor`) was counted
+        // in `zentinel_cache_too_large_predicted_total` already, and its
+        // response is not always a whole one. It stores its response only when
+        // it is a `200` to a `GET`, which is judged as above. Any other
+        // response is judged by the length of the whole response it is part
+        // of, when it says one (`whole_length`); the key stays remembered
+        // unless that length is within the limit.
+        let skipped_cache = session.cache.bypassing();
+        let stores_response = !skipped_cache
+            || (session.req_header().method == http::Method::GET
+                && resp.status == http::StatusCode::OK);
+        let too_long = if stores_response {
+            config.content_length_over_max_size(&resp.headers)
+        } else {
+            match crate::cache_predictor::whole_length(resp.status, &resp.headers) {
+                Some(length) => Some(length).filter(|length| *length > config.max_size_bytes),
+                None => {
+                    debug!(
+                        correlation_id = %ctx.trace_id,
+                        route_id = %route_id,
+                        status = status,
+                        "The response does not say how long it is, keeping the key as too large"
+                    );
+                    return Ok(RespCacheable::Uncacheable(NoCacheReason::Deferred));
+                }
+            }
+        };
+        if let Some(content_length) = too_long {
+            if !skipped_cache {
+                crate::cache_policy::record_too_large(route_id);
+            }
             debug!(
                 correlation_id = %ctx.trace_id,
                 route_id = %route_id,
                 content_length = content_length,
                 max_size_bytes = config.max_size_bytes,
+                skipped_cache = skipped_cache,
+                has_vary = resp.headers.contains_key(http::header::VARY),
                 "Response is longer than the route's max-size-bytes, not caching"
             );
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::ResponseTooLarge));
+            return Ok(RespCacheable::Uncacheable(crate::cache_predictor::refusal(
+                &resp.headers,
+            )));
         }
 
         // Create timestamps for cache metadata
@@ -4412,8 +4485,11 @@ impl ProxyHttp for ZentinelProxy {
             header,
         );
 
-        // Track the cache store
-        self.cache_manager.stats().record_store();
+        // Track the cache store: a request that skipped the cache stores only
+        // the response it judged as a whole one above
+        if stores_response {
+            self.cache_manager.stats().record_store();
+        }
 
         debug!(
             correlation_id = %ctx.trace_id,
