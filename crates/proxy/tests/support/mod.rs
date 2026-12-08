@@ -51,6 +51,9 @@ pub fn spawn(command: &mut Command) -> Child {
 }
 
 /// [`Command::output`], with the process started by [`spawn`].
+///
+/// It replaces any `Stdio` set on `command`, where [`Command::output`] keeps
+/// it: stdin is null, and stdout and stderr are captured.
 pub fn output(command: &mut Command) -> Output {
     command
         .stdin(Stdio::null())
