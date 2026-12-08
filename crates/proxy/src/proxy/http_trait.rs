@@ -5040,6 +5040,14 @@ impl ProxyHttp for ZentinelProxy {
             .unwrap_or(0);
         let duration = ctx.elapsed();
 
+        // Body bytes read from and written to the client, whoever wrote the
+        // response (the upstream, the cache or the proxy itself).
+        let route = ctx.route_id.as_deref().unwrap_or("unknown");
+        self.metrics
+            .record_request_body_size(route, session.body_bytes_read());
+        self.metrics
+            .record_response_body_size(route, session.body_bytes_sent());
+
         // One record per MCP call, written here, once, so that it carries
         // the status and the duration; retries happen within the request.
         self.write_mcp_call_audit(ctx, status, duration);

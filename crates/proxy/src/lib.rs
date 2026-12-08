@@ -70,6 +70,7 @@ pub mod memory_cache;
 pub mod metrics;
 pub mod metrics_server;
 pub mod otel;
+pub mod process_metrics;
 pub mod proxy;
 pub mod rate_limit;
 pub mod reload;

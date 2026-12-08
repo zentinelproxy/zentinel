@@ -41,6 +41,7 @@ use tracing::{debug, warn};
 
 use zentinel_common::ids::Scope;
 use zentinel_common::limits::{client_key, ConnectionLimiter, ConnectionPermit, Ipv6PrefixLen};
+use zentinel_common::observability::RequestMetrics;
 use zentinel_config::Config;
 
 use crate::proxy::listener_addr::{canonical_ip, listener_for_addr};
@@ -181,9 +182,13 @@ pub fn per_client_limit_notes(config: &Config) -> Vec<String> {
 /// since the last sweep, which keeps the cost per accept constant on average
 /// and the dead entries within twice the live count at the last sweep (at
 /// least 64).
+///
+/// The time from `began` to `finished` is the handshake's duration, recorded
+/// in `zentinel_tls_handshake_duration_seconds` when the tracker has metrics.
 #[derive(Default)]
 pub struct HandshakeTracker {
     pending: parking_lot::Mutex<Pending>,
+    metrics: Option<Arc<RequestMetrics>>,
 }
 
 /// Below this many entries a sweep is not worth its cost.
@@ -199,6 +204,15 @@ struct Pending {
 impl HandshakeTracker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// A tracker that also records each finished handshake's duration in
+    /// `metrics`.
+    pub fn with_metrics(metrics: Arc<RequestMetrics>) -> Arc<Self> {
+        Arc::new(Self {
+            metrics: Some(metrics),
+            ..Self::default()
+        })
     }
 
     /// Handshakes that began less than `within` ago and have neither finished
@@ -231,11 +245,23 @@ impl HandshakeTracker {
         );
     }
 
-    fn finished(&self, digest: &Arc<SocketDigest>) {
+    /// The connection's handshake is over: how long it took, if it was
+    /// entered by `began`.
+    fn finished(&self, digest: &Arc<SocketDigest>) -> Option<Duration> {
         self.pending
             .lock()
             .entries
-            .remove(&(Arc::as_ptr(digest) as usize));
+            .remove(&(Arc::as_ptr(digest) as usize))
+            .map(|(_, began)| began.elapsed())
+    }
+
+    /// Record a handshake that took `took` and agreed on `version` (as
+    /// Pingora's TLS digest names it, e.g. `TLSv1_3`).
+    fn record_handshake(&self, version: Option<&str>, took: Duration) {
+        if let Some(metrics) = &self.metrics {
+            let version = version.filter(|v| !v.is_empty()).unwrap_or("unknown");
+            metrics.record_tls_handshake(version, took);
+        }
     }
 
     /// Entries held, live or not, for the tests.
@@ -478,7 +504,10 @@ where
         // The connection now holds its slot (or has been refused), so it is
         // no longer in between; at no point is it in neither count.
         if let (Some(tracker), Some(digest)) = (&self.handshakes, stream.get_socket_digest()) {
-            tracker.finished(&digest);
+            if let Some(took) = tracker.finished(&digest) {
+                let tls = stream.get_ssl_digest();
+                tracker.record_handshake(tls.as_ref().map(|d| d.version.as_ref()), took);
+            }
         }
         let _permits = permits?;
         let mut stream = stream;
@@ -967,6 +996,48 @@ mod tests {
         assert_eq!(tracker.in_progress(wait), 1);
         tracker.finished(&b);
         assert_eq!(tracker.in_progress(wait), 0);
+    }
+
+    /// A finished handshake is observed in
+    /// `zentinel_tls_handshake_duration_seconds` with the time since it began,
+    /// under its TLS version; one that was never entered is not.
+    #[test]
+    fn a_finished_handshake_records_its_duration() {
+        let registry = prometheus::Registry::new();
+        let metrics =
+            Arc::new(RequestMetrics::new_with_registry(&registry).expect("metrics register"));
+        let tracker = HandshakeTracker::with_metrics(metrics);
+        let d = digest();
+        tracker.began(&d);
+        std::thread::sleep(Duration::from_millis(20));
+        let took = tracker.finished(&d).expect("the handshake was entered");
+        assert!(took >= Duration::from_millis(20), "{took:?}");
+        assert_eq!(tracker.finished(&d), None, "finished only once");
+        assert_eq!(tracker.finished(&digest()), None, "never entered");
+        tracker.record_handshake(Some("TLSv1_3"), took);
+        tracker.record_handshake(Some(""), took);
+
+        let families = registry.gather();
+        let family = families
+            .iter()
+            .find(|f| f.name() == "zentinel_tls_handshake_duration_seconds")
+            .expect("observed");
+        let mut seen: Vec<(String, u64, f64)> = family
+            .get_metric()
+            .iter()
+            .map(|m| {
+                (
+                    m.get_label()[0].value().to_string(),
+                    m.get_histogram().get_sample_count(),
+                    m.get_histogram().get_sample_sum(),
+                )
+            })
+            .collect();
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!((seen[0].0.as_str(), seen[0].1), ("TLSv1_3", 1));
+        assert_eq!((seen[1].0.as_str(), seen[1].1), ("unknown", 1));
+        assert!(seen[0].2 >= 0.02, "{seen:?}");
     }
 
     #[test]

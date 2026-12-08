@@ -566,8 +566,9 @@ block in an agent is reported as an unknown key.
 Agent metrics are exported for monitoring:
 
 ```
-# Call latency
-zentinel_agent_latency_ms{agent="waf-agent", event="request-headers", quantile="0.99"} 12.5
+# Call latency (histogram) and calls cut off by their timeout
+zentinel_agent_latency_seconds_bucket{agent="waf-agent", event="request-headers", le="0.025"} 9800
+zentinel_agent_timeouts_total{agent="waf-agent", event="request-headers"} 5
 
 # Call counts
 zentinel_agent_calls_total{agent="waf-agent", event="request-headers", result="success"} 10000

@@ -1216,6 +1216,9 @@ fn run_server(
     // Get config manager for reload operations
     let config_manager = proxy.config_manager.clone();
 
+    // For the metrics recorded on the accept path and the periodic gauges
+    let request_metrics = proxy.request_metrics();
+
     // The log writers SIGUSR1 reopens
     let log_manager = proxy.log_manager();
 
@@ -1415,7 +1418,9 @@ fn run_server(
     http_proxy.handle_init_modules();
     let limits_config = config_manager.clone();
     let connections = zentinel_common::limits::ConnectionLimiter::new();
-    let handshakes = zentinel_proxy::connection_limit::HandshakeTracker::new();
+    let handshakes = zentinel_proxy::connection_limit::HandshakeTracker::with_metrics(Arc::clone(
+        &request_metrics,
+    ));
     let connection_app = zentinel_proxy::connection_limit::ConnectionLimitedApp::new(
         http_proxy,
         Arc::clone(&connections),
@@ -1451,6 +1456,12 @@ fn run_server(
                 .requiring_h2_preface(h2c_preface_timeout),
         )
     });
+    // `zentinel_open_connections` and the process memory and CPU gauges
+    runtime.spawn(zentinel_proxy::process_metrics::run(
+        Arc::clone(&request_metrics),
+        Arc::clone(&connections),
+        zentinel_proxy::process_metrics::SAMPLE_INTERVAL,
+    ));
     {
         let (connections, handshakes) = (Arc::clone(&connections), Arc::clone(&handshakes));
         shutdown_request.count_open_with(move || {
