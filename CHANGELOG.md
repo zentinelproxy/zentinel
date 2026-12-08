@@ -132,6 +132,11 @@ for details.
   slice lists under the Service port's name; and a change to a headless
   backend's EndpointSlices rebuilds the configuration, as pod addresses are
   not kept current by cluster DNS.
+- **Gateway API: HTTPS listeners of several Gateways each serve their own
+  certificate** (#968). They all bind the proxy's one HTTPS port, and only the
+  first one's certificate was kept. The others' certificates are now added to
+  it and chosen by SNI: for the listener's `hostname`, or for the names in the
+  certificate when the listener has none.
 
 ## [26.12_8] - 2026-12-07
 

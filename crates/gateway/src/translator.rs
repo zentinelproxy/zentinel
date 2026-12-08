@@ -139,19 +139,30 @@ impl ConfigTranslator {
         // Translate Gateways → Listeners (with TLS resolution)
         // Multiple Gateway listeners may map to the same bind port after
         // remapping (e.g. ports 80 and 8080 both map to PROXY_HTTP_PORT).
-        // Deduplicate by bind address, keeping the first seen.
-        let mut seen_addresses = std::collections::HashSet::new();
+        // The proxy binds each address once, so the first listener seen for
+        // an address is kept, and the certificates of later HTTPS listeners
+        // on it are added to it, chosen by SNI.
+        let mut by_address: HashMap<String, usize> = HashMap::new();
         for gw in &our_gateways {
             let gw_listeners = self.translate_gateway(gw, client).await;
-            for listener in gw_listeners {
-                if seen_addresses.insert(listener.address.clone()) {
-                    listeners.push(listener);
-                } else {
-                    debug!(
-                        id = %listener.id,
-                        address = %listener.address,
-                        "Skipping duplicate listener bind address"
-                    );
+            for (listener, sni_hostnames) in gw_listeners {
+                match by_address.get(&listener.address) {
+                    None => {
+                        by_address.insert(listener.address.clone(), listeners.len());
+                        listeners.push(listener);
+                    }
+                    Some(&index) => {
+                        debug!(
+                            id = %listener.id,
+                            address = %listener.address,
+                            "Merging listener into the one already bound to its address"
+                        );
+                        if let (Some(kept), Some(tls)) =
+                            (listeners[index].tls.as_mut(), listener.tls)
+                        {
+                            merge_sni_certificates(kept, tls, sni_hostnames);
+                        }
+                    }
                 }
             }
         }
@@ -397,7 +408,15 @@ impl ConfigTranslator {
     /// bind ports using `PROXY_HTTP_PORT` / `PROXY_HTTPS_PORT` env vars
     /// (defaulting to 8080/8443). This is necessary because the proxy runs as
     /// non-root and cannot bind privileged ports like 80/443.
-    async fn translate_gateway(&self, gateway: &Gateway, _client: &Client) -> Vec<ListenerConfig> {
+    ///
+    /// Each listener comes with the hostnames its certificate serves by SNI
+    /// when it shares its address with another: the listener's `hostname`,
+    /// or none, in which case the certificate's own names apply.
+    async fn translate_gateway(
+        &self,
+        gateway: &Gateway,
+        _client: &Client,
+    ) -> Vec<(ListenerConfig, Vec<String>)> {
         let gw_name = gateway.name_any();
         let gw_ns = gateway.namespace().unwrap_or_default();
 
@@ -447,22 +466,26 @@ impl ConfigTranslator {
                 continue;
             }
 
-            listeners.push(ListenerConfig {
-                service: None,
-                id,
-                address: format!("0.0.0.0:{bind_port}"),
-                protocol,
-                tls,
-                default_route: None,
-                namespace: None,
-                request_timeout_secs: 60,
-                keepalive_timeout_secs: 75,
-                max_concurrent_streams: 100,
-                keepalive_max_requests: None,
-                header_timeout_secs: 30,
-                h2_idle_timeout_secs: 120,
-                trusted_proxies: Vec::new(),
-            });
+            let sni_hostnames = listener.hostname.iter().cloned().collect();
+            listeners.push((
+                ListenerConfig {
+                    service: None,
+                    id,
+                    address: format!("0.0.0.0:{bind_port}"),
+                    protocol,
+                    tls,
+                    default_route: None,
+                    namespace: None,
+                    request_timeout_secs: 60,
+                    keepalive_timeout_secs: 75,
+                    max_concurrent_streams: 100,
+                    keepalive_max_requests: None,
+                    header_timeout_secs: 30,
+                    h2_idle_timeout_secs: 120,
+                    trusted_proxies: Vec::new(),
+                },
+                sni_hostnames,
+            ));
         }
 
         listeners
@@ -1819,6 +1842,37 @@ fn endpoint_slice_port(
     }
 }
 
+/// Add the certificates of `other`, an HTTPS listener on the same address as
+/// `kept`, to `kept` as SNI certificates. `other`'s default certificate serves
+/// `hostnames` (empty: the names in the certificate). A certificate file
+/// `kept` already has is not added again. Two Gateways may claim the same
+/// name, which is not an error here: the proxy's tie-break picks one.
+fn merge_sni_certificates(kept: &mut TlsConfig, other: TlsConfig, hostnames: Vec<String>) {
+    let mut add = |cert: SniCertificate| {
+        let known = kept.cert_file == cert.cert_file
+            || kept
+                .additional_certs
+                .iter()
+                .any(|existing| existing.cert_file == cert.cert_file);
+        if !known {
+            kept.additional_certs.push(cert);
+        }
+    };
+    if other.cert_file.is_some() {
+        add(SniCertificate {
+            hostnames,
+            priority_hostnames: vec![],
+            cert_file: other.cert_file,
+            key_file: other.key_file,
+            acme: None,
+        });
+    }
+    for cert in other.additional_certs {
+        add(cert);
+    }
+    kept.allow_sni_overlaps = true;
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1840,6 +1894,34 @@ mod tests {
                     .collect(),
             ),
             ..Default::default()
+        }
+    }
+
+    fn tls_with(cert: &str, additional: Vec<SniCertificate>) -> TlsConfig {
+        TlsConfig {
+            cert_folders: Vec::new(),
+            allow_sni_overlaps: false,
+            cert_file: Some(cert.into()),
+            key_file: Some(format!("{cert}.key").into()),
+            additional_certs: additional,
+            ca_file: None,
+            min_version: TlsVersion::Tls12,
+            max_version: None,
+            cipher_suites: vec![],
+            client_auth: false,
+            ocsp_stapling: true,
+            session_resumption: true,
+            acme: None,
+        }
+    }
+
+    fn sni(cert: &str, hostnames: &[&str]) -> SniCertificate {
+        SniCertificate {
+            hostnames: hostnames.iter().map(|h| h.to_string()).collect(),
+            priority_hostnames: vec![],
+            cert_file: Some(cert.into()),
+            key_file: Some(format!("{cert}.key").into()),
+            acme: None,
         }
     }
 
@@ -1865,6 +1947,49 @@ mod tests {
         );
         let empty = slice_with_ports(&[]);
         assert_eq!(endpoint_slice_port(&empty, Some("http"), 8080), Some(8080));
+    }
+
+    #[test]
+    fn listeners_on_one_address_serve_each_certificate_by_sni() {
+        let mut kept = tls_with("/certs/localhost.crt", vec![]);
+        merge_sni_certificates(
+            &mut kept,
+            tls_with(
+                "/certs/example.crt",
+                vec![sni("/certs/extra.crt", &["extra.org"])],
+            ),
+            vec!["example.org".to_string()],
+        );
+        merge_sni_certificates(&mut kept, tls_with("/certs/second.crt", vec![]), vec![]);
+
+        assert_eq!(
+            kept.cert_file.as_deref(),
+            Some("/certs/localhost.crt".as_ref())
+        );
+        let added: Vec<_> = kept
+            .additional_certs
+            .iter()
+            .map(|c| (c.cert_file.clone().unwrap(), c.hostnames.clone()))
+            .collect();
+        assert_eq!(
+            added,
+            vec![
+                ("/certs/example.crt".into(), vec!["example.org".to_string()]),
+                ("/certs/extra.crt".into(), vec!["extra.org".to_string()]),
+                // No listener hostname: the certificate's own names apply.
+                ("/certs/second.crt".into(), vec![]),
+            ]
+        );
+        assert!(kept.allow_sni_overlaps);
+    }
+
+    #[test]
+    fn a_certificate_already_served_is_not_added_again() {
+        let mut kept = tls_with("/certs/shared.crt", vec![]);
+        merge_sni_certificates(&mut kept, tls_with("/certs/shared.crt", vec![]), vec![]);
+        merge_sni_certificates(&mut kept, tls_with("/certs/other.crt", vec![]), vec![]);
+        merge_sni_certificates(&mut kept, tls_with("/certs/other.crt", vec![]), vec![]);
+        assert_eq!(kept.additional_certs.len(), 1);
     }
     use super::*;
 
