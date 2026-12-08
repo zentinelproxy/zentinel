@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_9](#26129---2026-12-08) | 0.6.76 | 2026-12-08 | **Gateway API: HTTPS listeners serve the Gateways' certificates** (by SNI) and headless Services work as backends; the conformance suite passes; a reload applies a listener's new certificates; `serde_json` and `wasmtime` updated for RUSTSEC advisories |
 | [26.12_8](#26128---2026-12-07) | 0.6.75 | 2026-12-07 | Bundle pins **ZentinelSec 0.9.0** (zentinel-modsec 0.17.0): ModSecurity's unicode map loaded by default, `SecRuleUpdateActionById` takes effect, `@rx` matches per line (**read the upgrade notes**: an unloadable `SecUnicodeMapFile` now fails the load) |
 | [26.12_7](#26127---2026-12-07) | 0.6.74 | 2026-12-07 | **Exact-match response cache on inference routes**, off by default; cache `max-size-bytes` applied, purges last the process's life; redirects keep scheme, host and port; bundle pins ZentinelSec 0.8.0 (**read the upgrade notes**: responses over 10 MiB are no longer cached by default, and redirect ports and the purge route changed) |
 | [26.12_6](#26126---2026-12-05) | 0.6.73 | 2026-12-05 | **Virtual keys on inference routes**: Zentinel-issued keys mapped to a tenant, a provider credential, a model allowlist and its own limits; bundle pins ZentinelSec 0.7.0 (**read its upgrade notes**: body directives in rule files now take effect) |
@@ -114,6 +115,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_9] - 2026-12-08
+
+**Crate version:** 0.6.76
 
 ### Changed
 - **A reload applies a listener's new certificates.** When only the
