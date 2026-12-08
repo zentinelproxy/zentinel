@@ -28,6 +28,11 @@
 //!   refusal of a response with `Vary` is not remembered ([`refusal`]):
 //!   remembering the large variant would stop a stored small one from being
 //!   served.
+//! - A stored response that a lowered limit refuses when the upstream confirms
+//!   it with a `304` is not remembered either: each request for it costs a
+//!   `304`, and without the lookup it would cost the whole body. A new response
+//!   that the upstream sends in its place is remembered like any other.
+//! - A key is dropped when a response for it is within the limit.
 //!
 //! While a request skips the cache, `response_cache_filter` still sees its
 //! response, and decides whether the key is dropped: see [`whole_length`].
@@ -55,7 +60,11 @@ pub(crate) const KEYS_PER_SHARD: usize = 1024;
 /// The reason `response_cache_filter` gives for a response over the limit
 /// that has a `Vary` field. It is not `ResponseTooLarge`, so it is not
 /// remembered; the cache lock is released the same way (`GiveUp`).
-pub(crate) const NOT_REMEMBERED: &str = "too_large_vary";
+pub(crate) const TOO_LARGE_VARY: &str = "too_large_vary";
+
+/// The same, for a stored response over the limit that the upstream confirmed
+/// with a `304`.
+pub(crate) const TOO_LARGE_REVALIDATED: &str = "too_large_revalidated";
 
 /// The `max-size-bytes` a route had when a request's cache key was built,
 /// carried in [`CacheKey::extensions`] (not written to the cache's storage).
@@ -89,21 +98,6 @@ impl SizePredictor {
             refused_under: ConcurrentLruCache::new(KEYS_PER_SHARD),
         }
     }
-
-    /// Whether `key` is remembered, and the route's limit is still not above
-    /// the one it was refused under. Without a limit on the key, which only a
-    /// key not built by `cache_key_callback` lacks, nothing is predicted.
-    fn is_too_large(&self, key: &CacheKey) -> bool {
-        let Some(current) = key_limit(key) else {
-            return false;
-        };
-        let hash = key_hash(key);
-        // `peek`: the recency of a key is refreshed where it is used, below.
-        self.refused_under
-            .read(hash)
-            .peek(&hash)
-            .is_some_and(|refused_under| current <= *refused_under)
-    }
 }
 
 /// The predictor of the process.
@@ -112,25 +106,43 @@ pub(crate) fn predictor() -> &'static SizePredictor {
     &PREDICTOR
 }
 
-impl CacheablePredictor for SizePredictor {
-    fn cacheable_prediction(&self, key: &CacheKey) -> bool {
-        if !self.is_too_large(key) {
-            return true;
-        }
-        // A key that keeps being skipped stays among the most recent ones.
-        let hash = key_hash(key);
-        self.refused_under.write(hash).promote(&hash);
-        false
-    }
+/// Drop `key` from the predictor of the process, if it is remembered.
+pub(crate) fn forget(key: &CacheKey) {
+    predictor().mark_cacheable(key);
+}
 
-    fn predicted_uncacheable_reason(&self, key: &CacheKey) -> Option<NoCacheReason> {
-        self.is_too_large(key)
-            .then_some(NoCacheReason::ResponseTooLarge)
+/// `predicted_uncacheable_reason` is left at its default, `None`: Pingora asks
+/// for it after every `false` prediction, which would hash the key again, and
+/// uses it only with its own file size limit, which this proxy does not set.
+impl CacheablePredictor for SizePredictor {
+    /// `false` while `key` is remembered and the route's limit is not above
+    /// the one it was refused under. Without a limit on the key, which only a
+    /// key not built by `cache_key_callback` lacks, nothing is predicted.
+    fn cacheable_prediction(&self, key: &CacheKey) -> bool {
+        let Some(current) = key_limit(key) else {
+            return true;
+        };
+        let hash = key_hash(key);
+        // Most keys are not remembered, and need the read lock only.
+        let too_large = self
+            .refused_under
+            .read(hash)
+            .peek(&hash)
+            .is_some_and(|refused_under| current <= *refused_under);
+        if too_large {
+            // A key that keeps being skipped stays among the most recent ones.
+            self.refused_under.write(hash).promote(&hash);
+        }
+        !too_large
     }
 
     fn mark_cacheable(&self, key: &CacheKey) -> bool {
         let hash = key_hash(key);
-        // Like the stock predictor: `false` when the key was remembered.
+        // Called for every response that is stored, and few of their keys are
+        // remembered. Like the stock predictor: `false` when the key was.
+        if !self.refused_under.read(hash).contains(&hash) {
+            return true;
+        }
         self.refused_under.write(hash).pop(&hash).is_none()
     }
 
@@ -152,11 +164,14 @@ impl CacheablePredictor for SizePredictor {
 }
 
 /// The reason to refuse a response over the limit with: `ResponseTooLarge`,
-/// which is remembered, unless the response has a `Vary` field (see the module
-/// documentation), then [`NOT_REMEMBERED`].
-pub(crate) fn refusal(response: &HeaderMap) -> NoCacheReason {
-    if response.contains_key(VARY) {
-        NoCacheReason::Custom(NOT_REMEMBERED)
+/// which is remembered, except for a stored response that the upstream
+/// confirmed with a `304` (`revalidated`) and for a response with a `Vary`
+/// field, which are not (see the module documentation).
+pub(crate) fn refusal(response: &HeaderMap, revalidated: bool) -> NoCacheReason {
+    if revalidated {
+        NoCacheReason::Custom(TOO_LARGE_REVALIDATED)
+    } else if response.contains_key(VARY) {
+        NoCacheReason::Custom(TOO_LARGE_VARY)
     } else {
         NoCacheReason::ResponseTooLarge
     }
@@ -256,17 +271,12 @@ mod tests {
         let predictor = SizePredictor::new();
         let key = key("a", 1000);
         assert!(predictor.cacheable_prediction(&key));
-        assert_eq!(predictor.predicted_uncacheable_reason(&key), None);
 
         assert_eq!(
             predictor.mark_uncacheable(&key, NoCacheReason::ResponseTooLarge),
             Some(true)
         );
         assert!(!predictor.cacheable_prediction(&key));
-        assert_eq!(
-            predictor.predicted_uncacheable_reason(&key),
-            Some(NoCacheReason::ResponseTooLarge)
-        );
         // Marking again is not a new key.
         assert_eq!(
             predictor.mark_uncacheable(&key, NoCacheReason::ResponseTooLarge),
@@ -291,7 +301,8 @@ mod tests {
             NoCacheReason::CacheLockTimeout,
             NoCacheReason::CacheLockRetryLimit,
             NoCacheReason::Custom("set_cookie"),
-            NoCacheReason::Custom(NOT_REMEMBERED),
+            NoCacheReason::Custom(TOO_LARGE_VARY),
+            NoCacheReason::Custom(TOO_LARGE_REVALIDATED),
         ] {
             assert_eq!(predictor.mark_uncacheable(&key, reason), None, "{reason:?}");
             assert!(predictor.cacheable_prediction(&key), "{reason:?}");
@@ -334,10 +345,6 @@ mod tests {
         let predictor = SizePredictor::new();
         predictor.mark_uncacheable(&key("a", 1000), NoCacheReason::ResponseTooLarge);
         assert!(predictor.cacheable_prediction(&key("a", 1001)));
-        assert_eq!(
-            predictor.predicted_uncacheable_reason(&key("a", 1001)),
-            None
-        );
         // A refusal under the new limit is remembered under it.
         predictor.mark_uncacheable(&key("a", 1001), NoCacheReason::ResponseTooLarge);
         assert!(!predictor.cacheable_prediction(&key("a", 1001)));
@@ -456,14 +463,29 @@ mod tests {
 
     #[test]
     fn a_response_over_the_limit_is_refused_as_too_large() {
-        assert_eq!(refusal(&HeaderMap::new()), NoCacheReason::ResponseTooLarge);
+        assert_eq!(
+            refusal(&HeaderMap::new(), false),
+            NoCacheReason::ResponseTooLarge
+        );
+    }
+
+    #[test]
+    fn a_stored_response_the_upstream_confirmed_is_not_refused_as_too_large() {
+        let mut headers = HeaderMap::new();
+        let reason = NoCacheReason::Custom(TOO_LARGE_REVALIDATED);
+        assert_eq!(refusal(&headers, true), reason);
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        assert_eq!(refusal(&headers, true), reason);
     }
 
     #[test]
     fn a_response_with_vary_is_not_refused_as_too_large() {
         let mut headers = HeaderMap::new();
         headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-        assert_eq!(refusal(&headers), NoCacheReason::Custom(NOT_REMEMBERED));
+        assert_eq!(
+            refusal(&headers, false),
+            NoCacheReason::Custom(TOO_LARGE_VARY)
+        );
     }
 
     // ------------------------------------------------------------------

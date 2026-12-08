@@ -133,7 +133,8 @@ for details.
   longer as `too_large` in `zentinel_cache_not_stored_total`, and show
   `detail=too-large` in `Cache-Status`, unless their response is stored.
   Raising `max-size-bytes` applies at once. A response with `Vary` is not
-  remembered.
+  remembered, and neither is a stored one that a lowered `max-size-bytes`
+  refuses when the upstream answers its revalidation with a `304`.
 
 ## [26.12_8] - 2026-12-07
 

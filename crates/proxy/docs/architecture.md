@@ -281,14 +281,11 @@ settings decide about such a response differs by side:
   responses stored after the reload. A response stored earlier is served until
   the lifetime it was stored with ends or it is evicted. When a reload lowers
   `max-size-bytes` below the length of such a response, revalidating it once it
-  is stale does not store the refreshed copy: the stale copy is served that one
-  time and counted as `too_large`, and the key is remembered as too large (see
-  `cache_predictor`). Later requests for it skip the cache and go to the
-  upstream as the client sent them, each counted in
-  `zentinel_cache_too_large_predicted_total`; the stored copy is not looked up,
-  and stays in the storage until it is evicted. A reload that raises
-  `max-size-bytes` above the value the key was refused under looks the copy up
-  again, and revalidates it.
+  is stale does not store the refreshed copy: the stale copy is still served,
+  each later request for it revalidates with the upstream until it is evicted,
+  and each counts as `too_large`. The key is not remembered as too large (see
+  `cache_predictor`) while the upstream answers these with a `304`; a new
+  response over the limit is refused and remembered.
 
 A route's token limits (the `rate-limit`, `budget` and `cost-attribution` of an
 inference route, and the `provider` that decides how tokens are counted) are

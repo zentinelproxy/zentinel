@@ -36,8 +36,13 @@ const LIMIT: usize = 1024;
 /// The length of the responses the backend refuses to be cached: over [`LIMIT`].
 const LONG: usize = 2048;
 
-/// The validator of every response of the backend.
+/// The validator of every response of the backend, except the `mutable` ones.
 const ETAG: &str = "\"v1\"";
+
+/// The validator of a `mutable` response of `len` bytes.
+fn mutable_etag(len: usize) -> String {
+    format!("\"mutable-{len}\"")
+}
 
 // ---------------------------------------------------------------------------
 // Backend
@@ -160,7 +165,11 @@ impl Backend {
             "mutable" => self.mutable_len.load(Ordering::SeqCst),
             _ => 0,
         };
-        let mut fields = format!("ETag: {ETAG}\r\nAccept-Ranges: bytes\r\n");
+        let etag = match kind {
+            "mutable" => mutable_etag(total),
+            _ => ETAG.to_string(),
+        };
+        let mut fields = format!("ETag: {etag}\r\nAccept-Ranges: bytes\r\n");
         match kind {
             "nostore" => fields.push_str("Cache-Control: no-store\r\n"),
             "vary" => fields.push_str("Vary: X-Variant\r\n"),
@@ -191,7 +200,7 @@ impl Backend {
                 ),
                 if method == "HEAD" { &[] } else { &whole },
             )
-        } else if honored_if_none_match == Some(ETAG) {
+        } else if honored_if_none_match == Some(etag.as_str()) {
             (
                 format!("HTTP/1.1 304 Not Modified\r\n{fields}Connection: close\r\n\r\n"),
                 &[],
@@ -269,14 +278,17 @@ impl Reply {
     }
 }
 
-/// Send one request with `Connection: close`; returns the response.
+/// Send one request with `Connection: close`; returns the response. The host is
+/// `cache.example`, unless `extra` has a `Host`.
 fn request(port: u16, method: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: cache.example\r\nConnection: close\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !extra.iter().any(|(name, _)| *name == "Host") {
+        request.push_str("Host: cache.example\r\n");
+    }
     for (name, value) in extra {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -379,14 +391,14 @@ impl Proxy {
         request(self.port, method, path, extra)
     }
 
-    /// The value of the counter `family` for the route `limited`; with
-    /// `reason`, the one with that `reason` label.
-    fn metric(&self, family: &str, reason: Option<&str>) -> u64 {
+    /// The value of the counter `family` for `route`; with `reason`, the one
+    /// with that `reason` label.
+    fn metric(&self, family: &str, route: &str, reason: Option<&str>) -> u64 {
         String::from_utf8(self.request("GET", "/_metrics", &[]).body)
             .expect("the metrics are text")
             .lines()
             .filter(|line| line.starts_with(&format!("{family}{{")))
-            .filter(|line| line.contains("route=\"limited\""))
+            .filter(|line| line.contains(&format!("route=\"{route}\"")))
             .filter(|line| reason.is_none_or(|r| line.contains(&format!("reason=\"{r}\""))))
             .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
             .sum::<f64>() as u64
@@ -395,9 +407,14 @@ impl Proxy {
     /// Responses counted as too large, and requests counted as skipping the
     /// cache for a key remembered as too large, on the route `limited`.
     fn counts(&self) -> (u64, u64) {
+        self.counts_of("limited")
+    }
+
+    /// [`Proxy::counts`], on `route`.
+    fn counts_of(&self, route: &str) -> (u64, u64) {
         (
-            self.metric("zentinel_cache_not_stored_total", Some("too_large")),
-            self.metric("zentinel_cache_too_large_predicted_total", None),
+            self.metric("zentinel_cache_not_stored_total", route, Some("too_large")),
+            self.metric("zentinel_cache_too_large_predicted_total", route, None),
         )
     }
 
@@ -460,7 +477,8 @@ impl Proxy {
 }
 
 /// The configuration: the route `limited` for `/limited/`, cached, the route
-/// `/_metrics`, and the route `/ready-<generation>` that a reload adds so that
+/// `other` for the same paths on the host `other.example`, cached alike, the
+/// route `/_metrics`, and the route `/ready-<generation>` that a reload adds so that
 /// the test can tell when it has been applied.
 fn config(listen: u16, backend: u16, generation: u32, limit: usize, cache_extra: &str) -> String {
     format!(
@@ -487,6 +505,19 @@ routes {{
     }}
     route "limited" {{
         matches {{ path-prefix "/limited/" }}
+        upstream "backend"
+        cache {{
+            enabled #true
+            max-size-bytes {limit}
+            {cache_extra}
+        }}
+    }}
+    route "other" {{
+        priority "high"
+        matches {{
+            host "other.example"
+            path-prefix "/limited/"
+        }}
         upstream "backend"
         cache {{
             enabled #true
@@ -632,11 +663,10 @@ fn an_upstream_that_ignores_range_and_conditions_answers_as_it_would_to_the_clie
 // A key is dropped when the response is no longer too large
 // ---------------------------------------------------------------------------
 
-/// Learn `/limited/mutable-0` at [`LONG`] bytes, shrink it under the limit,
-/// send `method` with `extra` (which skips the cache, and shows the new
+/// On `proxy`, learn `/limited/mutable-0` at [`LONG`] bytes, shrink it under the
+/// limit, send `method` with `extra` (which skips the cache, and shows the new
 /// length), then check that the next `GET` is stored.
-fn shrink_then(method: &str, extra: &[(&str, &str)]) {
-    let proxy = Proxy::start(LIMIT);
+fn shrink_then(proxy: Proxy, method: &str, extra: &[(&str, &str)]) {
     let path = "/limited/mutable-0";
     proxy.backend.set_length(LONG);
     proxy.learn(path, LONG);
@@ -683,13 +713,20 @@ fn a_get_for_a_response_that_shrank_is_stored() {
 
 #[test]
 fn a_head_that_shows_the_response_shrank_drops_the_key() {
-    shrink_then("HEAD", &[]);
+    shrink_then(Proxy::start(LIMIT), "HEAD", &[]);
 }
 
 #[test]
 fn a_range_response_that_shows_the_response_shrank_drops_the_key() {
     // The complete length of the `206` is 100.
-    shrink_then("GET", &[("Range", "bytes=0-9")]);
+    shrink_then(Proxy::start(LIMIT), "GET", &[("Range", "bytes=0-9")]);
+}
+
+#[test]
+fn a_range_response_drops_the_key_on_a_route_that_does_not_cache_206() {
+    // The `206` is part of a `200`, which the route caches.
+    let proxy = Proxy::start_with(LIMIT, "default-ttl-secs 60\n cacheable-status-codes 200");
+    shrink_then(proxy, "GET", &[("Range", "bytes=0-9")]);
 }
 
 #[test]
@@ -803,6 +840,59 @@ fn reloads_that_keep_or_lower_max_size_bytes_drop_nothing() {
     assert_eq!(proxy.counts(), (1, 3));
 }
 
+#[test]
+fn a_response_stored_under_a_raised_limit_drops_the_key() {
+    // Refused under the first limit. Under a higher one it is stored, and is
+    // small by then, so the first limit must not bring the refusal back.
+    let mut proxy = Proxy::start(LIMIT);
+    let path = "/limited/mutable-0";
+    proxy.backend.set_length(LONG);
+    proxy.learn(path, LONG);
+
+    proxy.reload(LONG);
+    proxy.backend.set_length(100);
+    proxy.wait_until_stored(path, 100);
+
+    proxy.reload(LIMIT);
+    let before = proxy.backend.count();
+    assert!(proxy.request("GET", path, &[]).body == body_of(100));
+    assert_eq!(proxy.backend.count(), before, "served from the cache");
+    assert_eq!(proxy.counts(), (1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// A key is remembered for its route and host
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_refusal_on_one_host_or_route_does_not_make_another_skip_the_cache() {
+    let proxy = Proxy::start(LIMIT);
+    let path = format!("/limited/length-{LONG}");
+    proxy.learn(&path, LONG);
+
+    // The same path on another host of the route, and on another route: the
+    // cache handles the request, and fetches it as a plain GET.
+    for (host, route, counts) in [
+        ("second.example", "limited", (2, 0)),
+        ("other.example", "other", (1, 0)),
+    ] {
+        let (_, seen) = proxy.exchange("HEAD", &path, &[("Host", host)]);
+        assert_eq!(seen.method, "GET", "{host}: not skipped");
+        assert_eq!(proxy.counts_of(route), counts, "{host}");
+    }
+
+    // Each is remembered by now.
+    for (host, route, counts) in [
+        ("cache.example", "limited", (2, 1)),
+        ("second.example", "limited", (2, 2)),
+        ("other.example", "other", (1, 1)),
+    ] {
+        let (_, seen) = proxy.exchange("HEAD", &path, &[("Host", host)]);
+        assert_eq!(seen.method, "HEAD", "{host}: skipped");
+        assert_eq!(proxy.counts_of(route), counts, "{host}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Only a refusal for the size is remembered
 // ---------------------------------------------------------------------------
@@ -875,67 +965,106 @@ fn a_response_with_vary_is_not_remembered_and_its_small_variant_keeps_being_serv
 }
 
 // ---------------------------------------------------------------------------
-// A stored response that is revalidated under a lowered limit
+// A stored response that is revalidated
 // ---------------------------------------------------------------------------
 
+/// The rest of the `cache` block for a response that is stale after a second,
+/// and not served stale.
+const SHORT_LIVED: &str =
+    "default-ttl-secs 1\n stale-while-revalidate-secs 0\n stale-if-error-secs 0";
+
+/// `GET path` until the backend is asked, which is once the stored copy is
+/// stale: only the clock ends its lifetime. Returns the reply to that request,
+/// and what the backend saw.
+fn get_until_stale(proxy: &Proxy, path: &str) -> (Reply, Seen) {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let before = proxy.backend.count();
+        let reply = proxy.request("GET", path, &[]);
+        assert_eq!(reply.status, 200);
+        if let Some(seen) = proxy.backend.seen_from(before).pop() {
+            return (reply, seen);
+        }
+        assert!(Instant::now() < deadline, "the copy never went stale");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn a_stored_response_revalidated_under_a_lowered_limit_is_not_used_after_that() {
+fn a_stored_response_revalidated_under_a_lowered_limit_is_not_remembered() {
     // The response is stored under a limit that it fits. A reload lowers the
-    // limit below its length. Once the stored copy is stale, the first request
-    // revalidates it: the upstream answers `304`, the copy is served that one
-    // time, and the refusal is remembered. From then on requests skip the
-    // cache and fetch the whole body; the stored copy is not looked up. A
-    // reload that raises the limit makes it usable again: the next request
-    // revalidates it.
-    let mut proxy = Proxy::start_with(
-        LONG * 2,
-        "default-ttl-secs 1\n stale-while-revalidate-secs 0\n stale-if-error-secs 0",
-    );
+    // limit below its length. Once the stored copy is stale, each request
+    // revalidates it: the upstream answers `304` without a body, and the copy
+    // is served. Were the refusal remembered, each would cost the whole body.
+    let mut proxy = Proxy::start_with(LONG * 2, SHORT_LIVED);
     let path = format!("/limited/length-{LONG}");
     proxy.wait_until_stored(&path, LONG);
 
     proxy.reload(LIMIT);
 
-    // Stale after the lifetime of 1 second, which only the clock ends: request
-    // until the upstream is asked to revalidate.
-    let deadline = Instant::now() + DEADLINE;
-    let revalidation = loop {
-        let before = proxy.backend.count();
-        let reply = proxy.request("GET", &path, &[]);
-        assert_eq!(reply.status, 200);
-        assert!(
-            reply.body == body_of(LONG),
-            "the stale copy is served whole"
-        );
-        if let Some(seen) = proxy.backend.seen_from(before).pop() {
-            break seen;
-        }
-        assert!(Instant::now() < deadline, "the copy never went stale");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(revalidation.method, "GET");
-    assert_eq!(revalidation.if_none_match.as_deref(), Some(ETAG));
-    assert_eq!(
-        revalidation.body_sent, 0,
-        "a 304: no body from the upstream"
-    );
-    assert_eq!(proxy.counts(), (1, 0), "refused once, under the new limit");
+    let (reply, seen) = get_until_stale(&proxy, &path);
+    assert!(reply.body == body_of(LONG), "the copy is served whole");
+    assert_eq!(seen.method, "GET");
+    assert_eq!(seen.if_none_match.as_deref(), Some(ETAG));
+    assert_eq!(seen.body_sent, 0, "a 304: no body from the upstream");
+    assert_eq!(proxy.counts(), (1, 0), "refused under the new limit");
 
-    // Remembered: the next requests are not revalidations.
-    for request in 1..=2u64 {
-        let (reply, seen) = proxy.exchange("GET", &path, &[]);
-        assert!(reply.body == body_of(LONG));
-        assert_eq!(seen.if_none_match, None, "GET {request}");
-        assert_eq!(seen.body_sent, LONG, "GET {request}: the whole body again");
-        assert_eq!(proxy.counts(), (1, request));
+    let requests = [
+        ("GET", None, 200, LONG),
+        ("GET", Some(("Range", "bytes=0-9")), 206, 10),
+        ("HEAD", None, 200, 0),
+        ("GET", None, 200, LONG),
+    ];
+    for (n, (method, range, status, len)) in requests.into_iter().enumerate() {
+        let what = format!("{method} {range:?}, request {n}");
+        let (reply, seen) = proxy.exchange(method, &path, range.as_slice());
+        assert_eq!(reply.status, status, "{what}");
+        assert!(reply.body == body_of(len), "{what}");
+        assert_eq!(seen.if_none_match.as_deref(), Some(ETAG), "{what}");
+        assert_eq!(seen.body_sent, 0, "{what}: a 304 again");
+        assert_eq!(proxy.counts(), (n as u64 + 2, 0), "{what}: not skipped");
     }
 
-    // The limit is raised above the length: the stored copy is looked up and
-    // revalidated again.
+    // The limit is raised above the length: the copy is revalidated once more,
+    // and nothing is refused.
+    let refused = proxy.counts().0;
     proxy.reload(LONG * 2);
     let (reply, seen) = proxy.exchange("GET", &path, &[]);
     assert!(reply.body == body_of(LONG));
     assert_eq!(seen.if_none_match.as_deref(), Some(ETAG));
     assert_eq!(seen.body_sent, 0);
+    assert_eq!(proxy.counts(), (refused, 0));
+}
+
+#[test]
+fn a_stored_response_replaced_by_one_over_the_limit_is_remembered() {
+    // A small response is stored, and grows over the limit. Once the stored
+    // copy is stale, the upstream answers the revalidation with the new
+    // response, which is refused. The old copy stays in the storage, so if the
+    // refusal were not remembered, each later `HEAD` or `Range` request would
+    // be sent as a `GET` that revalidates it, and fetch the whole new body.
+    let proxy = Proxy::start_with(LIMIT, SHORT_LIVED);
+    let path = "/limited/mutable-0";
+    proxy.backend.set_length(100);
+    proxy.wait_until_stored(path, 100);
+
+    proxy.backend.set_length(LONG);
+    let (reply, seen) = get_until_stale(&proxy, path);
+    assert!(reply.body == body_of(LONG), "the new response");
+    assert_eq!(
+        seen.if_none_match,
+        Some(mutable_etag(100)),
+        "a revalidation"
+    );
+    assert_eq!(seen.body_sent, LONG);
+    assert_eq!(proxy.counts(), (1, 0));
+
+    let (reply, seen) = proxy.exchange("GET", path, &[("Range", "bytes=0-9")]);
+    assert_eq!(reply.status, 206);
+    assert_eq!(seen.range.as_deref(), Some("bytes=0-9"));
+    assert_eq!(seen.if_none_match, None);
+    assert_eq!(seen.body_sent, 10, "the part, not the whole body");
+    let (_, seen) = proxy.exchange("HEAD", path, &[]);
+    assert_eq!(seen.method, "HEAD");
     assert_eq!(proxy.counts(), (1, 2));
 }

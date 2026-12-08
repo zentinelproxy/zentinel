@@ -3489,6 +3489,7 @@ impl ProxyHttp for ZentinelProxy {
         if let Some(call) = ctx.mcp_audit.as_mut() {
             call.upstream_status = Some(upstream_response.status.as_u16());
         }
+        ctx.upstream_not_modified = upstream_response.status == http::StatusCode::NOT_MODIFIED;
         if upstream_response.status.as_u16() == 401 {
             self.handle_mcp_upstream_401(upstream_response, ctx)?;
             self.handle_inference_key_upstream_401(upstream_response, ctx)?;
@@ -4329,8 +4330,23 @@ impl ProxyHttp for ZentinelProxy {
 
         let status = resp.status.as_u16();
 
-        // Check if status code is cacheable
-        if !self.cache_manager.is_status_cacheable(route_id, status) {
+        // Whether the request skipped the cache for a key remembered as too
+        // large (see `cache_predictor`), and went upstream as the client sent
+        // it.
+        let skipped_cache = session.cache.bypassing();
+
+        // Check if status code is cacheable. A `206` to a request that skipped
+        // the cache is part of a `200`, which is what the next request gets if
+        // this one drops the key: the route need not cache `206`.
+        let stored_status = if skipped_cache && resp.status == http::StatusCode::PARTIAL_CONTENT {
+            http::StatusCode::OK.as_u16()
+        } else {
+            status
+        };
+        if !self
+            .cache_manager
+            .is_status_cacheable(route_id, stored_status)
+        {
             trace!(
                 correlation_id = %ctx.trace_id,
                 route_id = %route_id,
@@ -4415,14 +4431,13 @@ impl ProxyHttp for ZentinelProxy {
         // `too_large`. A response with no usable `Content-Length` is not
         // counted: see `CacheConfig::max_size_bytes`.
         //
-        // A request that skipped the cache (see `cache_predictor`) was counted
-        // in `zentinel_cache_too_large_predicted_total` already, and its
+        // A request that skipped the cache was counted in
+        // `zentinel_cache_too_large_predicted_total` already, and its
         // response is not always a whole one. It stores its response only when
         // it is a `200` to a `GET`, which is judged as above. Any other
         // response is judged by the length of the whole response it is part
         // of, when it says one (`whole_length`); the key stays remembered
         // unless that length is within the limit.
-        let skipped_cache = session.cache.bypassing();
         let stores_response = !skipped_cache
             || (session.req_header().method == http::Method::GET
                 && resp.status == http::StatusCode::OK);
@@ -4446,17 +4461,22 @@ impl ProxyHttp for ZentinelProxy {
             if !skipped_cache {
                 crate::cache_policy::record_too_large(route_id);
             }
+            // The upstream confirmed the stored response, which a reload that
+            // lowered the limit put over it: `resp` is its header.
+            let revalidated = !skipped_cache && ctx.upstream_not_modified;
             debug!(
                 correlation_id = %ctx.trace_id,
                 route_id = %route_id,
                 content_length = content_length,
                 max_size_bytes = config.max_size_bytes,
                 skipped_cache = skipped_cache,
+                revalidated = revalidated,
                 has_vary = resp.headers.contains_key(http::header::VARY),
                 "Response is longer than the route's max-size-bytes, not caching"
             );
             return Ok(RespCacheable::Uncacheable(crate::cache_predictor::refusal(
                 &resp.headers,
+                revalidated,
             )));
         }
 
@@ -4489,6 +4509,13 @@ impl ProxyHttp for ZentinelProxy {
         // the response it judged as a whole one above
         if stores_response {
             self.cache_manager.stats().record_store();
+        }
+
+        // The response is within the limit, so its key is not too large any
+        // more. Pingora drops the key only for a request that skipped the
+        // cache; after a raised limit, requests do not.
+        if !skipped_cache {
+            crate::cache_predictor::forget(session.cache.cache_key());
         }
 
         debug!(
