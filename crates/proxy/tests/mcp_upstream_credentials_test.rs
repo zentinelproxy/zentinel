@@ -673,14 +673,14 @@ fn startup_failure(config: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zentinel.kdl");
     std::fs::write(&path, config).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&path)
-        .env_remove("ZENTINEL_TEST_MCP_UNSET_TOKEN")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = support::spawn(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-c")
+            .arg(&path)
+            .env_remove("ZENTINEL_TEST_MCP_UNSET_TOKEN")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.try_wait().unwrap() {

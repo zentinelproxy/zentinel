@@ -92,13 +92,13 @@ struct Proxy {
 impl Proxy {
     /// Start the process and return at once, while it is still starting.
     fn spawn(config: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(config)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(config)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
         let (tx, lines) = mpsc::channel();
         let stdout = child.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -864,15 +864,15 @@ impl DaemonProxy {
         std::fs::write(&config, text).unwrap();
         let log = dir.join("daemon.log");
         let out = std::fs::File::create(&log).unwrap();
-        let mut launcher = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-d")
-            .arg("-c")
-            .arg(&config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(out.try_clone().unwrap()))
-            .stderr(Stdio::from(out))
-            .spawn()
-            .unwrap();
+        let mut launcher = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-d")
+                .arg("-c")
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(out.try_clone().unwrap()))
+                .stderr(Stdio::from(out)),
+        );
         let daemon = Self { pid_file, log };
         let deadline = Instant::now() + Duration::from_secs(30);
         while launcher.try_wait().unwrap().is_none() {
