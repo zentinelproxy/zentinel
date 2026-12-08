@@ -133,6 +133,32 @@ impl ConfigWriter {
                         kdl_string(&key.to_string_lossy())
                     ));
                 }
+                if tls.allow_sni_overlaps {
+                    out.push_str("            allow-sni-overlaps #true\n");
+                }
+                // Certificates of other Gateways' listeners on this address,
+                // chosen by SNI (`merge_sni_certificates`).
+                for sni in &tls.additional_certs {
+                    out.push_str("            sni {\n");
+                    if !sni.hostnames.is_empty() {
+                        let names: Vec<String> =
+                            sni.hostnames.iter().map(|h| kdl_string(h)).collect();
+                        out.push_str(&format!("                hostnames {}\n", names.join(" ")));
+                    }
+                    if let Some(ref cert) = sni.cert_file {
+                        out.push_str(&format!(
+                            "                cert-file {}\n",
+                            kdl_string(&cert.to_string_lossy())
+                        ));
+                    }
+                    if let Some(ref key) = sni.key_file {
+                        out.push_str(&format!(
+                            "                key-file {}\n",
+                            kdl_string(&key.to_string_lossy())
+                        ));
+                    }
+                    out.push_str("            }\n");
+                }
                 out.push_str("        }\n");
             }
 
@@ -1275,6 +1301,60 @@ mod tests {
             add: HashMap::from([(name.to_string(), value.to_string())]),
             remove: vec![name.to_string()],
         }
+    }
+
+    /// The certificates of the other HTTPS listeners on the address reach
+    /// the proxy: SNI entries with and without hostnames, and the overlap
+    /// setting.
+    #[test]
+    fn sni_certificates_survive_a_round_trip() {
+        let mut tls = test_tls("/certs/first.crt", "/certs/first.key");
+        tls.allow_sni_overlaps = true;
+        tls.additional_certs = vec![
+            zentinel_config::SniCertificate {
+                hostnames: vec!["example.org".to_string(), "*.example.net".to_string()],
+                priority_hostnames: vec![],
+                cert_file: Some(PathBuf::from("/certs/example.crt")),
+                key_file: Some(PathBuf::from("/certs/example.key")),
+                acme: None,
+            },
+            zentinel_config::SniCertificate {
+                hostnames: vec![],
+                priority_hostnames: vec![],
+                cert_file: Some(PathBuf::from("/certs/second.crt")),
+                key_file: Some(PathBuf::from("/certs/second.key")),
+                acme: None,
+            },
+        ];
+        let config = test_config(
+            vec![test_listener("https", "0.0.0.0:8443", Some(tls))],
+            vec![],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let parsed = render_and_parse(&config);
+        let tls = parsed.listeners[0].tls.as_ref().expect("tls");
+        assert!(tls.allow_sni_overlaps);
+        let sni: Vec<_> = tls
+            .additional_certs
+            .iter()
+            .map(|c| (c.hostnames.clone(), c.cert_file.clone(), c.key_file.clone()))
+            .collect();
+        assert_eq!(
+            sni,
+            vec![
+                (
+                    vec!["example.org".to_string(), "*.example.net".to_string()],
+                    Some(PathBuf::from("/certs/example.crt")),
+                    Some(PathBuf::from("/certs/example.key")),
+                ),
+                (
+                    vec![],
+                    Some(PathBuf::from("/certs/second.crt")),
+                    Some(PathBuf::from("/certs/second.key")),
+                ),
+            ]
+        );
     }
 
     #[test]

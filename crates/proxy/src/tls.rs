@@ -1102,6 +1102,18 @@ impl CertificateReloader {
             .insert(listener_id.to_string(), resolver);
     }
 
+    /// Replace the TLS configuration of the bound listener `listener_id`,
+    /// so that it serves the certificates of `config` from now on. `None`
+    /// when no such listener is registered.
+    pub fn update_listener(
+        &self,
+        listener_id: &str,
+        config: TlsConfig,
+    ) -> Option<Result<(), TlsError>> {
+        let resolver = self.resolvers.read().get(listener_id).cloned()?;
+        Some(resolver.update_config(config))
+    }
+
     /// Reload all registered certificates
     ///
     /// Returns the number of successfully reloaded listeners and any errors.
