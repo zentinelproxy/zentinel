@@ -20,8 +20,8 @@ use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::ListParams;
 use kube::runtime::controller::Controller;
 use kube::runtime::watcher;
-use kube::{Api, Client};
-use tracing::{error, info, warn};
+use kube::{Api, Client, ResourceExt};
+use tracing::{debug, error, info, warn};
 
 use zentinel_config::Config;
 
@@ -158,6 +158,7 @@ impl GatewayController {
         let ingress_fut = self.run_ingress_controller();
         let refgrant_fut = self.run_reference_grant_watcher();
         let secret_fut = self.run_secret_watcher(Arc::clone(&translator));
+        let endpoint_slice_fut = self.run_endpoint_slice_watcher(Arc::clone(&translator));
 
         tokio::select! {
             res = gateway_class_fut => {
@@ -190,6 +191,9 @@ impl GatewayController {
             }
             res = secret_fut => {
                 error!("Secret watcher exited: {:?}", res);
+            }
+            res = endpoint_slice_fut => {
+                error!("EndpointSlice watcher exited: {:?}", res);
             }
         }
 
@@ -439,6 +443,46 @@ impl GatewayController {
                 }
                 Err(e) => {
                     error!(error = %e, "Secret watch error");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rebuild the configuration when an EndpointSlice of a headless Service
+    /// that a route uses changes: those targets are pod addresses, not a
+    /// Service name that cluster DNS keeps current.
+    async fn run_endpoint_slice_watcher(
+        &self,
+        translator: Arc<ConfigTranslator>,
+    ) -> Result<(), GatewayError> {
+        use k8s_openapi::api::discovery::v1::EndpointSlice;
+        use kube::runtime::watcher as kube_watcher;
+        use kube::runtime::watcher::Event;
+
+        let api: Api<EndpointSlice> = Api::all(self.client.clone());
+        let config = kube_watcher::Config::default().labels("kubernetes.io/service-name");
+        let mut stream = kube_watcher::watcher(api, config).boxed();
+
+        while let Some(event) = stream.next().await {
+            let slice = match event {
+                Ok(Event::Apply(slice) | Event::Delete(slice)) => slice,
+                // The initial listing: the first rebuild has read the slices.
+                Ok(_) => continue,
+                Err(e) => {
+                    error!(error = %e, "EndpointSlice watch error");
+                    continue;
+                }
+            };
+            let namespace = slice.namespace().unwrap_or_default();
+            let Some(service) = slice.labels().get("kubernetes.io/service-name") else {
+                continue;
+            };
+            if translator.uses_headless_service(&namespace, service) {
+                debug!(%namespace, %service, "EndpointSlice of a headless backend changed");
+                if let Err(e) = translator.rebuild(&self.client).await {
+                    warn!(error = %e, "Config rebuild after EndpointSlice change failed");
                 }
             }
         }
