@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_10](#261210---2026-12-08) | 0.6.77 | 2026-12-08 | **Eleven metrics that were registered but never recorded are recorded** (agent timeouts and latency, body sizes, TLS handshakes, open connections, process memory and CPU), the connection pool metrics removed; the response cache remembers responses it refused for their size |
 | [26.12_9](#26129---2026-12-08) | 0.6.76 | 2026-12-08 | **Gateway API: HTTPS listeners serve the Gateways' certificates** (by SNI) and headless Services work as backends; the conformance suite passes; a reload applies a listener's new certificates; `serde_json` and `wasmtime` updated for RUSTSEC advisories |
 | [26.12_8](#26128---2026-12-07) | 0.6.75 | 2026-12-07 | Bundle pins **ZentinelSec 0.9.0** (zentinel-modsec 0.17.0): ModSecurity's unicode map loaded by default, `SecRuleUpdateActionById` takes effect, `@rx` matches per line (**read the upgrade notes**: an unloadable `SecUnicodeMapFile` now fails the load) |
 | [26.12_7](#26127---2026-12-07) | 0.6.74 | 2026-12-07 | **Exact-match response cache on inference routes**, off by default; cache `max-size-bytes` applied, purges last the process's life; redirects keep scheme, host and port; bundle pins ZentinelSec 0.8.0 (**read the upgrade notes**: responses over 10 MiB are no longer cached by default, and redirect ports and the purge route changed) |
@@ -115,6 +116,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_10] - 2026-12-08
+
+**Crate version:** 0.6.77
 
 ### Fixed
 - **A response the cache refused for its size is remembered** (#953). Since
