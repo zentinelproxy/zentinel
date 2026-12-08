@@ -876,6 +876,9 @@ struct NamespacePurges {
 struct ScopedPurges {
     global: PurgeRecords,
     namespaces: HashMap<String, NamespacePurges>,
+    /// The latest time any purge was recorded at, in any scope. A response
+    /// created after it is decided without looking up the scopes of its route.
+    latest: Option<SystemTime>,
 }
 
 impl ScopedPurges {
@@ -914,6 +917,12 @@ impl ScopedPurges {
     /// Why `response` is purged, if it is: by a purge made at the top level,
     /// in the namespace of its route, or in the service of its route.
     fn invalidation_reason(&self, response: &StoredResponse<'_>) -> Option<InvalidationReason> {
+        if self
+            .latest
+            .is_none_or(|latest| latest < response.created_at)
+        {
+            return None;
+        }
         let namespace = response.namespace.and_then(|id| self.namespaces.get(id));
         let service = namespace
             .zip(response.service)
@@ -1395,7 +1404,9 @@ impl CacheManager {
             } else {
                 None
             };
-            (dropped, unreported, records.floor)
+            let (floor, latest) = (records.floor, records.latest);
+            purges.latest = purges.latest.max(latest);
+            (dropped, unreported, floor)
         };
 
         if let Some(counters) = &self.purge_counters {
@@ -1427,8 +1438,8 @@ impl CacheManager {
     /// the one fetched because of it, is not invalidated.
     ///
     /// This is called from `cache_hit_filter`. It takes a read lock, allocates
-    /// only to put a host in lower case, and looks at no record when no purge
-    /// is newer than the response.
+    /// only to put a host in lower case, and looks up nothing when no purge of
+    /// any scope is newer than the response.
     pub fn should_invalidate(&self, response: &StoredResponse<'_>) -> bool {
         self.invalidation_reason(response).is_some()
     }
@@ -2492,6 +2503,21 @@ mod tests {
             namespace: scope.namespace(),
             service: scope.service(),
             ..stored_at(url, created_at)
+        }
+    }
+
+    /// A purge takes its time before it takes the lock, so one scope can
+    /// record an older purge after another scope recorded a newer one.
+    #[test]
+    fn an_older_purge_recorded_later_in_another_scope_hides_no_newer_one() {
+        let manager = CacheManager::new();
+        let (blog, shop) = (namespace("blog"), namespace("shop"));
+        manager.purge_at(&PurgeCoverage::all_hosts(blog.clone()), "/p", t(200));
+        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/p", t(100));
+
+        for (scope, purged_at) in [(&blog, 200), (&shop, 100)] {
+            assert!(manager.should_invalidate(&in_scope(scope, "/p", t(purged_at))));
+            assert!(!manager.should_invalidate(&in_scope(scope, "/p", t(purged_at + 1))));
         }
     }
 

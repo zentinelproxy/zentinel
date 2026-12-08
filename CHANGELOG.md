@@ -147,7 +147,11 @@ for details.
   `"all"`, and is an error on a route without `builtin-handler "cache-purge"`.
   The limits of 10,000 exact and 256 wildcard purges now apply to each scope on
   its own: one that passes them has only the entries it covers fetched again.
-  The answer to a purge says what it covers, in `scope`, `host` and
+  The memory they can take is per scope as well: at most about 110 MiB for each
+  scope purges are made in, so roughly 2 GiB for 20, plus the buffers for
+  matching the globs, about 110 MiB more for each such scope and worker thread
+  with the globs that need the most. Ordinary purges take about 10 MiB for each
+  scope. The answer to a purge says what it covers, in `scope`, `host` and
   `all_hosts`.
 
 ## [26.12_10] - 2026-12-08

@@ -496,7 +496,7 @@ fn a_purge_with_another_all_hosts_value_is_for_its_host() {
     let (port, _proxy) = start(&backend);
     let other = until_cached(port, &backend, "GET", "b.example", "/p");
 
-    for value in ["false", "1", ""] {
+    for value in ["false", "1", "True", ""] {
         let stored = until_cached(port, &backend, "GET", "a.example", "/p");
         let header = format!("X-Purge-All-Hosts: {value}\r\n");
         let (status, answer) = request(port, "PURGE", "a.example", "/p", &header);

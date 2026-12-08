@@ -392,6 +392,11 @@ configuration logs a warning for a purge route that covers no route with a
 cache, and `purge-scope` on any other route is an error. What a purge matches is
 described in the [schema reference](schema.md#builtinhandler).
 
+The request headers `X-Purge-All-Hosts` and `X-Purge-Wildcard` take only the
+value `true`, in lower case. With any other value, such as `1` or `True`, the
+purge is made as if the header had not been sent: for the host of the request
+only, or for the URL as written.
+
 The conditions in a `matches` block must all hold (only several `host`
 conditions are alternatives), so a route that lists two `path` conditions that
 cannot both hold, such as two different exact paths or two prefixes that do not
