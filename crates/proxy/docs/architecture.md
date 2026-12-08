@@ -283,7 +283,9 @@ settings decide about such a response differs by side:
   `max-size-bytes` below the length of such a response, revalidating it once it
   is stale does not store the refreshed copy: the stale copy is still served,
   each later request for it revalidates with the upstream until it is evicted,
-  and each counts as `too_large`.
+  and each counts as `too_large`. The key is not remembered as too large (see
+  `cache_predictor`) while the upstream answers these with a `304`; a new
+  response over the limit is refused and remembered.
 
 A route's token limits (the `rate-limit`, `budget` and `cost-attribution` of an
 inference route, and the `provider` that decides how tokens are counted) are

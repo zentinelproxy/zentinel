@@ -3,8 +3,11 @@
 //!
 //! A response whose `Content-Length` is larger than the limit is sent to the
 //! client and not stored, and counted in `zentinel_cache_not_stored_total` as
-//! `too_large`. A response exactly at the limit is stored. A response with no
-//! `Content-Length`, a chunked one, is not counted and is stored.
+//! `too_large`. The key is remembered, so the requests for it after that skip
+//! the cache and are counted in `zentinel_cache_too_large_predicted_total`
+//! instead (see `response_cache_predictor_test`). A response exactly at the
+//! limit is stored. A response with no `Content-Length`, a chunked one, is not
+//! counted and is stored.
 //!
 //! The backend answers `/<route>/length-<n>` with an `n`-byte body and a
 //! `Content-Length`, and `/<route>/chunked-<n>` with an `n`-byte chunked body,
@@ -202,11 +205,32 @@ observability {{
 /// How many responses the proxy has counted as not stored for being too
 /// large, on `route`, from its metrics route.
 fn too_large_total(proxy: &Proxy, route: &str) -> u64 {
+    counter_total(
+        proxy,
+        route,
+        "zentinel_cache_not_stored_total{",
+        "too_large",
+    )
+}
+
+/// How many requests the proxy has counted as skipping the cache for a key
+/// remembered as too large, on `route`.
+fn predicted_total(proxy: &Proxy, route: &str) -> u64 {
+    counter_total(
+        proxy,
+        route,
+        "zentinel_cache_too_large_predicted_total{",
+        "",
+    )
+}
+
+/// The counters of one family on `route` whose line has `label`, summed.
+fn counter_total(proxy: &Proxy, route: &str, family: &str, label: &str) -> u64 {
     String::from_utf8(get(proxy, "/_metrics"))
         .expect("the metrics are text")
         .lines()
-        .filter(|line| line.starts_with("zentinel_cache_not_stored_total{"))
-        .filter(|line| line.contains("reason=\"too_large\""))
+        .filter(|line| line.starts_with(family))
+        .filter(|line| line.contains(label))
         .filter(|line| line.contains(&format!("route=\"{route}\"")))
         .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
         .sum::<f64>() as u64
@@ -271,6 +295,7 @@ fn assert_stored(proxy: &Proxy, path: &str, len: usize) {
     let expected = body_of(len);
     let route = route_of(path);
     let too_large_before = too_large_total(proxy, route);
+    let predicted_before = predicted_total(proxy, route);
     let deadline = Instant::now() + DEADLINE;
     loop {
         let before = proxy.backend.hits(path);
@@ -292,23 +317,32 @@ fn assert_stored(proxy: &Proxy, path: &str, len: usize) {
         hits,
         "{path} was stored, then a request reached the backend again"
     );
-    // A stored response is not counted as left out for its size.
+    // A stored response is not counted as left out for its size, and its key
+    // is not remembered.
     assert_eq!(
         too_large_total(proxy, route),
         too_large_before,
         "{path} was stored, and counted as too large"
     );
+    assert_eq!(
+        predicted_total(proxy, route),
+        predicted_before,
+        "{path} was stored, and its requests skipped the cache"
+    );
 }
 
 /// Request `path` three times; every request must reach the backend and be
 /// answered with the whole body of `len` bytes, so no response from an earlier
-/// request was stored and served. Each one is counted once as too large.
+/// request was stored and served. Each one is counted once: the first, which
+/// the cache refuses, as too large; the next ones, which skip the cache for the
+/// key it remembered, as predicted.
 fn assert_not_stored(proxy: &Proxy, path: &str, len: usize) {
     let expected = body_of(len);
     let route = route_of(path);
     for request in 1..=3 {
         let before = proxy.backend.hits(path);
         let too_large_before = too_large_total(proxy, route);
+        let predicted_before = predicted_total(proxy, route);
         assert!(
             get(proxy, path) == expected,
             "request {request} to {path}: the body differs"
@@ -318,10 +352,16 @@ fn assert_not_stored(proxy: &Proxy, path: &str, len: usize) {
             before + 1,
             "request {request} to {path} was served from the cache"
         );
+        let (too_large, predicted) = if request == 1 { (1, 0) } else { (0, 1) };
         assert_eq!(
             too_large_total(proxy, route),
-            too_large_before + 1,
-            "request {request} to {path} was not counted as too large"
+            too_large_before + too_large,
+            "request {request} to {path}: counted as too large"
+        );
+        assert_eq!(
+            predicted_total(proxy, route),
+            predicted_before + predicted,
+            "request {request} to {path}: counted as predicted"
         );
     }
 }

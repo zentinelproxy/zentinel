@@ -420,6 +420,9 @@ pub struct RequestContext {
     /// Whether the client's request had `Authorization`, noted before agents
     /// can change the request's headers.
     pub(crate) client_authorization: crate::cache_policy::RequestAuthorization,
+    /// Whether the upstream's latest response was a `304`. The cache filter is
+    /// given the stored header for one that revalidates a stored response.
+    pub(crate) upstream_not_modified: bool,
 
     // === Body Inspection ===
     /// Whether body inspection is enabled for this request
@@ -862,6 +865,7 @@ impl RequestContext {
             cache_eligible: false,
             cache_status: None,
             client_authorization: crate::cache_policy::RequestAuthorization::Absent,
+            upstream_not_modified: false,
             body_inspection_enabled: false,
             body_bytes_inspected: 0,
             body_buffer: Vec::new(),

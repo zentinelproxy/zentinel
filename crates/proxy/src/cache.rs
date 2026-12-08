@@ -816,6 +816,15 @@ impl CacheManager {
         self.route_configs.read().get(route_id).cloned()
     }
 
+    /// The `max-size-bytes` a route is registered with, without copying the
+    /// rest of its configuration. `None` for a route that is not registered.
+    pub(crate) fn max_size_bytes(&self, route_id: &str) -> Option<usize> {
+        self.route_configs
+            .read()
+            .get(route_id)
+            .map(|c| c.max_size_bytes)
+    }
+
     /// Check if caching is enabled for a route
     pub fn is_enabled(&self, route_id: &str) -> bool {
         self.route_configs
