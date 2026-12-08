@@ -188,6 +188,7 @@ impl ConfigTranslator {
 
             // Collect listener hostnames from all matching parent Gateways
             let mut listener_hostnames: Vec<String> = Vec::new();
+            let mut any_listener_hostname = false;
             let mut has_parent = false;
 
             for pr in parent_refs {
@@ -222,16 +223,25 @@ impl ConfigTranslator {
                                 continue;
                             }
                         }
-                        if let Some(ref hostname) = listener.hostname {
-                            listener_hostnames.push(hostname.clone());
+                        match listener.hostname {
+                            Some(ref hostname) => listener_hostnames.push(hostname.clone()),
+                            // A listener without a hostname accepts every one.
+                            None => any_listener_hostname = true,
                         }
-                        // No hostname on listener = accepts all hostnames (don't add filter)
                     }
                 }
             }
 
             if !has_parent {
                 continue;
+            }
+
+            // The route's hostnames are the union, over the listeners it
+            // attaches to, of their intersection with each listener's
+            // hostname. A listener without a hostname admits all of the
+            // route's, so the union does too: no listener restriction.
+            if any_listener_hostname {
+                listener_hostnames.clear();
             }
 
             let (route_configs, upstream_configs, filter_configs) = self

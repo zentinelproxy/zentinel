@@ -151,6 +151,11 @@ for details.
   The listeners of all Gateways share the proxy's one HTTPS port: their
   certificates are now served there by SNI, for each listener's `hostname`,
   or for the names in the certificate when it has none.
+- **Gateway API: a route attached to a Gateway with a listener that has no
+  `hostname` keeps its own hostnames.** The route was limited to the
+  hostnames of the Gateway's other listeners, so a route for `example.org` on
+  a Gateway with one listener for `second-example.org` and one for any name
+  matched nothing.
 
 ## [26.12_8] - 2026-12-07
 
