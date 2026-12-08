@@ -161,16 +161,16 @@ fn release_files(platform: &str) -> HashMap<String, Vec<u8>> {
 }
 
 fn zentinel(args: &[&str], home: &Path, release_port: u16) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .args(args)
-        .env("HOME", home)
-        .env(
-            "ZENTINEL_BUNDLE_DOWNLOAD_URL",
-            format!("http://127.0.0.1:{release_port}"),
-        )
-        .env_remove("ZENTINEL_CONFIG")
-        .output()
-        .unwrap()
+    support::output(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .args(args)
+            .env("HOME", home)
+            .env(
+                "ZENTINEL_BUNDLE_DOWNLOAD_URL",
+                format!("http://127.0.0.1:{release_port}"),
+            )
+            .env_remove("ZENTINEL_CONFIG"),
+    )
 }
 
 fn text(output: &Output) -> String {
@@ -324,9 +324,8 @@ fn bundle_install_wires_agents_the_way_they_are_started() {
     }
 
     // Starting the agent the way the unit does passes it exactly that.
-    let status = Command::new(&waf_argv[0])
-        .args(&waf_argv[1..])
-        .status()
+    let status = support::spawn(Command::new(&waf_argv[0]).args(&waf_argv[1..]))
+        .wait()
         .unwrap();
     assert!(status.success());
     let recorded = std::fs::read_to_string(PathBuf::from(format!("{}.argv", waf_argv[0]))).unwrap();

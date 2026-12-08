@@ -682,14 +682,14 @@ routes {{
     let path = dir.path().join("zentinel.kdl");
     std::fs::write(&path, config).unwrap();
     let log = dir.path().join("out.log");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::fs::File::create(dir.path().join("err.log")).unwrap())
-        .spawn()
-        .unwrap();
+    let mut child = support::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-c")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(dir.path().join("err.log")).unwrap()),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {

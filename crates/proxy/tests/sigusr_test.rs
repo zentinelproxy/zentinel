@@ -73,13 +73,13 @@ struct Proxy {
 impl Proxy {
     fn try_start(config: &Path, port: u16) -> Result<Self, String> {
         let stderr = config.with_extension("stderr");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(config)
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+        let mut child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(config)
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&stderr).unwrap()),
+        );
         let (tx, lines) = mpsc::channel();
         let stdout = child.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -372,15 +372,15 @@ fn sigusr1_reopens_the_logs_and_sigusr2_is_ignored_in_a_daemon() {
 
     let log = dir.path().join("daemon.log");
     let out = std::fs::File::create(&log).unwrap();
-    let mut launcher = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-d")
-        .arg("-c")
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out.try_clone().unwrap()))
-        .stderr(Stdio::from(out))
-        .spawn()
-        .unwrap();
+    let mut launcher = support::spawn(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-d")
+            .arg("-c")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out.try_clone().unwrap()))
+            .stderr(Stdio::from(out)),
+    );
     let daemon = Daemon { pid_file, log };
 
     let status = launcher.wait().unwrap();

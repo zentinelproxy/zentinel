@@ -166,14 +166,14 @@ fn a_schema_file_that_cannot_be_read_stops_startup() {
     let dir = tempfile::tempdir().unwrap();
     let (config_path, port) = write_missing_schema_config(dir.path());
     let log = dir.path().join("out.log");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::fs::File::create(dir.path().join("err.log")).unwrap())
-        .spawn()
-        .unwrap();
+    let mut child = support::spawn(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(dir.path().join("err.log")).unwrap()),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut exited = false;
     let mut listening = false;
@@ -205,11 +205,11 @@ fn a_schema_file_that_cannot_be_read_stops_startup() {
 fn test_fails_for_a_schema_file_that_cannot_be_read() {
     let dir = tempfile::tempdir().unwrap();
     let (config_path, _) = write_missing_schema_config(dir.path());
-    let output = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .args(["test", "-c", config_path.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = support::output(Command::new(env!("CARGO_BIN_EXE_zentinel")).args([
+        "test",
+        "-c",
+        config_path.to_str().unwrap(),
+    ]));
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

@@ -65,7 +65,7 @@ fn run_zentinel(args: &[&OsStr], env_config: Option<&Path>, watch: &[&Path]) -> 
     if let Some(path) = env_config {
         command.env("ZENTINEL_CONFIG", path);
     }
-    let mut child = command.spawn().unwrap();
+    let mut child = support::spawn(&mut command);
 
     let deadline = Instant::now() + REFUSAL_DEADLINE;
     let status = loop {
@@ -330,15 +330,15 @@ fn starts_and_listens(config_path: &Path, file: &Path) -> Result<String, String>
         std::fs::write(file, &text).unwrap();
         // Next to `config_path`, not in a configuration directory.
         let stderr = config_path.with_extension(format!("{attempt}.stderr"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("--config")
-            .arg(config_path)
-            .env_remove("ZENTINEL_CONFIG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+        let mut child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("--config")
+                .arg(config_path)
+                .env_remove("ZENTINEL_CONFIG")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&stderr).unwrap()),
+        );
 
         let deadline = Instant::now() + STARTUP_DEADLINE;
         let mut listening = false;

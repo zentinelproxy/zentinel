@@ -57,13 +57,13 @@ observability {{
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-c")
-        .arg(&config)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = support::spawn(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-c")
+            .arg(&config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
     let pid = child.id() as libc::pid_t;
 
     let (tx, rx) = mpsc::channel();

@@ -14,10 +14,9 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod support;
@@ -31,25 +30,10 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls")
 }
 
-/// A port the OS has just handed out and that is free again.
-///
-/// The tests of this file run in parallel and a port is only bound by the
-/// proxy a moment later, so no port is handed out twice: two tests that were
-/// given the same one would see each other's listeners.
+/// A port that is free and that no other test of this file is given: two tests
+/// with the same one would see each other's listeners.
 fn free_port() -> u16 {
-    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    loop {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut handed_out = HANDED_OUT.lock().unwrap();
-        if !handed_out.contains(&port) {
-            handed_out.push(port);
-            return port;
-        }
-    }
+    support::unused_ports(1)[0]
 }
 
 struct KillOnDrop(Child);
@@ -293,12 +277,12 @@ observability {{
 
     /// `zentinel test`: the process output and all its text.
     fn run_config_test(&self) -> (Output, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("test")
-            .arg("-c")
-            .arg(&self.config)
-            .output()
-            .unwrap();
+        let output = support::output(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("test")
+                .arg("-c")
+                .arg(&self.config),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -312,14 +296,14 @@ observability {{
     fn start(&self, args: &[&str]) -> Started {
         let stdout = self.dir.path().join("proxy.stdout");
         let stderr = self.dir.path().join("proxy.stderr");
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .args(args)
-            .arg("-c")
-            .arg(&self.config)
-            .stdout(Stdio::from(File::create(&stdout).unwrap()))
-            .stderr(Stdio::from(File::create(&stderr).unwrap()))
-            .spawn()
-            .unwrap();
+        let child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .args(args)
+                .arg("-c")
+                .arg(&self.config)
+                .stdout(Stdio::from(File::create(&stdout).unwrap()))
+                .stderr(Stdio::from(File::create(&stderr).unwrap())),
+        );
         Started {
             child: KillOnDrop(child),
             stdout,

@@ -13,18 +13,20 @@
 //!   a range no listener on port 0 is given ([`unused_ports`]) and is started
 //!   with [`start_proxy`], which starts it again on fresh ports when one of
 //!   them was taken, and keeps its output so a failure shows why;
-//! - no listener is opened here while a proxy is being spawned
-//!   ([`no_spawn_meanwhile`]), so a proxy cannot inherit one.
+//! - no listener is opened here while a process is being spawned
+//!   ([`no_spawn_meanwhile`]), so the process cannot inherit one. A test that
+//!   does not use [`start_proxy`] spawns its processes with [`spawn`] or
+//!   [`output`].
 
 #![allow(dead_code)]
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Held while a listener is opened and while a proxy is spawned, so that the
+/// Held while a listener is opened and while a process is spawned, so that the
 /// two do not happen at the same time.
 ///
 /// macOS has no way to open a socket with close-on-exec already set: the
@@ -37,6 +39,27 @@ fn no_spawn_meanwhile() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     // A test that panics while it holds the lock must not fail the others.
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`Command::spawn`], while no listener is being opened here (see
+/// [`no_spawn_meanwhile`]). For a process that a test starts itself.
+pub fn spawn(command: &mut Command) -> Child {
+    let _guard = no_spawn_meanwhile();
+    command
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {command:?}: {e}"))
+}
+
+/// [`Command::output`], with the process started by [`spawn`].
+///
+/// It replaces any `Stdio` set on `command`, where [`Command::output`] keeps
+/// it: stdin is null, and stdout and stderr are captured.
+pub fn output(command: &mut Command) -> Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn(command).wait_with_output().unwrap()
 }
 
 /// A listener on a port of the loopback address that the system picked,
@@ -173,12 +196,8 @@ pub fn start_proxy_with(
             .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap());
         customize(&mut command);
-        let child = {
-            let _guard = no_spawn_meanwhile();
-            command.spawn().expect("spawn zentinel")
-        };
         let mut proxy = ProxyProcess {
-            child,
+            child: spawn(&mut command),
             stdout,
             stderr,
         };
