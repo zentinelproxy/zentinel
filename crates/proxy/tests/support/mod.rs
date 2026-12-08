@@ -12,18 +12,37 @@
 //! - the proxy, which has to be told its ports in its config, gets them from
 //!   a range no listener on port 0 is given ([`unused_ports`]) and is started
 //!   with [`start_proxy`], which starts it again on fresh ports when one of
-//!   them was taken, and keeps its output so a failure shows why.
+//!   them was taken, and keeps its output so a failure shows why;
+//! - no listener is opened here while a proxy is being spawned
+//!   ([`no_spawn_meanwhile`]), so a proxy cannot inherit one.
 
 #![allow(dead_code)]
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Held while a listener is opened and while a proxy is spawned, so that the
+/// two do not happen at the same time.
+///
+/// macOS has no way to open a socket with close-on-exec already set: the
+/// standard library sets it with a second call. A process that a parallel test
+/// spawns between the two inherits the socket and keeps it listening for as
+/// long as it runs. If the socket was opened by [`unused_ports`] to see
+/// whether a port is free, connections to the port then succeed and are never
+/// answered, and the proxy that was given the port cannot bind it.
+fn no_spawn_meanwhile() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    // A test that panics while it holds the lock must not fail the others.
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A listener on a port of the loopback address that the system picked,
 /// and that port.
 pub fn listen_local() -> (TcpListener, u16) {
+    let _guard = no_spawn_meanwhile();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
     let port = listener.local_addr().unwrap().port();
     (listener, port)
@@ -58,6 +77,7 @@ pub fn unused_ports(n: usize) -> Vec<u16> {
         }
         let offset = NEXT.fetch_add(1, Ordering::SeqCst) % span;
         let port = PROXY_PORTS.start + offset as u16;
+        let _guard = no_spawn_meanwhile();
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             ports.push(port);
         }
@@ -153,8 +173,12 @@ pub fn start_proxy_with(
             .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap());
         customize(&mut command);
+        let child = {
+            let _guard = no_spawn_meanwhile();
+            command.spawn().expect("spawn zentinel")
+        };
         let mut proxy = ProxyProcess {
-            child: command.spawn().expect("spawn zentinel"),
+            child,
             stdout,
             stderr,
         };

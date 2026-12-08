@@ -122,6 +122,12 @@ for details.
   configuration as a whole, it kept serving the previous one (at startup,
   nothing). Such a listener is now left out and reported with
   `ResolvedRefs: False`, as before.
+- **Gateway API: a route to a headless Service reaches its pods** (#967). The
+  Helm chart's role could not list EndpointSlices, so such a route had no
+  targets and answered 500. The role now can; the target port is the one the
+  slice lists under the Service port's name; and a change to a headless
+  backend's EndpointSlices rebuilds the configuration, as pod addresses are
+  not kept current by cluster DNS.
 - **A response the cache refused for its size is remembered** (#953). Since
   26.12_7, each `HEAD`, `Range` or conditional request for a response over a
   route's `max-size-bytes` fetched the whole body from the upstream. Now the
