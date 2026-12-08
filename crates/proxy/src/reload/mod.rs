@@ -199,6 +199,9 @@ pub struct ConfigManager {
     reload_hooks: Arc<RwLock<Vec<Box<dyn ReloadHook>>>>,
     /// Certificate reloader for TLS hot-reload
     cert_reloader: Arc<CertificateReloader>,
+    /// The configuration the process started with: its listeners are the
+    /// ones bound, which a reload does not rebind.
+    bound_config: Arc<Config>,
     /// Serializes reload operations so only one runs at a time
     reload_mutex: Arc<Mutex<()>>,
     /// The configuration's files as the last reload read them; auto-reload
@@ -228,10 +231,12 @@ impl ConfigManager {
             "Creating ArcSwap for configuration"
         );
 
+        // The proxy runs the lowered configuration (#548); lowering is
+        // idempotent, so a caller that already lowered it loses nothing.
+        let initial_config = Arc::new(initial_config.lower_scopes());
         Ok(Self {
-            // The proxy runs the lowered configuration (#548); lowering is
-            // idempotent, so a caller that already lowered it loses nothing.
-            current_config: Arc::new(ArcSwap::from_pointee(initial_config.lower_scopes())),
+            bound_config: Arc::clone(&initial_config),
+            current_config: Arc::new(ArcSwap::new(initial_config)),
             previous_config: Arc::new(RwLock::new(None)),
             config_path,
             watcher: Arc::new(RwLock::new(None)),
@@ -243,6 +248,45 @@ impl ConfigManager {
             reload_mutex: Arc::new(Mutex::new(())),
             source_signature: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// Hand each bound listener whose certificates in `new` differ from those
+    /// it was bound with, and nothing else in its TLS settings, its new
+    /// certificates, unless `old` already had them. The listeners are compared
+    /// with the ones bound at startup, not with `old`: a listener `old` left
+    /// out is still bound. A failure leaves the listener serving its previous
+    /// certificates.
+    fn apply_listener_certificates(&self, old: &Config, new: &Config) {
+        let unchanged = |id: &str, tls: &zentinel_config::TlsConfig| {
+            old.listeners.iter().any(|l| {
+                l.id == id
+                    && l.tls
+                        .as_ref()
+                        .map(serde_json::to_value)
+                        .and_then(Result::ok)
+                        == serde_json::to_value(tls).ok()
+            })
+        };
+        for (listener_id, tls) in coverage::listener_certificate_updates(&self.bound_config, new)
+            .into_iter()
+            .filter(|(id, tls)| !unchanged(id, tls))
+        {
+            match self.cert_reloader.update_listener(&listener_id, tls) {
+                Some(Ok(())) => info!(
+                    listener_id = %listener_id,
+                    "Listener certificates updated by reload"
+                ),
+                Some(Err(error)) => error!(
+                    listener_id = %listener_id,
+                    error = %error,
+                    "Listener certificates could not be updated; it keeps serving the previous ones"
+                ),
+                None => debug!(
+                    listener_id = %listener_id,
+                    "No bound TLS listener with this id; its certificates apply after a restart"
+                ),
+            }
+        }
     }
 
     /// Get the certificate reloader for registering TLS listeners
@@ -657,6 +701,9 @@ impl ConfigManager {
             version: format!("v{}", new_version),
         });
 
+        // Give bound listeners whose certificates changed their new ones.
+        self.apply_listener_certificates(&old_config, &new_config);
+
         // Reload TLS certificates (hot-reload)
         // This picks up any certificate file changes without restart
         let (cert_success, cert_errors) = self.cert_reloader.reload_all();
@@ -819,6 +866,9 @@ impl ConfigManager {
             version: format!("v{}", new_version),
         });
 
+        // Give bound listeners whose certificates changed their new ones.
+        self.apply_listener_certificates(&old_config, &new_config);
+
         // Reload TLS certificates
         let (cert_success, cert_errors) = self.cert_reloader.reload_all();
         if !cert_errors.is_empty() {
@@ -979,6 +1029,7 @@ impl ConfigManager {
             validators: Arc::clone(&self.validators),
             reload_hooks: Arc::clone(&self.reload_hooks),
             cert_reloader: Arc::clone(&self.cert_reloader),
+            bound_config: Arc::clone(&self.bound_config),
             reload_mutex: Arc::clone(&self.reload_mutex),
             source_signature: Arc::clone(&self.source_signature),
         }

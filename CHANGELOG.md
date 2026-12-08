@@ -115,6 +115,15 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **A reload applies a listener's new certificates.** When only the
+  certificates of a TLS listener change (`cert-file`, `key-file`, `sni`
+  entries, `cert-folder`, `allow-sni-overlaps`) and its name, address and
+  protocol stay the same, a reload serves the new ones from the next
+  handshake on, instead of warning that a restart is needed. Other TLS
+  settings (versions, cipher suites, client authentication) are still fixed
+  when the listener is bound.
+
 ### Fixed
 - **Dependencies:** `serde_json` 1.0.157 (RUSTSEC-2026-0649: a `RawValue`
   deserialized from a map skipped JSON validation; RUSTSEC-2026-0650: a deeply
@@ -132,11 +141,12 @@ for details.
   slice lists under the Service port's name; and a change to a headless
   backend's EndpointSlices rebuilds the configuration, as pod addresses are
   not kept current by cluster DNS.
-- **Gateway API: HTTPS listeners of several Gateways each serve their own
-  certificate** (#968). They all bind the proxy's one HTTPS port, and only the
-  first one's certificate was kept. The others' certificates are now added to
-  it and chosen by SNI: for the listener's `hostname`, or for the names in the
-  certificate when the listener has none.
+- **Gateway API: HTTPS listeners serve the Gateways' certificates** (#968).
+  The proxy starts with a self-signed bootstrap certificate and was never
+  given the Gateways' ones, so every client got the bootstrap certificate.
+  The listeners of all Gateways share the proxy's one HTTPS port: their
+  certificates are now served there by SNI, for each listener's `hostname`,
+  or for the names in the certificate when it has none.
 
 ## [26.12_8] - 2026-12-07
 

@@ -149,6 +149,17 @@ impl ConfigTranslator {
                 match by_address.get(&listener.address) {
                     None => {
                         by_address.insert(listener.address.clone(), listeners.len());
+                        // Named as in the bootstrap configuration the proxy
+                        // started with (`write_bootstrap_config`): the proxy
+                        // does not rebind its listeners on reload, and it
+                        // applies new certificates to a bound listener with
+                        // the same name.
+                        let mut listener = listener;
+                        listener.id = match listener.protocol {
+                            ListenerProtocol::Https => "https",
+                            _ => "http",
+                        }
+                        .to_string();
                         listeners.push(listener);
                     }
                     Some(&index) => {
