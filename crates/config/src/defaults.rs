@@ -154,6 +154,7 @@ fn builtin_route(
         policies: RoutePolicies::default(),
         filters: vec![],
         builtin_handler: Some(handler),
+        purge_scope: None,
         waf_enabled: false,
         retry_policy: None,
         static_files: None,

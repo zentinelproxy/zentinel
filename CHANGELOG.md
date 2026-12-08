@@ -117,6 +117,39 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **A cache purge route in a namespace now covers only that namespace** (#958),
+  and one in a service only that service. It used to cover every entry of the
+  proxy. To restore that reach, add `purge-scope "all"` to the route. The
+  layout the docs and `http-caching.kdl` showed needs it: with the purge route
+  in an `admin` namespace and the cached routes elsewhere, a `PURGE` still
+  answers 200 but purges nothing. Loading such a configuration logs a warning
+  that names the route and its namespace. A top-level purge route still covers
+  every namespace.
+- **A cache purge now covers only the host of its request** (#958). `PURGE /p`
+  used to purge `/p` for every host. Send the `Host` of the site to purge, or
+  `X-Purge-All-Hosts: true` to purge the URL for every host, as before. A purge
+  sent to `127.0.0.1` without either names the host `127.0.0.1`, and so purges
+  no site.
+- **For code that uses the crates:** `CacheManager::purge` and
+  `purge_wildcard` take a `PurgeCoverage` (the scope and the host),
+  `should_invalidate` and `invalidation_reason` a `StoredResponse`, and
+  `active_purge_count` a scope. `CachePurgeRequest` has a new field `coverage`,
+  `RouteMatch` a new field `scope`, and `RouteConfig` a new field
+  `purge_scope`.
+
+### Added
+- **Cache purges are scoped by namespace and host** (#958). A purge covers the
+  namespace or service of its route, and the host of its request; a route with
+  the new setting `purge-scope "all"` covers every namespace and the top level,
+  and a request with `X-Purge-All-Hosts: true` every host within that scope. No
+  header widens the scope. `purge-scope` takes `"namespace"` (the default) or
+  `"all"`, and is an error on a route without `builtin-handler "cache-purge"`.
+  The limits of 10,000 exact and 256 wildcard purges now apply to each scope on
+  its own: one that passes them has only the entries it covers fetched again.
+  The answer to a purge says what it covers, in `scope`, `host` and
+  `all_hosts`.
+
 ## [26.12_10] - 2026-12-08
 
 **Crate version:** 0.6.77

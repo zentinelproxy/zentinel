@@ -195,6 +195,16 @@ fn a_route_with_two_priority_nodes_is_an_error() {
 }
 
 #[test]
+fn a_route_with_two_purge_scope_nodes_is_an_error() {
+    assert_duplicate(
+        Ctx::Route,
+        r#"purge-scope "namespace""#,
+        r#"purge-scope "all""#,
+        "purge-scope",
+    );
+}
+
+#[test]
 fn a_route_with_two_service_type_nodes_is_an_error() {
     assert_duplicate(
         Ctx::Route,

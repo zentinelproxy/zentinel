@@ -107,9 +107,9 @@ pub use routes::{
     InferenceCacheConfig, InferenceConfig, InferenceKey, InferenceKeyCredential, InferenceProvider,
     InferenceResponseCacheConfig, InferenceRouting, InferenceRoutingStrategy, MatchCondition,
     ModelRoutingConfig, ModelUpstreamMapping, PiiAction, PiiDetectionConfig, PromptInjectionConfig,
-    RateLimitPolicy, RouteCacheConfig, RouteConfig, RoutePolicies, ServiceType, StaticFileConfig,
-    TokenEstimation, TokenRateLimit, UnknownKeyAction, DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
-    MAX_WEBSOCKET_MAX_FRAME_SIZE,
+    PurgeScope, RateLimitPolicy, RouteCacheConfig, RouteConfig, RoutePolicies, ServiceType,
+    StaticFileConfig, TokenEstimation, TokenRateLimit, UnknownKeyAction,
+    DEFAULT_WEBSOCKET_MAX_FRAME_SIZE, MAX_WEBSOCKET_MAX_FRAME_SIZE,
 };
 
 // Server
@@ -1071,6 +1071,7 @@ impl Config {
                 policies: RoutePolicies::default(),
                 filters: vec![],
                 builtin_handler: None,
+                purge_scope: None,
                 waf_enabled: false,
                 retry_policy: None,
                 static_files: None,

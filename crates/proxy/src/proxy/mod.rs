@@ -1008,10 +1008,15 @@ impl ZentinelProxy {
                     // Only now, with the routes that used them gone, drop the cache
                     // settings of the routes the new configuration dropped.
                     let cache_removed = cache_manager.remove_unlisted(&new_cache_configs);
+                    // The purges made in a namespace or service it dropped are
+                    // reduced to the time of the last one.
+                    let purges_collapsed =
+                        cache_manager.collapse_unlisted_purges(&Self::purge_scopes(&new_config));
                     info!(
                         registered = new_cache_configs.len(),
                         enabled = new_cache_configs.values().filter(|c| c.enabled).count(),
                         removed = cache_removed,
+                        purges_collapsed = purges_collapsed,
                         "Route cache settings reloaded"
                     );
 
@@ -1424,6 +1429,22 @@ impl ZentinelProxy {
             .routes
             .iter()
             .map(|route| (route.id.clone(), Self::route_cache_config(route)))
+            .collect()
+    }
+
+    /// The namespaces and services of `config`: the scopes, next to the top
+    /// level, a cache purge can be made in.
+    fn purge_scopes(config: &Config) -> HashSet<Scope> {
+        config
+            .namespaces
+            .iter()
+            .flat_map(|ns| {
+                let services = ns.services.iter().map(|service| Scope::Service {
+                    namespace: ns.id.clone(),
+                    service: service.id.clone(),
+                });
+                std::iter::once(Scope::Namespace(ns.id.clone())).chain(services)
+            })
             .collect()
     }
 
@@ -4278,5 +4299,118 @@ mod cache_default_ttl_log_tests {
                 "{log}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod purge_scope_tests {
+    use super::ZentinelProxy;
+    use std::collections::HashSet;
+    use zentinel_common::ids::Scope;
+
+    /// The warning about a purge route that covers nothing goes by
+    /// `RouteConfig::stores_responses`, and the proxy by the cache settings it
+    /// registers. They may differ only for the routes it answers itself, which
+    /// never reach the cache.
+    #[test]
+    fn the_routes_that_store_responses_are_those_registered_with_a_cache() {
+        use zentinel_config::ServiceType;
+        let root = tempfile::tempdir().expect("a directory to serve");
+        let root = root.path().display();
+        for (served, service_type) in [
+            (r#"upstream "app""#.to_string(), ServiceType::Web),
+            (
+                r#"upstream "app"; service-type "api""#.to_string(),
+                ServiceType::Api,
+            ),
+            (
+                r#"upstream "app"; inference { provider "openai"; }"#.to_string(),
+                ServiceType::Inference,
+            ),
+            (
+                r#"builtin-handler "status""#.to_string(),
+                ServiceType::Builtin,
+            ),
+            (
+                format!(r#"static-files {{ root "{root}"; }}"#),
+                ServiceType::Static,
+            ),
+        ] {
+            for cache in [
+                "",
+                "cache { enabled #false; }",
+                "cache { enabled #true; }",
+                "cache { default-ttl-secs 60; }",
+            ] {
+                let config = zentinel_config::Config::from_kdl(&format!(
+                    r#"
+                    system {{ worker-threads 1 }}
+                    listeners {{ listener "http" {{ address "127.0.0.1:8080" }} }}
+                    upstreams {{ upstream "app" {{ target "127.0.0.1:9001" }} }}
+                    routes {{ route "r" {{ matches {{ path "/" }}; {served}; {cache} }} }}
+                    "#
+                ))
+                .expect("the configuration is valid");
+                let route = &config.routes[0];
+                assert_eq!(route.service_type, service_type);
+                let answered_here =
+                    matches!(service_type, ServiceType::Static | ServiceType::Builtin);
+                assert_eq!(
+                    route.stores_responses(),
+                    ZentinelProxy::route_cache_config(route).enabled && !answered_here,
+                    "{served} {cache}"
+                );
+            }
+        }
+    }
+
+    /// A reload collapses the purges of the scopes this does not list, so it
+    /// has to list every namespace and service of the configuration as it is
+    /// after lowering, with or without routes.
+    #[test]
+    fn the_purge_scopes_of_a_lowered_configuration_are_its_namespaces_and_services() {
+        let config = zentinel_config::Config::from_kdl(
+            r#"
+            system { worker-threads 1 }
+            listeners { listener "http" { address "127.0.0.1:8080"; protocol "http"; } }
+            routes {
+                route "health" {
+                    matches { path "/health" }
+                    builtin-handler "health"
+                }
+            }
+            namespace "shop" {
+                routes {
+                    route "purge" {
+                        matches { method "PURGE" }
+                        builtin-handler "cache-purge"
+                    }
+                }
+                service "api" {
+                    routes {
+                        route "purge" {
+                            matches { path-prefix "/api"; method "PURGE" }
+                            builtin-handler "cache-purge"
+                        }
+                    }
+                }
+            }
+            namespace "empty" {}
+            "#,
+        )
+        .expect("the configuration is valid")
+        .lower_scopes();
+
+        assert_eq!(
+            ZentinelProxy::purge_scopes(&config),
+            HashSet::from([
+                Scope::Namespace("shop".to_string()),
+                Scope::Service {
+                    namespace: "shop".to_string(),
+                    service: "api".to_string(),
+                },
+                Scope::Namespace("empty".to_string()),
+            ])
+        );
     }
 }

@@ -316,8 +316,8 @@ answers on **every** listener without a `namespace`, whichever listener it was
 written for.
 
 The `metrics`, `config`, `upstreams`, `cache-stats` and `cache-purge` handlers
-report or change the state of the whole proxy, so they belong on a listener of
-their own. Declare them in a namespace that has a listener bound to a loopback
+report or change the state of the proxy, so they belong on a listener of their
+own. Declare them in a namespace that has a listener bound to a loopback
 address (or to an interface only your operators can reach). The embedded
 default configuration is laid out this way:
 
@@ -358,6 +358,39 @@ namespace "admin" {
     }
 }
 ```
+
+A `cache-purge` route purges the entries of its own namespace (or service) only,
+so one in such an `admin` namespace purges nothing of the sites served
+elsewhere. Give it `purge-scope "all"` to cover every namespace and the top
+level:
+
+```kdl
+namespace "admin" {
+    listeners {
+        listener "http" {
+            address "127.0.0.1:9090"
+            protocol "http"
+        }
+    }
+
+    routes {
+        route "cache-purge" {
+            matches {
+                path-prefix "/"
+                method "PURGE"
+            }
+            builtin-handler "cache-purge"
+            purge-scope "all"   // default "namespace"
+        }
+    }
+}
+```
+
+A namespace that purges only its own entries leaves `purge-scope` out. Its purge
+route still belongs on a listener that clients cannot reach. Loading a
+configuration logs a warning for a purge route that covers no route with a
+cache, and `purge-scope` on any other route is an error. What a purge matches is
+described in the [schema reference](schema.md#builtinhandler).
 
 The conditions in a `matches` block must all hold (only several `host`
 conditions are alternatives), so a route that lists two `path` conditions that

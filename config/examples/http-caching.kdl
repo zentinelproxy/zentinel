@@ -353,11 +353,16 @@ namespace "admin" {
         // purges every entry that glob matches. No prefix is removed, so the
         // route matches every path.
         //
-        // A purge is not scoped by host or route: `PURGE /**` with the
-        // wildcard header purges every entry. That is why this route is in
-        // the "admin" namespace, whose listener is on loopback, and must not
-        // be copied into the top-level `routes` block, which serves the
-        // public listener.
+        // A purge is for the host of its request: `Host: shop.example.com`
+        // purges that site's entry. `X-Purge-All-Hosts: true` purges the URL
+        // for every host.
+        //
+        // A purge route covers the routes of its own namespace, and there is
+        // none with a cache in this one: `purge-scope "all"` makes it cover
+        // every namespace and the top level, where the cached routes are.
+        // Clients are not authenticated, so this route is in the "admin"
+        // namespace, whose listener is on loopback, and must not be copied
+        // into the top-level `routes` block, which serves the public listener.
         route "cache-purge" {
             priority "critical"
 
@@ -367,6 +372,7 @@ namespace "admin" {
             }
 
             builtin-handler "cache-purge"
+            purge-scope "all"
 
             policies {
                 failure-mode "closed"

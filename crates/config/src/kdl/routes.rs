@@ -37,6 +37,7 @@ pub(crate) const RECOGNIZED_ROUTE_CHILDREN: &[&str] = &[
     "inference",
     "filters",
     "builtin-handler",
+    "purge-scope",
     "cache",
     "shadow",
     "waf-enabled",
@@ -103,6 +104,8 @@ pub fn parse_routes(node: &kdl::KdlNode) -> Result<Vec<RouteConfig>> {
                 if let Some(problem) = problem {
                     warn!("{}", problem);
                 }
+
+                let purge_scope = parse_purge_scope(child, &id)?;
 
                 // Parse cache configuration
                 let cache_config = parse_cache_config_opt(child)?;
@@ -178,6 +181,7 @@ pub fn parse_routes(node: &kdl::KdlNode) -> Result<Vec<RouteConfig>> {
                     policies,
                     filters,
                     builtin_handler,
+                    purge_scope,
                     waf_enabled: get_bool_entry(child, "waf-enabled")?.unwrap_or(false),
                     retry_policy,
                     static_files,
@@ -491,6 +495,33 @@ fn parse_builtin_handler(name: &str) -> Option<BuiltinHandler> {
         "cache-purge" | "cache_purge" => Some(BuiltinHandler::CachePurge),
         "cache-stats" | "cache_stats" => Some(BuiltinHandler::CacheStats),
         _ => None,
+    }
+}
+
+/// Parse a route's `purge-scope`: `"namespace"` or `"all"`.
+///
+/// Whether the route is a `cache-purge` route is checked in validation, so
+/// that a JSON or TOML configuration is checked the same way.
+///
+/// # Errors
+///
+/// Returns an error when the node is written more than once, or is not followed
+/// by exactly one of the two values. It is not a list of namespaces, so
+/// `purge-scope "all" "shop"` is refused instead of read as `"all"`.
+fn parse_purge_scope(route: &kdl::KdlNode, route_id: &str) -> Result<Option<PurgeScope>> {
+    let Some(node) = get_unique_child(route, "purge-scope")? else {
+        return Ok(None);
+    };
+    let values = string_args(node)?;
+    match values.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["namespace"] => Ok(Some(PurgeScope::Namespace)),
+        ["all"] => Ok(Some(PurgeScope::All)),
+        _ => Err(anyhow::anyhow!(
+            "Route '{route_id}': purge-scope takes one value, \"namespace\" (the default: the \
+             namespace or service the route is in) or \"all\" (every namespace and the top \
+             level), not '{}'",
+            node.to_string().trim()
+        )),
     }
 }
 
@@ -3256,6 +3287,66 @@ mod tests {
             config.routes.iter().any(|r| r.websocket_inspection),
             "the example advertises frame inspection and should enable it on at least one route"
         );
+    }
+
+    mod purge_scope {
+        use crate::routes::PurgeScope;
+
+        fn parsed(line: &str) -> anyhow::Result<Option<PurgeScope>> {
+            let config = crate::Config::from_kdl(&format!(
+                r#"
+                system {{ worker-threads 1 }}
+                listeners {{ listener "http" {{ address "127.0.0.1:8080" }} }}
+                routes {{
+                    route "purge" {{
+                        matches {{ method "PURGE" }}
+                        builtin-handler "cache-purge"
+                        {line}
+                    }}
+                }}
+                "#
+            ))?;
+            Ok(config.routes[0].purge_scope)
+        }
+
+        #[test]
+        fn takes_namespace_or_all_and_may_be_left_out() {
+            assert_eq!(parsed("").unwrap(), None);
+            assert_eq!(PurgeScope::default(), PurgeScope::Namespace);
+            assert_eq!(
+                parsed(r#"purge-scope "namespace""#).unwrap(),
+                Some(PurgeScope::Namespace)
+            );
+            assert_eq!(
+                parsed(r#"purge-scope "all""#).unwrap(),
+                Some(PurgeScope::All)
+            );
+        }
+
+        /// A value that is not one of the two never falls back to one of them,
+        /// and neither does a list of namespaces.
+        #[test]
+        fn refuses_anything_else() {
+            for line in [
+                r#"purge-scope "al""#,
+                r#"purge-scope "ALL""#,
+                r#"purge-scope "shop""#,
+                r#"purge-scope "all" "shop""#,
+                r#"purge-scope "namespace" "shop""#,
+                r#"purge-scope """#,
+                r#"purge-scope to="all""#,
+                "purge-scope #true",
+                "purge-scope #null",
+                "purge-scope",
+            ] {
+                let error = parsed(line).expect_err(line).to_string();
+                assert!(error.contains("purge-scope"), "{line}: {error}");
+            }
+            let error = parsed(r#"purge-scope "shop""#).unwrap_err().to_string();
+            for part in ["'purge'", r#""namespace""#, r#""all""#, r#""shop""#] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        }
     }
 
     mod websocket_max_frame_size {

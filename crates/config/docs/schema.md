@@ -197,6 +197,7 @@ Request routing configuration.
 | `cache` | `RouteCacheConfig` | - | HTTP caching config (see [Cache](#routecacheconfig)) |
 | `filters` | `[string]` | `[]` | Filter IDs to apply |
 | `builtin-handler` | `string` | - | Built-in handler (for `builtin` service type) |
+| `purge-scope` | `string` | `"namespace"` | What the purges of a `cache-purge` route cover: `"namespace"`, the entries of the namespace or service the route is in (every entry for a top-level route), or `"all"`, every entry. Refused on a route without `builtin-handler "cache-purge"` |
 | `waf-enabled` | `bool` | `false` | Not applied ([details](#accepted-but-not-applied)). It does not change how requests are handled; a route's traffic is inspected by the agents its `filters` list |
 | `retry-policy` | `RetryPolicy` | - | Retry policy |
 | `static-files` | `StaticFileConfig` | - | Static file config (for `static` type) |
@@ -298,12 +299,24 @@ query as sent, so `PURGE /p?x=1` purges the entry of `/p?x=1` only (the route
 has to match the URL itself, for example `path-prefix "/"` with
 `method "PURGE"`). With the header `X-Purge-Wildcard: true` the URL is a glob.
 What a purge matches and how long it applies is described under
-[`cache`](../../proxy/docs/modules.md#cache). A purge is not scoped by host or
-route, and `PURGE /**` with the wildcard header purges every entry, so declare
-the route on an admin-only listener or namespace (as the handlers marked
-"admin" above are), never at the top level of a configuration with a public
-listener: there any client could purge every tenant's entries. A URL or glob
-over 4 KiB is refused with 414.
+[`cache`](../../proxy/docs/modules.md#cache). A URL or glob over 4 KiB is
+refused with 414.
+
+A purge covers the entries of the namespace or service its route is in that were
+stored for the host of its request. A top-level route covers the entries of
+every namespace and of the top level. Two things widen that:
+
+- `purge-scope "all"` on the route, for every namespace and the top level. A
+  purge route in a namespace of its own needs it to purge the rest of the
+  configuration. No header can ask for it. A purge route whose purges cover
+  nothing, because no route in its scope has a `cache` with `enabled #true`, is
+  reported with a warning when the configuration is loaded.
+- `X-Purge-All-Hosts: true` on the request, for every host within that scope.
+
+The handler does not authenticate its clients, so declare the route on an
+admin-only listener or namespace (as the handlers marked "admin" above are),
+never at the top level of a configuration with a public listener: there any
+client could purge every entry.
 
 A builtin route is served on the listeners that serve the route, like any
 other: written at the top level, it answers on every listener without a

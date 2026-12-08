@@ -212,21 +212,26 @@ impl ZentinelProxy {
         super::filters::decide_route(ctx, route_match, self.config_manager.current())
     }
 
-    /// Record the namespace and service of the route a request matched, from
-    /// the (lowered) configuration: their `limits` apply to the request, and
-    /// the access log reports them. A global route leaves both unset.
+    /// Record the namespace and service of the route a request matched: their
+    /// `limits` apply to the request, the access log reports them, and a cache
+    /// purge covers them. A global route leaves both unset.
+    ///
+    /// `scope` is [`RouteMatch::scope`](crate::routing::RouteMatch::scope),
+    /// not a lookup in the current configuration. During a reload that takes
+    /// a namespace out, its routes are still matched when the configuration
+    /// without them is current, and a lookup there would find them global: a
+    /// purge made in the namespace would cover every entry.
     ///
     /// Taken from the route rather than from the listener: since #548 the
     /// routes of a namespace without a listener of its own are served on the
     /// global listeners, and a namespace listener serves its services' routes.
-    fn set_route_scope(&self, ctx: &mut RequestContext) {
+    fn set_route_scope(&self, ctx: &mut RequestContext, scope: &zentinel_common::ids::Scope) {
         if ctx.route_id.is_some() && ctx.config.is_none() {
             ctx.config = Some(self.config_manager.current());
         }
-        apply_route_scope(ctx);
-        let scope = ctx.scope();
+        apply_route_scope(ctx, scope);
         if let Some(active) = ctx.active_request.as_mut() {
-            active.set_scope(scope);
+            active.set_scope(scope.clone());
         }
     }
 
@@ -821,7 +826,7 @@ impl ProxyHttp for ZentinelProxy {
         self.decide_route(ctx, &route_match)?;
         // The route's namespace and service: their `limits` apply to the
         // request (#542, #548), and the access log reports them.
-        self.set_route_scope(ctx);
+        self.set_route_scope(ctx, &route_match.scope);
 
         // Parse incoming W3C trace context if present
         if let Some(traceparent) = req_header.headers.get(crate::otel::TRACEPARENT_HEADER) {
@@ -982,6 +987,7 @@ impl ProxyHttp for ZentinelProxy {
             crate::routing::RouteMatch {
                 route_id: zentinel_common::RouteId::new(route_id),
                 config: route_config.clone(),
+                scope: ctx.scope(),
             }
         } else {
             // The inference response cache generation, taken before any matcher
@@ -1061,7 +1067,7 @@ impl ProxyHttp for ZentinelProxy {
             };
 
             self.decide_route(ctx, &match_result)?;
-            self.set_route_scope(ctx);
+            self.set_route_scope(ctx, &match_result.scope);
 
             // Set trace_id if not already set by early_request_filter
             if ctx.trace_id.is_empty() {
@@ -2074,6 +2080,7 @@ impl ProxyHttp for ZentinelProxy {
                 let route_match = crate::routing::RouteMatch {
                     route_id: zentinel_common::RouteId::new(ctx.route_id.as_deref().unwrap_or("")),
                     config: route_config.clone(),
+                    scope: ctx.scope(),
                 };
                 return self.handle_static_route(session, ctx, &route_match).await;
             } else if route_config.service_type == zentinel_config::ServiceType::Builtin {
@@ -2099,6 +2106,7 @@ impl ProxyHttp for ZentinelProxy {
                 let route_match = crate::routing::RouteMatch {
                     route_id: zentinel_common::RouteId::new(ctx.route_id.as_deref().unwrap_or("")),
                     config: route_config.clone(),
+                    scope: ctx.scope(),
                 };
                 return self.handle_builtin_route(session, ctx, &route_match).await;
             }
@@ -4231,14 +4239,22 @@ impl ProxyHttp for ZentinelProxy {
         Self::CTX: Send + Sync,
     {
         // A purge applies to an entry that was created before it. The entry
-        // is for the URL of this request, whatever the host or method. A
-        // revalidation (304) does not change `created`, so an entry that
-        // was revalidated after a purge is still purged.
+        // is for the route, the host and the URL of this request, as its key
+        // is. A revalidation (304) does not change `created`, so an entry
+        // that was revalidated after a purge is still purged.
         let url = crate::cache::request_url(&session.req_header().uri);
+        let stored = crate::cache::StoredResponse {
+            namespace: ctx.namespace.as_deref(),
+            service: ctx.service.as_deref(),
+            host: ctx.host.as_deref().unwrap_or(""),
+            url,
+            created_at: meta.created(),
+        };
 
-        if let Some(reason) = self.cache_manager.invalidation_reason(url, meta.created()) {
+        if let Some(reason) = self.cache_manager.invalidation_reason(&stored) {
             // Counted, and logged at `debug`: after the limit on purges
-            // kept is passed, every cached entry is invalidated once.
+            // kept in a scope is passed, every entry it covers is
+            // invalidated once.
             self.cache_manager.record_invalidated_hit(reason);
             debug!(
                 correlation_id = %ctx.trace_id,
@@ -10428,14 +10444,9 @@ fn set_correlation_header(req_header: &mut pingora::http::RequestHeader, trace_i
     req_header.insert_header("X-Correlation-Id", trace_id).ok();
 }
 
-/// Set `ctx.namespace` and `ctx.service` to the scope of the route the
-/// request matched, from `ctx.config` (the lowered configuration). A global
-/// route, or a request without a route or a configuration, leaves both unset.
-fn apply_route_scope(ctx: &mut RequestContext) {
-    let (Some(route_id), Some(config)) = (ctx.route_id.as_deref(), ctx.config.as_ref()) else {
-        return;
-    };
-    let scope = config.route_scope(route_id);
+/// Set `ctx.namespace` and `ctx.service` to `scope`, the scope of the route
+/// the request matched. A global route leaves both unset.
+fn apply_route_scope(ctx: &mut RequestContext, scope: &zentinel_common::ids::Scope) {
     ctx.namespace = scope.namespace().map(str::to_string);
     ctx.service = scope.service().map(str::to_string);
 }
@@ -10513,8 +10524,8 @@ mod scoped_request_metrics_tests {
         let mut ctx = RequestContext::new();
         ctx.route_id = Some(route_id.to_string());
         ctx.method = "GET".to_string();
+        apply_route_scope(&mut ctx, &config.route_scope(route_id));
         ctx.config = Some(Arc::new(config));
-        apply_route_scope(&mut ctx);
         ctx
     }
 

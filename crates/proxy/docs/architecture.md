@@ -267,9 +267,12 @@ again from every reloaded configuration, and the reload logs one
 many of them are cached, and how many registrations were removed. A
 `default-ttl-secs` above the longest lifetime the cache applies is warned about
 at each reload, as it is at startup. A reload does not touch the cache storage
-(the top-level `cache` block still needs a restart), the purge state or the
-statistics, and it does not remove a response that is already stored. What the
-settings decide about such a response differs by side:
+(the top-level `cache` block still needs a restart), the statistics or the
+purges of the top level and of the namespaces and services it still has, and it
+does not remove a response that is already stored (the purges of a namespace or
+service it no longer has are reduced to the time of the last one, see
+[`cache`](modules.md#cache)). What the settings
+decide about such a response differs by side:
 
 - The request side applies at once: whether the route is cached,
   `cacheable-methods`, `exclude-extensions` and `exclude-paths` decide whether a
