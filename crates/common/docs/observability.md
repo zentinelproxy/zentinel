@@ -173,9 +173,9 @@ A target has a series once a request has been sent to it.
 ```rust
 // Record agent call latency
 metrics.record_agent_latency(
-    "waf-agent",           // agent
-    "request-headers",     // event
-    Duration::from_ms(5),  // duration
+    "waf-agent",                   // agent
+    "request-headers",             // event
+    Duration::from_millis(5),      // duration
 );
 
 // Record agent timeout
@@ -188,10 +188,22 @@ metrics.record_blocked_request("waf_rule_942100");
 **Prometheus Metrics:**
 
 ```
-zentinel_agent_latency_seconds{agent="waf-agent", event="request-headers", quantile="0.99"}
+zentinel_agent_latency_seconds_bucket{agent="waf-agent", event="request-headers", le="0.01"}
 zentinel_agent_timeouts_total{agent="waf-agent", event="request-body"}
 zentinel_blocked_requests_total{reason="waf_rule_942100"}
 ```
+
+The proxy's agent manager records both for every agent call on the request
+and response paths, WebSocket frames and guardrail inspections. `agent` is the
+agent's id and `event` one of `request-headers`, `request-body`,
+`response-headers`, `response-body`, `websocket-frame` and `guardrail`.
+`zentinel_agent_latency_seconds` is observed for each call that returned,
+with an answer or an error; `zentinel_agent_timeouts_total` counts calls cut
+off by their timeout (the agent's `timeout-ms`, shortened by the filter's
+`timeout-ms` or, for streamed body chunks, by `chunk-timeout-ms`). A call that
+was not made because no call slot came free within the timeout is not
+counted as an agent timeout. The informational `request-complete` event is not
+recorded.
 
 ### Body Metrics
 
@@ -207,48 +219,41 @@ zentinel_request_body_size_bytes{route="api"}
 zentinel_response_body_size_bytes{route="api"}
 ```
 
+The proxy observes both once per request, when it ends: the body bytes read
+from the client and the body bytes written to it, whoever wrote the response
+(the upstream, the cache or the proxy itself). `route` is the route id, or
+`unknown` when no route matched.
+
 ### TLS Metrics
 
 ```rust
 metrics.record_tls_handshake(
-    "TLS1.3",              // version
-    Duration::from_ms(10), // duration
+    "TLSv1_3",                  // version
+    Duration::from_millis(10),  // duration
 );
 ```
 
 **Prometheus Metrics:**
 
 ```
-zentinel_tls_handshake_duration_seconds{version="TLS1.3", quantile="0.99"}
+zentinel_tls_handshake_duration_seconds_bucket{version="TLSv1_3", le="0.01"}
 ```
 
-### Connection Pool Metrics
-
-```rust
-// Update pool state
-metrics.update_connection_pool(
-    "backend", // upstream
-    50,        // total size
-    10,        // idle count
-);
-
-// Record connection acquisition
-metrics.record_connection_acquired("backend");
-```
-
-**Prometheus Metrics:**
-
-```
-zentinel_connection_pool_size{upstream="backend"}
-zentinel_connection_pool_idle{upstream="backend"}
-zentinel_connection_pool_acquired_total{upstream="backend"}
-```
+The proxy observes the handshake of every TLS connection its listeners
+accept, from the accepted TCP connection to the finished handshake. `version`
+is the negotiated protocol as the TLS library names it (`TLSv1_2`,
+`TLSv1_3`). Handshakes that fail are not observed.
 
 ### System Metrics
 
 ```rust
-// Update system metrics (CPU, memory)
-metrics.update_system_metrics();
+use zentinel_common::observability::ProcessSampler;
+
+// Keep the sampler: CPU usage is measured between two readings.
+if let Some(mut sampler) = ProcessSampler::new() {
+    metrics.update_system_metrics(&mut sampler);
+}
+metrics.set_open_connections(42);
 ```
 
 **Prometheus Metrics:**
@@ -258,6 +263,15 @@ zentinel_memory_usage_bytes
 zentinel_cpu_usage_percent
 zentinel_open_connections
 ```
+
+The proxy reads these every 5 seconds. `zentinel_memory_usage_bytes` is the
+resident memory of the Zentinel process and `zentinel_cpu_usage_percent` its
+CPU usage since the previous reading, in percent of one core (above 100 when it
+uses more than one). `zentinel_open_connections` is the number of client
+connections of the HTTP listeners the proxy is serving.
+
+Upstream connection pools are kept by Pingora, which does not expose their
+size, so there are no connection pool metrics.
 
 ### WebSocket Metrics
 
@@ -465,12 +479,9 @@ refusals are `zentinel_blocked_requests_total{reason="rate_limited"}` and
 | `zentinel_request_body_size_bytes` | Histogram | route | Request body size |
 | `zentinel_response_body_size_bytes` | Histogram | route | Response body size |
 | `zentinel_tls_handshake_duration_seconds` | Histogram | version | TLS handshake time |
-| `zentinel_connection_pool_size` | Gauge | upstream | Pool total size |
-| `zentinel_connection_pool_idle` | Gauge | upstream | Pool idle connections |
-| `zentinel_connection_pool_acquired_total` | Counter | upstream | Connections acquired |
-| `zentinel_memory_usage_bytes` | Gauge | - | Memory usage |
-| `zentinel_cpu_usage_percent` | Gauge | - | CPU usage |
-| `zentinel_open_connections` | Gauge | - | Open connections |
+| `zentinel_memory_usage_bytes` | Gauge | - | Resident memory of the process |
+| `zentinel_cpu_usage_percent` | Gauge | - | CPU usage of the process (percent of one core) |
+| `zentinel_open_connections` | Gauge | - | Client connections being served |
 | `zentinel_websocket_frames_total` | Counter | route, direction, opcode, decision | WS frames |
 | `zentinel_websocket_connections_total` | Counter | route | WS connections |
 | `zentinel_agent_body_chunks_total` | Counter | route | Streamed request body chunks sent to body agents |
