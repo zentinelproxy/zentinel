@@ -116,6 +116,10 @@ for details.
 ## [Unreleased]
 
 ### Fixed
+- **Dependencies:** `serde_json` 1.0.157 (RUSTSEC-2026-0649: a `RawValue`
+  deserialized from a map skipped JSON validation; RUSTSEC-2026-0650: a deeply
+  nested value could overflow the stack while parsing) and `wasmtime` 50.0.4
+  (RUSTSEC-2026-0633 to -0647, in the WASM agent runtime).
 - **Gateway API: an HTTPS listener without a usable certificate no longer
   takes down every route.** The controller wrote it as an `https` listener
   with no `tls` block, which the proxy refuses, and since the proxy loads its
