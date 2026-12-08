@@ -1257,7 +1257,12 @@ fn run_server(
     // it. It exists before ACME is initialized because the renewal schedulers
     // are created there, while the listeners' resolvers are only built (and
     // registered here) afterwards.
-    let cert_reloader = Arc::new(CertificateReloader::new());
+    //
+    // It is the configuration manager's: a reload re-reads the listeners'
+    // certificates and gives a bound listener its new ones through it. A
+    // registry of its own here left the manager's empty, so a reload changed
+    // no certificate (#968).
+    let cert_reloader = config_manager.cert_reloader();
 
     // Initialize ACME if any listener has it configured
     let acme_state = runtime

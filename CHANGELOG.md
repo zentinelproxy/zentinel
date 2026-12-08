@@ -129,6 +129,10 @@ for details.
   deserialized from a map skipped JSON validation; RUSTSEC-2026-0650: a deeply
   nested value could overflow the stack while parsing) and `wasmtime` 50.0.4
   (RUSTSEC-2026-0633 to -0647, in the WASM agent runtime).
+- **A configuration reload re-reads the listeners' certificate files.** It
+  reported "All certificates reloaded successfully" with `success_count=0`:
+  the listeners were registered with a certificate registry of their own,
+  which only SIGHUP used, and the reload's was empty. There is now one.
 - **Gateway API: an HTTPS listener without a usable certificate no longer
   takes down every route.** The controller wrote it as an `https` listener
   with no `tls` block, which the proxy refuses, and since the proxy loads its
