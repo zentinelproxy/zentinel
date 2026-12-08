@@ -159,14 +159,14 @@ fn try_start_daemon(dir: &Path, cli_flag: bool, attempt: u32) -> Option<(Daemon,
     if cli_flag {
         command.arg("-d");
     }
-    let mut launcher = command
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out.try_clone().unwrap()))
-        .stderr(Stdio::from(out))
-        .spawn()
-        .unwrap();
+    let mut launcher = support::spawn(
+        command
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out.try_clone().unwrap()))
+            .stderr(Stdio::from(out)),
+    );
     let daemon = Daemon {
         pid_file: pid_file.clone(),
         log,
@@ -271,15 +271,15 @@ fn broken_config_fails_in_the_foreground() {
     let config_path = dir.path().join("zentinel.kdl");
     std::fs::write(&config_path, "listeners {\n").unwrap();
 
-    let mut launcher = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-        .arg("-d")
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut launcher = support::spawn(
+        Command::new(env!("CARGO_BIN_EXE_zentinel"))
+            .arg("-d")
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    );
     let mut exit = None;
     wait_until(Duration::from_secs(20), || {
         exit = launcher.try_wait().unwrap();

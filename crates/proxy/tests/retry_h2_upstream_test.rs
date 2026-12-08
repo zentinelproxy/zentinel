@@ -348,13 +348,13 @@ impl Proxy {
         std::fs::write(&path, config).unwrap();
         let log = dir.join(format!("zentinel-{attempt}.log"));
         let log_file = std::fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_zentinel"))
-            .arg("-c")
-            .arg(&path)
-            .stdout(Stdio::from(log_file.try_clone().unwrap()))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .unwrap();
+        let child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_zentinel"))
+                .arg("-c")
+                .arg(&path)
+                .stdout(Stdio::from(log_file.try_clone().unwrap()))
+                .stderr(Stdio::from(log_file)),
+        );
         // Dropping it, on a failure below too, stops this child.
         let mut proxy = Proxy {
             child,
