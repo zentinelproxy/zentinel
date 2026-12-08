@@ -116,6 +116,21 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **A response the cache refused for its size is remembered** (#953). Since
+  26.12_7, each `HEAD`, `Range` or conditional request for a response over a
+  route's `max-size-bytes` fetched the whole body from the upstream. Now the
+  first request does, and the proxy remembers the key (16384 at most, not
+  configurable): later requests for it skip the cache and go to the upstream
+  as the client sent them. An upstream that does not support ranges or
+  validators then answers as it would to the client directly. These requests
+  are counted in the new `zentinel_cache_too_large_predicted_total{route}`, no
+  longer as `too_large` in `zentinel_cache_not_stored_total`, and show
+  `detail=too-large` in `Cache-Status`, unless their response is stored.
+  Raising `max-size-bytes` applies at once. A response with `Vary` is not
+  remembered, and neither is a stored one that a lowered `max-size-bytes`
+  refuses when the upstream answers its revalidation with a `304`.
+
 ## [26.12_9] - 2026-12-08
 
 **Crate version:** 0.6.76
@@ -138,19 +153,6 @@ for details.
   reported "All certificates reloaded successfully" with `success_count=0`:
   the listeners were registered with a certificate registry of their own,
   which only SIGHUP used, and the reload's was empty. There is now one.
-- **A response the cache refused for its size is remembered** (#953). Since
-  26.12_7, each `HEAD`, `Range` or conditional request for a response over a
-  route's `max-size-bytes` fetched the whole body from the upstream. Now the
-  first request does, and the proxy remembers the key (16384 at most, not
-  configurable): later requests for it skip the cache and go to the upstream
-  as the client sent them. An upstream that does not support ranges or
-  validators then answers as it would to the client directly. These requests
-  are counted in the new `zentinel_cache_too_large_predicted_total{route}`, no
-  longer as `too_large` in `zentinel_cache_not_stored_total`, and show
-  `detail=too-large` in `Cache-Status`, unless their response is stored.
-  Raising `max-size-bytes` applies at once. A response with `Vary` is not
-  remembered, and neither is a stored one that a lowered `max-size-bytes`
-  refuses when the upstream answers its revalidation with a `304`.
 - **Gateway API: an HTTPS listener without a usable certificate no longer
   takes down every route.** The controller wrote it as an `https` listener
   with no `tls` block, which the proxy refuses, and since the proxy loads its
