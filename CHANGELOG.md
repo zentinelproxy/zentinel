@@ -130,6 +130,32 @@ for details.
   Raising `max-size-bytes` applies at once. A response with `Vary` is not
   remembered, and neither is a stored one that a lowered `max-size-bytes`
   refuses when the upstream answers its revalidation with a `304`.
+- **Eleven registered metrics were never recorded** (#966): `/metrics` showed
+  them empty or at zero, so an alert on agent timeouts never fired. Now
+  recorded:
+  - `zentinel_agent_timeouts_total` and `zentinel_agent_latency_seconds`, for
+    every agent call on the request and response paths, WebSocket frames and
+    guardrail inspections, labelled by agent id and event (`request-headers`,
+    `request-body`, `response-headers`, `response-body`, `websocket-frame`,
+    `guardrail`). A timeout is a call cut off by its timeout; latency is
+    observed for every call that returned, with an answer or an error.
+  - `zentinel_request_body_size_bytes` and `zentinel_response_body_size_bytes`,
+    once per request: the body bytes read from and written to the client.
+  - `zentinel_tls_handshake_duration_seconds`, for every TLS connection the
+    listeners accept, by negotiated version (`TLSv1_2`, `TLSv1_3`).
+  - `zentinel_open_connections`, `zentinel_memory_usage_bytes` and
+    `zentinel_cpu_usage_percent`, read every 5 seconds: the client connections
+    being served, and the resident memory and CPU usage (in percent of one
+    core) of the Zentinel process. (The unused recorder would have reported
+    the machine's total memory, and a CPU reading with no interval to
+    measure over.)
+
+  Removed, because Pingora keeps the upstream connection pools and does not
+  expose their size: `zentinel_connection_pool_size`,
+  `zentinel_connection_pool_idle` and `zentinel_connection_pool_acquired_total`
+  (with `RequestMetrics::update_connection_pool` and
+  `record_connection_acquired`). `RequestMetrics::update_system_metrics` now
+  takes a `ProcessSampler`.
 
 ## [26.12_9] - 2026-12-08
 

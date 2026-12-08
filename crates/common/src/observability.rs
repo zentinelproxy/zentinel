@@ -65,6 +65,61 @@ pub fn init_tracing() -> Result<()> {
     Ok(())
 }
 
+/// One reading of the proxy process's resource use; see [`ProcessSampler`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessSample {
+    /// Resident set size of the process, in bytes.
+    pub resident_bytes: u64,
+    /// CPU time the process used since the previous reading, in percent of
+    /// one core. `None` on the first reading, which has nothing to compare
+    /// with.
+    pub cpu_percent: Option<f64>,
+}
+
+/// Reads the resident memory and CPU usage of the current process, for
+/// `zentinel_memory_usage_bytes` and `zentinel_cpu_usage_percent`.
+///
+/// CPU usage is the CPU time used between two readings over the time between
+/// them, so one sampler is kept and read periodically (see
+/// [`RequestMetrics::update_system_metrics`]). Each reading refreshes this
+/// one process only.
+pub struct ProcessSampler {
+    system: sysinfo::System,
+    pid: sysinfo::Pid,
+    readings: u64,
+}
+
+impl ProcessSampler {
+    /// A sampler of the current process, or `None` where the platform does
+    /// not support reading it.
+    pub fn new() -> Option<Self> {
+        let pid = sysinfo::get_current_pid().ok()?;
+        let system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()).ok()?;
+        Some(Self {
+            system,
+            pid,
+            readings: 0,
+        })
+    }
+
+    /// Read the process now. `None` if it could not be read.
+    pub fn sample(&mut self) -> Option<ProcessSample> {
+        self.system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[self.pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu(),
+        );
+        let process = self.system.process(self.pid)?;
+        self.readings += 1;
+        Some(ProcessSample {
+            resident_bytes: process.memory(),
+            cpu_percent: (self.readings > 1).then(|| f64::from(process.cpu_usage())),
+        })
+    }
+}
+
 /// Request metrics collector
 pub struct RequestMetrics {
     /// Request latency histogram by route
@@ -109,13 +164,11 @@ pub struct RequestMetrics {
     response_body_size: HistogramVec,
     /// TLS handshake duration
     tls_handshake_duration: HistogramVec,
-    /// Connection pool metrics
-    connection_pool_size: IntGaugeVec,
-    connection_pool_idle: IntGaugeVec,
-    connection_pool_acquired: IntCounterVec,
-    /// System metrics
+    /// Resident memory of the proxy process
     memory_usage: IntGauge,
+    /// CPU usage of the proxy process
     cpu_usage: Gauge,
+    /// Client connections the proxy is serving
     open_connections: IntGauge,
     /// WebSocket metrics
     websocket_frames_total: IntCounterVec,
@@ -400,47 +453,23 @@ impl RequestMetrics {
         )
         .context("Failed to register tls_handshake_duration metric")?;
 
-        let connection_pool_size = register_int_gauge_vec_with_registry!(
-            "zentinel_connection_pool_size",
-            "Total connections in pool",
-            &["upstream"],
-            registry
-        )
-        .context("Failed to register connection_pool_size metric")?;
-
-        let connection_pool_idle = register_int_gauge_vec_with_registry!(
-            "zentinel_connection_pool_idle",
-            "Idle connections in pool",
-            &["upstream"],
-            registry
-        )
-        .context("Failed to register connection_pool_idle metric")?;
-
-        let connection_pool_acquired = register_int_counter_vec_with_registry!(
-            "zentinel_connection_pool_acquired_total",
-            "Total connections acquired from pool",
-            &["upstream"],
-            registry
-        )
-        .context("Failed to register connection_pool_acquired metric")?;
-
         let memory_usage = register_int_gauge_with_registry!(
             "zentinel_memory_usage_bytes",
-            "Current memory usage in bytes",
+            "Resident memory of the Zentinel process in bytes",
             registry
         )
         .context("Failed to register memory_usage metric")?;
 
         let cpu_usage = register_gauge_with_registry!(
             "zentinel_cpu_usage_percent",
-            "Current CPU usage percentage",
+            "CPU usage of the Zentinel process in percent of one core (above 100 when it uses more than one)",
             registry
         )
         .context("Failed to register cpu_usage metric")?;
 
         let open_connections = register_int_gauge_with_registry!(
             "zentinel_open_connections",
-            "Number of open connections",
+            "Client connections the proxy is serving",
             registry
         )
         .context("Failed to register open_connections metric")?;
@@ -608,9 +637,6 @@ impl RequestMetrics {
             request_body_size,
             response_body_size,
             tls_handshake_duration,
-            connection_pool_size,
-            connection_pool_idle,
-            connection_pool_acquired,
             memory_usage,
             cpu_usage,
             open_connections,
@@ -924,48 +950,18 @@ impl RequestMetrics {
             .observe(duration.as_secs_f64());
     }
 
-    /// Update connection pool metrics
-    pub fn update_connection_pool(&self, upstream: &str, size: i64, idle: i64) {
-        self.connection_pool_size
-            .with_label_values(&[upstream])
-            .set(size);
-        self.connection_pool_idle
-            .with_label_values(&[upstream])
-            .set(idle);
-    }
-
-    /// Record connection acquisition from pool
-    pub fn record_connection_acquired(&self, upstream: &str) {
-        self.connection_pool_acquired
-            .with_label_values(&[upstream])
-            .inc();
-    }
-
-    /// Update system metrics
-    pub fn update_system_metrics(&self) {
-        use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
-
-        // Create system with specific refresh kinds
-        // sysinfo 0.40 made construction fallible; on failure keep the
-        // previous gauge values rather than reporting zeros.
-        let mut system = match System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_cpu(CpuRefreshKind::everything())
-                .with_memory(MemoryRefreshKind::everything()),
-        ) {
-            Ok(system) => system,
-            Err(e) => {
-                tracing::debug!(error = %e, "Failed to read system metrics");
-                return;
-            }
+    /// Set the process gauges from a fresh `sampler` reading. Nothing is
+    /// set when the process cannot be read, so the gauges keep their last
+    /// value rather than drop to zero.
+    pub fn update_system_metrics(&self, sampler: &mut ProcessSampler) {
+        let Some(sample) = sampler.sample() else {
+            return;
         };
-
-        // Get memory usage
-        self.memory_usage.set(system.total_memory() as i64);
-
-        // Get CPU usage
-        system.refresh_cpu_usage();
-        self.cpu_usage.set(system.global_cpu_usage() as f64);
+        self.memory_usage
+            .set(i64::try_from(sample.resident_bytes).unwrap_or(i64::MAX));
+        if let Some(cpu) = sample.cpu_percent {
+            self.cpu_usage.set(cpu);
+        }
     }
 
     /// Set open connections count
@@ -1396,6 +1392,46 @@ mod tests {
                 "method {method:?} produced a new string on the second call"
             );
         }
+    }
+
+    /// The process gauges hold this process's own readings: its resident
+    /// memory (not the machine's total), and its CPU usage only from the
+    /// second reading on, when there is an interval to measure it over.
+    #[test]
+    fn system_metrics_are_the_process_readings() {
+        let registry = Registry::new();
+        let metrics = RequestMetrics::new_with_registry(&registry).expect("metrics register");
+        let Some(mut sampler) = ProcessSampler::new() else {
+            // Not supported on this platform: nothing to check.
+            return;
+        };
+        let gauge = |name: &str| {
+            registry
+                .gather()
+                .iter()
+                .find(|f| f.name() == name)
+                .map(|f| f.get_metric()[0].get_gauge().value())
+        };
+
+        metrics.update_system_metrics(&mut sampler);
+        let resident = gauge("zentinel_memory_usage_bytes").expect("memory gauge");
+        assert!(resident > 0.0, "resident memory {resident}");
+        assert_eq!(
+            gauge("zentinel_cpu_usage_percent"),
+            Some(0.0),
+            "no CPU reading before there is an interval"
+        );
+
+        // Use some CPU, so the second reading has something to report.
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < Duration::from_millis(300) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let second = sampler.sample().expect("second reading");
+        assert!(second.resident_bytes > 0);
+        let cpu = second.cpu_percent.expect("CPU usage on the second reading");
+        assert!(cpu >= 0.0, "cpu {cpu}");
     }
 
     #[test]

@@ -255,6 +255,7 @@ impl ZentinelProxy {
 
         // Create metrics collectors
         let metrics = Arc::new(zentinel_common::observability::RequestMetrics::new()?);
+        agent_manager.set_request_metrics(Arc::clone(&metrics));
         let scoped_metrics =
             Arc::new(ScopedMetrics::new().context("Failed to create scoped metrics collector")?);
 
@@ -486,6 +487,12 @@ impl ZentinelProxy {
     /// its Prometheus output, matching the builtin `/metrics` route handler.
     pub fn http_cache_stats(&self) -> Arc<crate::cache::HttpCacheStats> {
         self.cache_manager.stats()
+    }
+
+    /// The request metrics collector, for the metrics recorded outside the
+    /// request path (open connections, TLS handshakes, process gauges).
+    pub fn request_metrics(&self) -> Arc<zentinel_common::observability::RequestMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// The validators every reload must pass before its configuration is

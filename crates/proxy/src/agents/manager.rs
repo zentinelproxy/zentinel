@@ -1,7 +1,7 @@
 //! Agent manager for coordinating external processing agents.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::reload::ReloadHook;
@@ -17,6 +17,7 @@ use zentinel_agent_protocol::{
 };
 use zentinel_common::{
     errors::{ZentinelError, ZentinelResult},
+    observability::RequestMetrics,
     Admission, CircuitBreaker, TrialSlot,
 };
 use zentinel_config::{AgentConfig, BodyStreamingMode, Config, FailureMode};
@@ -113,6 +114,25 @@ pub struct AgentManager {
     metrics: Arc<AgentMetrics>,
     /// Per-agent semaphores for queue isolation (prevents noisy neighbor problem)
     agent_semaphores: Arc<RwLock<HashMap<String, Arc<Semaphore>>>>,
+    /// Where agent call latency and timeouts are recorded
+    /// (`zentinel_agent_latency_seconds`, `zentinel_agent_timeouts_total`).
+    /// Set once by the proxy; unset, nothing is recorded.
+    request_metrics: OnceLock<Arc<RequestMetrics>>,
+}
+
+/// The `event` label of the agent call metrics: the event's name as an
+/// agent's `events` setting spells it.
+fn event_label(event: EventType) -> &'static str {
+    match event {
+        EventType::Configure => "configure",
+        EventType::RequestHeaders => "request-headers",
+        EventType::RequestBodyChunk => "request-body",
+        EventType::ResponseHeaders => "response-headers",
+        EventType::ResponseBodyChunk => "response-body",
+        EventType::RequestComplete => "request-complete",
+        EventType::WebSocketFrame => "websocket-frame",
+        EventType::GuardrailInspect => "guardrail",
+    }
 }
 
 /// What [`AgentManager::reconcile`] did, for the reload log line.
@@ -286,6 +306,28 @@ impl AgentManager {
             .collect()
     }
 
+    /// Record agent call latency and timeouts in `metrics` from now on. Only
+    /// the first call has an effect.
+    pub fn set_request_metrics(&self, metrics: Arc<RequestMetrics>) {
+        let _ = self.request_metrics.set(metrics);
+    }
+
+    /// An agent call that returned, with an answer or an error, after
+    /// `duration`.
+    fn record_call_latency(&self, agent_id: &str, event: EventType, duration: Duration) {
+        if let Some(metrics) = self.request_metrics.get() {
+            metrics.record_agent_latency(agent_id, event_label(event), duration);
+        }
+    }
+
+    /// An agent call cut off by its timeout. A call that never started,
+    /// because no call slot came free in time, is not one.
+    fn record_call_timeout(&self, agent_id: &str, event: EventType) {
+        if let Some(metrics) = self.request_metrics.get() {
+            metrics.record_agent_timeout(agent_id, event_label(event));
+        }
+    }
+
     /// Log and count a call to an agent that is not loaded. The caller then
     /// answers it like any failed call of its event path.
     fn report_not_loaded(
@@ -376,6 +418,7 @@ impl AgentManager {
             agents: Arc::new(RwLock::new(agent_map)),
             metrics: Arc::new(AgentMetrics::default()),
             agent_semaphores: Arc::new(RwLock::new(semaphores)),
+            request_metrics: OnceLock::new(),
         })
     }
 
@@ -959,6 +1002,7 @@ impl AgentManager {
                 Ok(Ok(response)) => {
                     let duration = start.elapsed();
                     agent.record_success(duration);
+                    self.record_call_latency(agent.id(), EventType::WebSocketFrame, duration);
 
                     trace!(
                         correlation_id = %event.correlation_id,
@@ -985,6 +1029,11 @@ impl AgentManager {
                 }
                 Ok(Err(e)) => {
                     agent.record_failure();
+                    self.record_call_latency(
+                        agent.id(),
+                        EventType::WebSocketFrame,
+                        start.elapsed(),
+                    );
                     error!(
                         agent_id = %agent.id(),
                         correlation_id = %event.correlation_id,
@@ -1003,6 +1052,7 @@ impl AgentManager {
                 }
                 Err(_) => {
                     agent.record_timeout();
+                    self.record_call_timeout(agent.id(), EventType::WebSocketFrame);
                     warn!(
                         agent_id = %agent.id(),
                         correlation_id = %event.correlation_id,
@@ -1222,6 +1272,7 @@ impl AgentManager {
                 Ok(Ok(response)) => {
                     let duration = start.elapsed();
                     agent.record_success(duration);
+                    self.record_call_latency(agent.id(), event_type, duration);
 
                     trace!(
                         correlation_id = %ctx.correlation_id,
@@ -1247,6 +1298,7 @@ impl AgentManager {
                 }
                 Ok(Err(e)) => {
                     agent.record_failure();
+                    self.record_call_latency(agent.id(), event_type, start.elapsed());
                     error!(
                         agent_id = %agent.id(),
                         correlation_id = %ctx.correlation_id,
@@ -1266,6 +1318,7 @@ impl AgentManager {
                 }
                 Err(_) => {
                     agent.record_timeout();
+                    self.record_call_timeout(agent.id(), event_type);
                     warn!(
                         agent_id = %agent.id(),
                         correlation_id = %ctx.correlation_id,
@@ -1451,6 +1504,7 @@ impl AgentManager {
                         Ok(Ok(response)) => {
                             let duration = start.elapsed();
                             agent.record_success(duration);
+                            self.record_call_latency(agent.id(), event_type, duration);
                             trace!(
                                 correlation_id = %correlation_id,
                                 agent_id = %agent.id(),
@@ -1461,6 +1515,7 @@ impl AgentManager {
                         }
                         Ok(Err(e)) => {
                             agent.record_failure();
+                            self.record_call_latency(agent.id(), event_type, start.elapsed());
                             error!(
                                 agent_id = %agent.id(),
                                 correlation_id = %correlation_id,
@@ -1477,6 +1532,7 @@ impl AgentManager {
                         }
                         Err(_) => {
                             agent.record_timeout();
+                            self.record_call_timeout(agent.id(), event_type);
                             warn!(
                                 agent_id = %agent.id(),
                                 correlation_id = %correlation_id,
@@ -1771,15 +1827,19 @@ impl AgentManager {
 
         match timeout(timeout_duration, agent.call_guardrail_inspect(&event)).await {
             Ok(Ok(response)) => {
-                agent.record_success(start.elapsed());
+                let duration = start.elapsed();
+                agent.record_success(duration);
+                self.record_call_latency(agent.id(), EventType::GuardrailInspect, duration);
                 Ok(response)
             }
             Ok(Err(e)) => {
                 agent.record_failure();
+                self.record_call_latency(agent.id(), EventType::GuardrailInspect, start.elapsed());
                 Err(e)
             }
             Err(_) => {
                 agent.record_timeout();
+                self.record_call_timeout(agent.id(), EventType::GuardrailInspect);
                 Err(ZentinelError::Agent {
                     agent: agent_name.to_string(),
                     message: format!(
@@ -2913,6 +2973,113 @@ mod tests {
         let manager = AgentManager::new(config.agents).await.expect("manager");
         manager.initialize().await.expect("initialized");
         (Arc::new(manager), dir)
+    }
+
+    // ------------------------------------------------------------------
+    // #966: agent call latency and timeouts are recorded
+    // ------------------------------------------------------------------
+
+    /// The value of the `zentinel_agent_timeouts_total` series and the sample
+    /// count of the `zentinel_agent_latency_seconds` series for
+    /// (`agent`, `event`), 0 when there is none.
+    fn agent_call_series(registry: &prometheus::Registry, agent: &str, event: &str) -> (f64, u64) {
+        let families = registry.gather();
+        let find = |name: &str| {
+            families.iter().find(|f| f.name() == name).and_then(|f| {
+                f.get_metric()
+                    .iter()
+                    .find(|m| {
+                        let label = |n: &str| {
+                            m.get_label()
+                                .iter()
+                                .find(|l| l.name() == n)
+                                .map(|l| l.value().to_string())
+                        };
+                        label("agent").as_deref() == Some(agent)
+                            && label("event").as_deref() == Some(event)
+                    })
+                    .cloned()
+            })
+        };
+        let timeouts = find("zentinel_agent_timeouts_total")
+            .map(|m| m.get_counter().value())
+            .unwrap_or_default();
+        let latency = find("zentinel_agent_latency_seconds")
+            .map(|m| m.get_histogram().get_sample_count())
+            .unwrap_or_default();
+        (timeouts, latency)
+    }
+
+    fn recorded_metrics(manager: &AgentManager) -> prometheus::Registry {
+        let registry = prometheus::Registry::new();
+        let metrics = RequestMetrics::new_with_registry(&registry).expect("metrics register");
+        manager.set_request_metrics(Arc::new(metrics));
+        registry
+    }
+
+    /// A call cut off by its timeout counts in `zentinel_agent_timeouts_total`
+    /// under the agent and the event, on the parallel dispatch (request
+    /// headers) and the sequential one (response headers); it is not a
+    /// latency sample.
+    #[tokio::test]
+    async fn a_timed_out_agent_call_is_counted() {
+        let (manager, _dir) = manager_with_slow_agent_on(
+            Duration::from_secs(2),
+            100,
+            r#""request_headers" "response_headers""#,
+        )
+        .await;
+        let registry = recorded_metrics(&manager);
+        let ctx = call_context();
+        let filters = [FilterAgent {
+            id: "slow".to_string(),
+            failure_mode: FailureMode::Closed,
+            timeout_ms: None,
+        }];
+
+        let decision = manager
+            .process_request_headers(&ctx, headers_for("/"), &filters)
+            .await
+            .expect("decision");
+        assert_eq!(status_of(&decision), Some(504));
+        let decision = manager
+            .process_response_headers(&ctx, 200, &HashMap::new(), &filters)
+            .await
+            .expect("decision");
+        assert_eq!(status_of(&decision), Some(504));
+
+        assert_eq!(
+            agent_call_series(&registry, "slow", "request-headers"),
+            (1.0, 0)
+        );
+        assert_eq!(
+            agent_call_series(&registry, "slow", "response-headers"),
+            (1.0, 0)
+        );
+    }
+
+    /// A call that is answered is a `zentinel_agent_latency_seconds` sample
+    /// and no timeout.
+    #[tokio::test]
+    async fn an_answered_agent_call_records_its_latency() {
+        let (manager, _dir) = manager_with_slow_agent(Duration::ZERO, 5_000).await;
+        let registry = recorded_metrics(&manager);
+        let filters = [FilterAgent {
+            id: "slow".to_string(),
+            failure_mode: FailureMode::Closed,
+            timeout_ms: None,
+        }];
+
+        let decision = manager
+            .process_request_headers(&call_context(), headers_for("/"), &filters)
+            .await
+            .expect("decision");
+        assert!(decision.is_allow(), "{decision:?}");
+
+        assert_eq!(
+            agent_call_series(&registry, "slow", "request-headers"),
+            (0.0, 1)
+        );
     }
 
     // ------------------------------------------------------------------
