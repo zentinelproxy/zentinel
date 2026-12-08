@@ -115,23 +115,24 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **A reload applies a listener's new certificates.** When only the
+  certificates of a TLS listener change (`cert-file`, `key-file`, `sni`
+  entries, `cert-folder`, `allow-sni-overlaps`) and its name, address and
+  protocol stay the same, a reload serves the new ones from the next
+  handshake on, instead of warning that a restart is needed. Other TLS
+  settings (versions, cipher suites, client authentication) are still fixed
+  when the listener is bound.
+
 ### Fixed
 - **Dependencies:** `serde_json` 1.0.157 (RUSTSEC-2026-0649: a `RawValue`
   deserialized from a map skipped JSON validation; RUSTSEC-2026-0650: a deeply
   nested value could overflow the stack while parsing) and `wasmtime` 50.0.4
   (RUSTSEC-2026-0633 to -0647, in the WASM agent runtime).
-- **Gateway API: an HTTPS listener without a usable certificate no longer
-  takes down every route.** The controller wrote it as an `https` listener
-  with no `tls` block, which the proxy refuses, and since the proxy loads its
-  configuration as a whole, it kept serving the previous one (at startup,
-  nothing). Such a listener is now left out and reported with
-  `ResolvedRefs: False`, as before.
-- **Gateway API: a route to a headless Service reaches its pods** (#967). The
-  Helm chart's role could not list EndpointSlices, so such a route had no
-  targets and answered 500. The role now can; the target port is the one the
-  slice lists under the Service port's name; and a change to a headless
-  backend's EndpointSlices rebuilds the configuration, as pod addresses are
-  not kept current by cluster DNS.
+- **A configuration reload re-reads the listeners' certificate files.** It
+  reported "All certificates reloaded successfully" with `success_count=0`:
+  the listeners were registered with a certificate registry of their own,
+  which only SIGHUP used, and the reload's was empty. There is now one.
 - **A response the cache refused for its size is remembered** (#953). Since
   26.12_7, each `HEAD`, `Range` or conditional request for a response over a
   route's `max-size-bytes` fetched the whole body from the upstream. Now the
@@ -145,6 +146,29 @@ for details.
   Raising `max-size-bytes` applies at once. A response with `Vary` is not
   remembered, and neither is a stored one that a lowered `max-size-bytes`
   refuses when the upstream answers its revalidation with a `304`.
+- **Gateway API: an HTTPS listener without a usable certificate no longer
+  takes down every route.** The controller wrote it as an `https` listener
+  with no `tls` block, which the proxy refuses, and since the proxy loads its
+  configuration as a whole, it kept serving the previous one (at startup,
+  nothing). Such a listener is now left out and reported with
+  `ResolvedRefs: False`, as before.
+- **Gateway API: a route to a headless Service reaches its pods** (#967). The
+  Helm chart's role could not list EndpointSlices, so such a route had no
+  targets and answered 500. The role now can; the target port is the one the
+  slice lists under the Service port's name; and a change to a headless
+  backend's EndpointSlices rebuilds the configuration, as pod addresses are
+  not kept current by cluster DNS.
+- **Gateway API: HTTPS listeners serve the Gateways' certificates** (#968).
+  The proxy starts with a self-signed bootstrap certificate and was never
+  given the Gateways' ones, so every client got the bootstrap certificate.
+  The listeners of all Gateways share the proxy's one HTTPS port: their
+  certificates are now served there by SNI, for each listener's `hostname`,
+  or for the names in the certificate when it has none.
+- **Gateway API: a route attached to a Gateway with a listener that has no
+  `hostname` keeps its own hostnames.** The route was limited to the
+  hostnames of the Gateway's other listeners, so a route for `example.org` on
+  a Gateway with one listener for `second-example.org` and one for any name
+  matched nothing.
 
 ## [26.12_8] - 2026-12-07
 
