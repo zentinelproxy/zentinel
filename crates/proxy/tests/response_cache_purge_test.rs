@@ -1019,21 +1019,32 @@ fn a_purge_of_a_url_or_glob_over_the_limit_is_refused() {
     assert_eq!(status, 414, "{body}");
     assert!(body.contains("names at most 4096 bytes"), "{body}");
 
-    // A short glob that compiles to more than the limit.
-    let big = format!("/{}", "?".repeat(1024));
+    assert_eq!((recorded("exact"), recorded("wildcard")), (0, 0));
+    assert_still_cached(port, &backend, "/p", &stored);
+}
+
+/// A glob is matched without a regex, so one with more wildcards than the
+/// regex could hold, such as 1024 `?`, is recorded and purges what it
+/// matches.
+#[test]
+fn a_glob_of_many_wildcards_is_recorded_and_purges() {
+    let backend = Backend::start(false);
+    let (port, _proxy) = start(&backend);
+    let long = format!("/{}", "a".repeat(1024));
+    let matched = cached(port, &backend, &long);
+    let shorter = format!("/{}", "a".repeat(1023));
+    let unmatched = cached(port, &backend, &shorter);
+
+    let glob = format!("/{}", "?".repeat(1024));
     let (status, body) = request(
         port,
         "PURGE",
         "example.com",
-        &big,
+        &glob,
         "X-Purge-Wildcard: true\r\n",
     );
-    assert_eq!(status, 400, "{body}");
-    assert!(
-        body.contains("compiles to more than 262144 bytes"),
-        "{body}"
-    );
+    assert_eq!(status, 200, "{body}");
 
-    assert_eq!((recorded("exact"), recorded("wildcard")), (0, 0));
-    assert_still_cached(port, &backend, "/p", &stored);
+    assert_refetched(port, &backend, &long, &matched);
+    assert_still_cached(port, &backend, &shorter, &unmatched);
 }

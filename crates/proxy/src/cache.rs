@@ -25,7 +25,7 @@ use pingora_cache::lock::CacheLock;
 use pingora_cache::storage::Storage;
 use pingora_cache::MemCache;
 use prometheus::{IntCounterVec, Opts};
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -37,6 +37,10 @@ use crate::hybrid_cache::HybridCacheStorage;
 use crate::routing::normalized_host;
 use zentinel_common::ids::Scope;
 use zentinel_config::{CacheBackend, CacheStorageConfig};
+
+mod purge_glob;
+
+use purge_glob::PurgeGlob;
 
 // ============================================================================
 // Cache Configuration
@@ -453,7 +457,7 @@ pub const MAX_WILDCARD_PURGES: usize = 256;
 ///
 /// A purge is kept for the life of the process, and a request line is only
 /// limited by the request head, so the length of what is kept is limited
-/// here. A longer purge is refused and nothing is recorded or compiled. An
+/// here. A longer purge is refused and nothing is recorded or parsed. An
 /// entry whose URL is longer than this can be purged with a glob.
 pub const MAX_PURGE_URL_BYTES: usize = 4 * 1024;
 
@@ -463,14 +467,6 @@ pub const MAX_PURGE_URL_BYTES: usize = 4 * 1024;
 /// nothing is recorded. Entries stored for such a host can be purged with a
 /// purge for every host.
 pub const MAX_PURGE_HOST_BYTES: usize = 255;
-
-/// The most a glob can compile to, in bytes: 256 KiB.
-///
-/// A glob that needs more is refused. A literal of [`MAX_PURGE_URL_BYTES`]
-/// bytes takes about 128 KiB; each `?` or `**` takes about 1 KiB, and each
-/// `*` about 0.5 KiB. The same limit is set for the lazy DFA cache of a
-/// search.
-pub const MAX_GLOB_REGEX_BYTES: usize = 256 * 1024;
 
 /// How often the cache manager logs that it dropped purges.
 const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -631,13 +627,13 @@ impl PurgeCounters {
 /// The purge counters in the default registry, shared by every cache manager.
 static PURGE_COUNTERS: LazyLock<Option<PurgeCounters>> = LazyLock::new(PurgeCounters::registered);
 
-/// A wildcard purge: the glob it was given, compiled, the host it is limited
-/// to, and when it was recorded.
+/// A wildcard purge: the glob it was given, ready to be matched, the host it
+/// is limited to, and when it was recorded.
 #[derive(Debug)]
 struct WildcardPurge {
     host: Option<String>,
     pattern: String,
-    regex: Regex,
+    glob: PurgeGlob,
     recorded_at: SystemTime,
 }
 
@@ -737,13 +733,13 @@ impl PurgeRecords {
         }
     }
 
-    /// Record a purge of the URLs `regex` matches, for `host` or for every
+    /// Record a purge of the URLs `glob` matches, for `host` or for every
     /// host. Returns how many records were dropped for the limit.
     fn insert_wildcard(
         &mut self,
         host: Option<&str>,
         pattern: &str,
-        regex: Regex,
+        glob: PurgeGlob,
         recorded_at: SystemTime,
     ) -> usize {
         self.note(recorded_at);
@@ -776,7 +772,7 @@ impl PurgeRecords {
         self.wildcard.push(WildcardPurge {
             host: host.map(str::to_string),
             pattern: pattern.to_string(),
-            regex,
+            glob,
             recorded_at,
         });
         dropped
@@ -812,16 +808,12 @@ impl PurgeRecords {
 
         // A glob is matched against the path, and against the path with its
         // query when the URL has one.
-        let (path, has_query) = match url.split_once('?') {
-            Some((path, _)) => (path, true),
-            None => (url, false),
-        };
         let matched = self
             .wildcard
             .iter()
             .filter(|purge| purge.recorded_at >= created_at)
             .filter(|purge| purge.host.as_deref().is_none_or(|purged| purged == host))
-            .find(|purge| purge.regex.is_match(path) || has_query && purge.regex.is_match(url));
+            .find(|purge| purge.glob.matches_path_or_url(url));
         if let Some(purge) = matched {
             trace!(
                 host = %host,
@@ -1318,14 +1310,18 @@ impl CacheManager {
     /// - `**` matches any sequence of characters including `/`
     /// - `?` matches any single character
     ///
+    /// The glob is matched without a regex against the URL of each hit on an
+    /// entry created before it, in time proportional to the length of that
+    /// URL (up to 64 KiB) times the length of the glob divided by 64, and
+    /// nothing is kept between matches.
+    ///
     /// The glob does not name the route or the host: `coverage` does, as for
     /// [`Self::purge`].
     ///
     /// Returns the number of purge records registered: 1, or 0 when nothing
     /// is recorded because the glob is longer than [`MAX_PURGE_URL_BYTES`] or
-    /// compiles to more than [`MAX_GLOB_REGEX_BYTES`], or the host is longer
-    /// than [`MAX_PURGE_HOST_BYTES`]. No entry is removed here; see
-    /// [`Self::purge`].
+    /// the host longer than [`MAX_PURGE_HOST_BYTES`]. No entry is removed
+    /// here; see [`Self::purge`].
     pub fn purge_wildcard(&self, coverage: &PurgeCoverage, pattern: &str) -> usize {
         self.purge_wildcard_at(coverage, pattern, SystemTime::now())
     }
@@ -1348,36 +1344,23 @@ impl CacheManager {
             return 0;
         }
 
-        // Convert glob pattern to regex
-        let regex_pattern = glob_to_regex(pattern);
-
-        let regex = match RegexBuilder::new(&regex_pattern)
-            .size_limit(MAX_GLOB_REGEX_BYTES)
-            .dfa_size_limit(MAX_GLOB_REGEX_BYTES)
-            .build()
-        {
-            Ok(regex) => regex,
-            Err(e) => {
-                // The purge handler logs the refusal as a warning.
-                debug!(
-                    pattern_bytes = pattern.len(),
-                    limit = MAX_GLOB_REGEX_BYTES,
-                    error = %e,
-                    "Cache purge glob cannot be compiled within the limit"
-                );
-                return 0;
-            }
+        // Only a glob over the length checked above is refused.
+        let Some(glob) = PurgeGlob::new(pattern) else {
+            warn!(
+                pattern_bytes = pattern.len(),
+                "Cache purge refused: the glob cannot be matched"
+            );
+            return 0;
         };
 
         self.record_purge(coverage, "wildcard", MAX_WILDCARD_PURGES, |records| {
-            records.insert_wildcard(coverage.host_name(), pattern, regex, recorded_at)
+            records.insert_wildcard(coverage.host_name(), pattern, glob, recorded_at)
         });
 
         debug!(
             scope = %coverage.scope,
             host = coverage.host_name().unwrap_or("*"),
             pattern = %pattern,
-            regex = %regex_pattern,
             "Registered wildcard cache purge"
         );
         1
@@ -1513,7 +1496,10 @@ fn host_fits(coverage: &PurgeCoverage) -> bool {
 /// - `?` becomes `.` (match single char)
 /// - Other regex special chars are escaped
 ///
-/// Public alias for use by route initialization code.
+/// Public alias for use by route initialization code (`exclude-paths`).
+/// Purge globs have the same syntax but are matched without a regex; the
+/// tests in `purge_glob` check them against this function, so a change to
+/// one belongs in the other.
 pub fn compile_glob_to_regex(pattern: &str) -> String {
     glob_to_regex(pattern)
 }
@@ -2874,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_over_the_limit_is_refused_and_nothing_is_compiled() {
+    fn a_glob_over_the_limit_is_refused_and_nothing_is_recorded() {
         let manager = CacheManager::with_private_purge_counters();
         let at_limit = "a".repeat(MAX_PURGE_URL_BYTES);
 
@@ -2885,7 +2871,7 @@ mod tests {
         assert_eq!(manager.active_purge_count(&Scope::Global), 0);
         assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 0);
 
-        // The longest glob that is not refused for its length compiles.
+        // The longest glob that is not refused for its length is recorded.
         assert_eq!(
             manager.purge_wildcard_at(&everything(), &at_limit, t(100)),
             1
@@ -2893,29 +2879,37 @@ mod tests {
         assert!(manager.should_invalidate(&stored_at(&at_limit, t(1))));
     }
 
+    /// A regex of the glob was limited to 256 KiB, which refused a glob of
+    /// more than about 250 `?` or `**`. Matching without a regex needs no
+    /// such limit.
     #[test]
-    fn a_glob_that_compiles_to_more_than_the_limit_is_refused() {
-        let manager = CacheManager::with_private_purge_counters();
-
-        // About 1 KiB of program for each `?`, with the length well within
-        // the limit on its own.
-        let too_big = "?".repeat(MAX_PURGE_URL_BYTES / 4);
-        assert_eq!(
-            manager.purge_wildcard_at(&everything(), &too_big, t(100)),
-            0
-        );
-        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
-
-        // Globs of the kind purges use are far below it.
-        for glob in ["/api/v1/users/*/posts/**", "/a/**/b/**/c/**?x=*", "/p?"] {
-            assert_eq!(
-                manager.purge_wildcard_at(&everything(), glob, t(100)),
-                1,
-                "{glob}"
-            );
+    fn a_glob_of_any_wildcards_within_the_length_is_recorded() {
+        let a = |n: usize| format!("/{}", "a".repeat(n));
+        let stars = (MAX_PURGE_URL_BYTES - 1) / 3;
+        for (glob, purged, kept) in [
+            // Any URL of 4096 characters.
+            (
+                format!("/{}", "?".repeat(MAX_PURGE_URL_BYTES - 1)),
+                vec![a(MAX_PURGE_URL_BYTES - 1)],
+                vec![a(stars), a(MAX_PURGE_URL_BYTES)],
+            ),
+            // Any URL with 1365 `a` after its first `/`, across slashes.
+            (
+                format!("/{}", "**a".repeat(stars)),
+                vec![a(stars), format!("/{}", "x/a".repeat(stars))],
+                vec![a(stars - 1), format!("/{}", "x/b".repeat(stars))],
+            ),
+        ] {
+            let manager = CacheManager::with_private_purge_counters();
+            assert_eq!(manager.purge_wildcard_at(&everything(), &glob, t(100)), 1);
+            assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 1);
+            for url in &purged {
+                assert!(manager.should_invalidate(&stored_at(url, t(1))));
+            }
+            for url in &kept {
+                assert!(!manager.should_invalidate(&stored_at(url, t(1))));
+            }
         }
-        assert!(manager.should_invalidate(&stored_at("/api/v1/users/7/posts/1/2", t(1))));
-        assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 3);
     }
 
     #[derive(Clone, Copy)]
