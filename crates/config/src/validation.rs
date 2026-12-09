@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 use tracing::{debug, trace, warn};
 
 use crate::{
-    Config, Filter, FilterConfig, ListenerProtocol, NamespaceConfig, RouteConfig, ServiceConfig,
-    ServiceType, WafMode,
+    BuiltinHandler, Config, Filter, FilterConfig, ListenerProtocol, NamespaceConfig, PurgeScope,
+    RouteConfig, ServiceConfig, ServiceType, WafMode,
 };
 use zentinel_common::ids::{QualifiedId, Scope};
 use zentinel_common::types::Priority;
@@ -466,6 +466,11 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     mcp_audit_warnings(config);
     mcp_credentials_warnings(config);
 
+    // Cache purge routes
+    trace!("Validating cache purge routes");
+    validate_purge_scopes(config, &mut errors);
+    cache_purge_warnings(config);
+
     // Virtual keys of inference routes
     trace!("Validating inference keys");
     validate_inference_keys(config, &mut errors);
@@ -510,25 +515,15 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
 /// Every route of the configuration, in every scope, with how to name it in
 /// a message.
 fn routes_in_every_scope(config: &Config) -> Vec<(String, &RouteConfig)> {
-    let mut routes: Vec<(String, &RouteConfig)> = config
-        .routes
-        .iter()
-        .map(|r| (format!("Route '{}'", r.id), r))
-        .collect();
-    for ns in &config.namespaces {
-        for r in &ns.routes {
-            routes.push((format!("Route '{}' in namespace '{}'", r.id, ns.id), r));
-        }
-        for svc in &ns.services {
-            for r in &svc.routes {
-                routes.push((
-                    format!("Route '{}' in service '{}:{}'", r.id, ns.id, svc.id),
-                    r,
-                ));
-            }
-        }
-    }
-    routes
+    scoped_routes(config)
+        .into_iter()
+        .map(|(scope, route)| (route_place(&scope, route), route))
+        .collect()
+}
+
+/// A route, for the start of a message: `Route 'users' in namespace 'api'`.
+fn route_place(scope: &Scope, route: &RouteConfig) -> String {
+    format!("Route '{}'{}", route.id, location(scope))
 }
 
 /// Warn about an MCP route whose `audit { arguments }` asks for more than the
@@ -592,6 +587,105 @@ pub(crate) fn mcp_credentials_warnings(config: &Config) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// Whether the cache purge handler answers the requests of `route`.
+///
+/// The handler alone does not say so: only a `builtin` route is answered by
+/// its handler. KDL infers that type from `builtin-handler`, unless the route
+/// also has `static-files`; JSON and TOML have to set it.
+fn is_cache_purge_route(route: &RouteConfig) -> bool {
+    route.service_type == ServiceType::Builtin
+        && route.builtin_handler == Some(BuiltinHandler::CachePurge)
+}
+
+/// Check that only `cache-purge` routes have a `purge-scope`.
+///
+/// On any other route it would say nothing, and a `cache-purge` route whose
+/// `builtin-handler` is misspelled is served as a plain web route.
+fn validate_purge_scopes(config: &Config, errors: &mut Vec<String>) {
+    for (place, route) in routes_in_every_scope(config) {
+        if route.purge_scope.is_some() && !is_cache_purge_route(route) {
+            errors.push(format!(
+                "{place} has a purge-scope but is not served by builtin-handler \
+                 \"cache-purge\".\n\
+                 Hint: purge-scope says what the purges of a cache-purge route cover. Remove it, \
+                 or fix the route's builtin-handler (in JSON and TOML, such a route also needs \
+                 service_type \"builtin\")."
+            ));
+        }
+    }
+}
+
+/// Warn about a `cache-purge` route whose purges cover nothing, because no
+/// route in its scope stores responses.
+///
+/// Such a route answers every `PURGE` with 200. The usual one is in a
+/// namespace of its own, with a listener only operators can reach, and is
+/// meant to purge the rest of the configuration: that takes
+/// `purge-scope "all"`. Returns the warnings, which are also logged.
+pub(crate) fn cache_purge_warnings(config: &Config) -> Vec<String> {
+    let routes = scoped_routes(config);
+    // The scopes of the routes the cache can hold responses of.
+    let cached: Vec<&Scope> = routes
+        .iter()
+        .filter(|(_, route)| route.stores_responses())
+        .map(|(scope, _)| scope)
+        .collect();
+
+    let mut warnings = Vec::new();
+    for (scope, route) in &routes {
+        if !is_cache_purge_route(route) {
+            continue;
+        }
+        let purged = match route.purge_scope.unwrap_or_default() {
+            PurgeScope::Namespace => scope,
+            PurgeScope::All => &Scope::Global,
+        };
+        // A namespace covers its services, and the top level everything.
+        if cached.iter().any(|stored| stored.chain().contains(purged)) {
+            continue;
+        }
+        let place = route_place(scope, route);
+        let warning = if !cached.is_empty() {
+            format!(
+                "{place} purges the responses of the routes{} only, and none of them has a cache \
+                 (cache {{ enabled #true }}): its purges cover nothing. Set purge-scope \"all\" on \
+                 the route for them to cover every namespace and the top level",
+                location(purged)
+            )
+        } else {
+            format!(
+                "{place} is a cache-purge route, and no route has a cache (cache {{ enabled \
+                 #true }}): its purges cover nothing"
+            )
+        };
+        warn!("{warning}");
+        warnings.push(warning);
+    }
+    warnings
+}
+
+/// Every route of the configuration with the scope it belongs to, whether or
+/// not the configuration has been lowered (see [`Config::lower_scopes`]).
+fn scoped_routes(config: &Config) -> Vec<(Scope, &RouteConfig)> {
+    let mut routes: Vec<(Scope, &RouteConfig)> = config
+        .routes
+        .iter()
+        .map(|route| (config.route_scope(&route.id), route))
+        .collect();
+    for ns in &config.namespaces {
+        let scope = Scope::Namespace(ns.id.clone());
+        routes.extend(ns.routes.iter().map(|route| (scope.clone(), route)));
+        for svc in &ns.services {
+            let scope = Scope::Service {
+                namespace: ns.id.clone(),
+                service: svc.id.clone(),
+            };
+            routes.extend(svc.routes.iter().map(|route| (scope.clone(), route)));
+        }
+    }
+    routes
 }
 
 /// Check the virtual `keys` of every inference route, in every scope
@@ -2518,6 +2612,273 @@ mod tests {
         assert!(mcp_credentials_warnings(&config).is_empty());
     }
 
+    /// A configuration with `top`, `shop` and `api` written into the routes of
+    /// the top level, of namespace `shop` and of its service `api`, and a
+    /// cache purge route with `purge` in namespace `admin`.
+    fn purge_config(top: &str, shop: &str, api: &str, purge: &str) -> String {
+        format!(
+            r#"
+            system {{ worker-threads 1 }}
+            listeners {{ listener "http" {{ address "127.0.0.1:8080" }} }}
+            upstreams {{ upstream "app" {{ target "127.0.0.1:9001" }} }}
+            routes {{
+                route "home" {{ matches {{ path "/" }}; upstream "app"; }}
+                {top}
+            }}
+            namespace "shop" {{
+                routes {{ {shop} }}
+                service "api" {{ routes {{ {api} }} }}
+            }}
+            namespace "admin" {{
+                listeners {{ listener "http" {{ address "127.0.0.1:9091" }} }}
+                routes {{
+                    route "cache-purge" {{
+                        matches {{ method "PURGE" }}
+                        builtin-handler "cache-purge"
+                        {purge}
+                    }}
+                }}
+            }}
+            "#
+        )
+    }
+
+    const CACHED_ROUTE: &str = r#"
+        route "cached" {
+            matches { path-prefix "/c" }
+            upstream "app"
+            cache { enabled #true; }
+        }"#;
+
+    const PURGE_ROUTE: &str = r#"
+        route "purge" {
+            matches { method "PURGE" }
+            builtin-handler "cache-purge"
+        }"#;
+
+    /// The warnings about cache purge routes that loading `kdl` logs. The
+    /// lowered configuration, which a reload validates too, has as many.
+    fn purge_warnings(kdl: &str) -> Vec<String> {
+        let config = Config::from_kdl(kdl).expect("parses");
+        let (valid, logged) = crate::test_log::warnings_logged_by(|| config.validate());
+        valid.expect("a purge route that covers nothing is allowed");
+        let about_purges = |warnings: Vec<String>| -> Vec<String> {
+            let covers = |w: &String| w.contains("cover nothing");
+            warnings.into_iter().filter(covers).collect()
+        };
+        let logged = about_purges(logged);
+        assert_eq!(
+            cache_purge_warnings(&config.lower_scopes()).len(),
+            logged.len(),
+            "{logged:?}"
+        );
+        logged
+    }
+
+    /// The layout the docs recommend, without `purge-scope "all"`: a purge
+    /// route in a namespace of its own, and the cached routes elsewhere.
+    #[test]
+    fn a_purge_route_in_a_namespace_without_a_cached_route_is_reported() {
+        for purge in ["", r#"purge-scope "namespace""#] {
+            for kdl in [
+                purge_config(CACHED_ROUTE, "", "", purge),
+                purge_config("", CACHED_ROUTE, "", purge),
+                purge_config("", "", CACHED_ROUTE, purge),
+            ] {
+                let warnings = purge_warnings(&kdl);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                for part in [
+                    "Route 'cache-purge' in namespace 'admin'",
+                    "the routes in namespace 'admin' only",
+                    r#"Set purge-scope "all""#,
+                ] {
+                    assert!(warnings[0].contains(part), "{part}: {}", warnings[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_purge_route_that_covers_a_cached_route_is_not_reported() {
+        let all = r#"purge-scope "all""#;
+        for kdl in [
+            purge_config(CACHED_ROUTE, "", "", all),
+            purge_config("", CACHED_ROUTE, "", all),
+            purge_config("", "", CACHED_ROUTE, all),
+            // The top level covers the namespaces, and a namespace its services.
+            purge_config(PURGE_ROUTE, "", CACHED_ROUTE, all),
+            purge_config("", PURGE_ROUTE, CACHED_ROUTE, all),
+            purge_config("", "", &format!("{PURGE_ROUTE}{CACHED_ROUTE}"), all),
+        ] {
+            assert_eq!(purge_warnings(&kdl), Vec::<String>::new(), "{kdl}");
+        }
+    }
+
+    /// The caching example has that layout, and says `purge-scope "all"`.
+    #[test]
+    fn the_purge_route_of_the_caching_example_covers_its_cached_routes() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/examples/http-caching.kdl"
+        );
+        let kdl = std::fs::read_to_string(path).expect("the example is readable");
+        assert_eq!(purge_warnings(&kdl), Vec::<String>::new());
+
+        let without = kdl.replace(r#"purge-scope "all""#, "");
+        assert_ne!(without, kdl, "the example sets purge-scope");
+        let warnings = purge_warnings(&without);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// A service covers neither its namespace nor the top level.
+    #[test]
+    fn a_purge_route_in_a_service_without_a_cached_route_is_reported() {
+        let all = r#"purge-scope "all""#;
+        let kdl = purge_config(CACHED_ROUTE, CACHED_ROUTE, PURGE_ROUTE, all);
+        let warnings = purge_warnings(&kdl);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Route 'purge' in service 'shop:api'"),
+            "{warnings:?}"
+        );
+    }
+
+    /// `purge-scope "all"` would not help when nothing is cached, so the
+    /// warning does not suggest it. A `cache` block that is not enabled, and
+    /// one on a route the proxy answers itself, store nothing.
+    #[test]
+    fn a_purge_route_without_any_cached_route_is_reported_without_a_hint() {
+        let disabled = CACHED_ROUTE.replace("#true", "#false");
+        let builtin = CACHED_ROUTE.replace(r#"upstream "app""#, r#"builtin-handler "status""#);
+        for top in ["", &disabled, &builtin] {
+            for purge in ["", r#"purge-scope "all""#] {
+                let warnings = purge_warnings(&purge_config(top, "", "", purge));
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].contains("no route has a cache")
+                        && warnings[0].contains("Route 'cache-purge' in namespace 'admin'")
+                        && !warnings[0].contains("Set purge-scope"),
+                    "{warnings:?}"
+                );
+            }
+        }
+    }
+
+    /// Also on a purge route whose handler is misspelled, which loads as a
+    /// route without a handler.
+    #[test]
+    fn a_purge_scope_on_a_route_that_is_not_a_purge_route_is_refused() {
+        let routes = [
+            r#"upstream "app""#,
+            r#"builtin-handler "cache-stats""#,
+            r#"builtin-handler "cache-prge""#,
+        ];
+        for served in routes {
+            for value in ["namespace", "all"] {
+                let route = format!(
+                    r#"route "r" {{ matches {{ path "/r" }}; {served}; purge-scope "{value}"; }}"#
+                );
+                for (kdl, place) in [
+                    (purge_config(&route, "", "", ""), "Route 'r' has"),
+                    (
+                        purge_config("", &route, "", ""),
+                        "Route 'r' in namespace 'shop' has",
+                    ),
+                    (
+                        purge_config("", "", &route, ""),
+                        "Route 'r' in service 'shop:api' has",
+                    ),
+                ] {
+                    let error = refused(&kdl, "a purge-scope is on another route");
+                    let expected = format!(
+                        r#"{place} a purge-scope but is not served by builtin-handler "cache-purge""#
+                    );
+                    assert!(error.contains(&expected), "{served} {value}: {error}");
+                }
+            }
+        }
+    }
+
+    /// A route with `static-files` serves those, whatever its handler.
+    #[test]
+    fn a_purge_scope_on_a_route_whose_handler_does_not_answer_is_refused() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let route = format!(
+            r#"route "r" {{
+                matches {{ path "/r" }}
+                static-files {{ root "{root}"; }}
+                builtin-handler "cache-purge"
+                purge-scope "all"
+            }}"#
+        );
+        let error = refused(
+            &purge_config(&route, "", "", ""),
+            "the route serves static files",
+        );
+        assert!(error.contains("Route 'r' has a purge-scope"), "{error}");
+    }
+
+    /// The value and the checks are the same for a TOML configuration, where
+    /// a route also has to say that it is a `builtin` one.
+    #[test]
+    fn a_toml_config_gets_the_purge_scope_checks() {
+        let kdl = purge_config(CACHED_ROUTE, "", "", r#"purge-scope "all""#);
+        let toml = toml::to_string(&Config::from_kdl(&kdl).expect("parses")).expect("serializes");
+        let load = |toml: &str| Config::from_toml(toml).expect("loads");
+        let all = r#"purge-scope = "all""#;
+        assert_eq!(toml.matches(all).count(), 1, "{toml}");
+
+        load(&toml)
+            .validate()
+            .expect("the same config as TOML is valid");
+        assert_eq!(cache_purge_warnings(&load(&toml)), Vec::<String>::new());
+        let narrow = toml.replace(all, r#"purge-scope = "namespace""#);
+        assert_eq!(cache_purge_warnings(&load(&narrow)).len(), 1);
+
+        let web = toml.replace(r#"service_type = "builtin""#, r#"service_type = "web""#);
+        assert_ne!(web, toml);
+        let error = load(&web)
+            .validate()
+            .expect_err("a web route is not answered by its handler")
+            .to_string();
+        assert!(
+            error.contains("Route 'cache-purge' in namespace 'admin' has a purge-scope"),
+            "{error}"
+        );
+    }
+
+    /// The value and the check are the same for a JSON configuration.
+    #[test]
+    fn a_json_config_gets_the_purge_scope_checks() {
+        let kdl = purge_config(CACHED_ROUTE, "", "", r#"purge-scope "all""#);
+        let value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+        let purge_route = &value["namespaces"][1]["routes"][0];
+        assert_eq!(purge_route["purge-scope"], "all", "{purge_route}");
+        let config = Config::from_json(&value.to_string()).expect("loads");
+        config.validate().expect("the same config as JSON is valid");
+        assert_eq!(
+            config.namespaces[1].routes[0].purge_scope,
+            Some(PurgeScope::All)
+        );
+
+        let mut bad = value.clone();
+        bad["namespaces"][1]["routes"][0]["purge-scope"] = "shop".into();
+        Config::from_json(&bad.to_string()).expect_err("a namespace is not a purge scope");
+
+        for name in ["purge-scope", "purge_scope"] {
+            let mut bad = value.clone();
+            let route = bad["routes"][0].as_object_mut().unwrap();
+            route.remove("purge-scope");
+            route.insert(name.to_string(), "all".into());
+            let error = Config::from_json(&bad.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a plain route must not have a purge scope")
+                .to_string();
+            assert!(error.contains("Route 'home' has a purge-scope"), "{error}");
+        }
+    }
+
     /// One resource identifier names one route, compared canonically.
     #[test]
     fn two_routes_with_the_same_resource_are_refused() {
@@ -3219,6 +3580,7 @@ mod tests {
             policies: RoutePolicies::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -5138,6 +5500,7 @@ mod tests {
             },
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,

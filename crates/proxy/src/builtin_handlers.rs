@@ -15,7 +15,10 @@ use tracing::{debug, info, trace, warn};
 
 use zentinel_config::{BuiltinHandler, Config};
 
-use crate::cache::{CacheManager, HttpCacheStats, MAX_GLOB_REGEX_BYTES, MAX_PURGE_URL_BYTES};
+use crate::cache::{
+    CacheManager, HttpCacheStats, PurgeCoverage, MAX_GLOB_REGEX_BYTES, MAX_PURGE_HOST_BYTES,
+    MAX_PURGE_URL_BYTES,
+};
 
 /// Application state for builtin handlers
 pub struct BuiltinHandlerState {
@@ -137,6 +140,10 @@ pub enum TargetHealthStatus {
 /// Cache purge request details
 #[derive(Debug, Clone)]
 pub struct CachePurgeRequest {
+    /// The entries the purge can reach: those of the scope of the purge
+    /// route, for the host of the request or, with `X-Purge-All-Hosts: true`,
+    /// for every host
+    pub coverage: PurgeCoverage,
     /// The URL to purge: a path and an optional query (`/p`, `/p?x=1`), or,
     /// for a wildcard purge, a glob matched against the path and the path
     /// with its query
@@ -536,7 +543,8 @@ fn upstreams_handler(
 /// Cache purge handler
 ///
 /// Handles PURGE requests to invalidate cache entries. A purge names a URL
-/// (path and optional query), or a glob over URLs when wildcard is enabled.
+/// (path and optional query), or a glob over URLs when wildcard is enabled,
+/// and reaches the entries its coverage names (scope and host).
 /// It is recorded, and a stored response it matches is fetched again when it
 /// is next requested if it was created before the purge. The response's
 /// `purged_entries` is the number of purge records registered, not of entries
@@ -569,8 +577,32 @@ fn cache_purge_handler(
                 ),
             )
         }
+        // Refused whether or not the URL could be recorded; only the length
+        // is logged.
+        (Some(request), _) if host_bytes(request) > MAX_PURGE_HOST_BYTES => {
+            warn!(
+                host_bytes = host_bytes(request),
+                limit = MAX_PURGE_HOST_BYTES,
+                wildcard = request.wildcard,
+                request_id = %request_id,
+                "Cache purge refused: the host is too long"
+            );
+            (
+                StatusCode::BAD_REQUEST,
+                error_body(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "A cache purge is for a host of at most {MAX_PURGE_HOST_BYTES} bytes; this one has {}. Purge every host (X-Purge-All-Hosts: true) for a longer one.",
+                        host_bytes(request)
+                    ),
+                    request_id,
+                ),
+            )
+        }
         (Some(request), Some(manager)) => {
             info!(
+                scope = %request.coverage.scope(),
+                host = request.coverage.host_name().unwrap_or("*"),
                 pattern = %request.pattern,
                 wildcard = request.wildcard,
                 request_id = %request_id,
@@ -580,14 +612,15 @@ fn cache_purge_handler(
             // Register the purge with the CacheManager
             let registered = if request.wildcard {
                 // Wildcard purge - register pattern for matching
-                manager.purge_wildcard(&request.pattern)
+                manager.purge_wildcard(&request.coverage, &request.pattern)
             } else {
                 // Exact purge - register the URL
-                manager.purge(&request.pattern)
+                manager.purge(&request.coverage, &request.pattern)
             };
 
             if registered == 0 {
-                // Only a glob can be refused here: the URL is not too long.
+                // Only a glob can be refused here: the URL and the host are not
+                // too long.
                 warn!(
                     pattern_bytes = request.pattern.len(),
                     limit = MAX_GLOB_REGEX_BYTES,
@@ -606,6 +639,8 @@ fn cache_purge_handler(
                 )
             } else {
                 info!(
+                    scope = %request.coverage.scope(),
+                    host = request.coverage.host_name().unwrap_or("*"),
                     pattern = %request.pattern,
                     wildcard = request.wildcard,
                     purges_registered = registered,
@@ -620,8 +655,11 @@ fn cache_purge_handler(
                         "message": "Cache purge recorded; matching entries created before it are fetched again when next requested",
                         "pattern": request.pattern,
                         "wildcard": request.wildcard,
+                        "scope": request.coverage.scope().to_string(),
+                        "host": request.coverage.host_name(),
+                        "all_hosts": request.coverage.host_name().is_none(),
                         "purged_entries": registered,
-                        "active_purges": manager.active_purge_count(),
+                        "active_purges": manager.active_purge_count(request.coverage.scope()),
                         "request_id": request_id,
                         "timestamp": chrono::Utc::now().to_rfc3339(),
                     }))
@@ -671,6 +709,11 @@ fn cache_purge_handler(
         .header("Cache-Control", "no-cache, no-store, must-revalidate")
         .body(Full::new(Bytes::from(body)))
         .expect("static response builder with valid headers cannot fail")
+}
+
+/// The length of the host a cache purge is for; 0 when it is for every host.
+fn host_bytes(request: &CachePurgeRequest) -> usize {
+    request.coverage.host_name().map_or(0, str::len)
 }
 
 /// The JSON body of a refused cache purge.
@@ -759,6 +802,12 @@ fn cache_stats_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zentinel_common::ids::Scope;
+
+    /// A purge made at the top level, for every host.
+    fn everything() -> PurgeCoverage {
+        PurgeCoverage::all_hosts(Scope::Global)
+    }
 
     #[test]
     fn test_status_handler() {
@@ -801,6 +850,7 @@ mod tests {
     fn test_cache_purge_handler_with_request() {
         let cache_manager = Arc::new(CacheManager::new());
         let request = CachePurgeRequest {
+            coverage: everything(),
             pattern: "/api/users/*".to_string(),
             wildcard: true,
         };
@@ -808,13 +858,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         // Verify the purge was actually registered
-        assert!(cache_manager.active_purge_count() > 0);
+        assert!(cache_manager.active_purge_count(&Scope::Global) > 0);
     }
 
     #[test]
     fn test_cache_purge_handler_single_entry() {
         let cache_manager = Arc::new(CacheManager::new());
         let request = CachePurgeRequest {
+            coverage: everything(),
             pattern: "/api/users/123".to_string(),
             wildcard: false,
         };
@@ -822,9 +873,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         // Verify the purge was registered
-        assert!(
-            cache_manager.should_invalidate("/api/users/123", std::time::SystemTime::UNIX_EPOCH)
-        );
+        let stored = crate::cache::StoredResponse {
+            namespace: None,
+            service: None,
+            host: "example.com",
+            url: "/api/users/123",
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+        };
+        assert!(cache_manager.should_invalidate(&stored));
     }
 
     #[test]
@@ -832,14 +888,15 @@ mod tests {
         let cache_manager = Arc::new(CacheManager::new());
         for wildcard in [false, true] {
             let request = CachePurgeRequest {
+                coverage: everything(),
                 pattern: format!("/{}", "a".repeat(MAX_PURGE_URL_BYTES)),
                 wildcard,
             };
-            let before = cache_manager.active_purge_count();
+            let before = cache_manager.active_purge_count(&Scope::Global);
             let response =
                 cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
             assert_eq!(response.status(), StatusCode::URI_TOO_LONG, "{wildcard}");
-            assert_eq!(cache_manager.active_purge_count(), before);
+            assert_eq!(cache_manager.active_purge_count(&Scope::Global), before);
         }
     }
 
@@ -847,24 +904,53 @@ mod tests {
     fn a_cache_purge_url_at_the_limit_is_recorded() {
         let cache_manager = Arc::new(CacheManager::new());
         let request = CachePurgeRequest {
+            coverage: everything(),
             pattern: format!("/{}", "a".repeat(MAX_PURGE_URL_BYTES - 1)),
             wildcard: false,
         };
         let response = cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(cache_manager.active_purge_count(), 1);
+        assert_eq!(cache_manager.active_purge_count(&Scope::Global), 1);
+    }
+
+    #[test]
+    fn a_cache_purge_for_a_host_over_the_limit_is_refused_with_400() {
+        for wildcard in [false, true] {
+            let cache_manager = Arc::new(CacheManager::new());
+            let purge = |host_bytes: usize| CachePurgeRequest {
+                coverage: PurgeCoverage::host(Scope::Global, &"a".repeat(host_bytes)),
+                pattern: "/p".to_string(),
+                wildcard,
+            };
+            let refused = cache_purge_handler(
+                Some(purge(MAX_PURGE_HOST_BYTES + 1)),
+                Some(&cache_manager),
+                "test-request-id",
+            );
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(cache_manager.active_purge_count(&Scope::Global), 0);
+
+            let recorded = cache_purge_handler(
+                Some(purge(MAX_PURGE_HOST_BYTES)),
+                Some(&cache_manager),
+                "test-request-id",
+            );
+            assert_eq!(recorded.status(), StatusCode::OK);
+            assert_eq!(cache_manager.active_purge_count(&Scope::Global), 1);
+        }
     }
 
     #[test]
     fn a_cache_purge_glob_that_compiles_too_large_is_refused_with_400() {
         let cache_manager = Arc::new(CacheManager::new());
         let request = CachePurgeRequest {
+            coverage: everything(),
             pattern: "?".repeat(MAX_PURGE_URL_BYTES / 4),
             wildcard: true,
         };
         let response = cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(cache_manager.active_purge_count(), 0);
+        assert_eq!(cache_manager.active_purge_count(&Scope::Global), 0);
     }
 
     #[test]
@@ -877,6 +963,7 @@ mod tests {
     #[test]
     fn test_cache_purge_handler_without_manager() {
         let request = CachePurgeRequest {
+            coverage: everything(),
             pattern: "/api/users/*".to_string(),
             wildcard: true,
         };

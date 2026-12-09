@@ -141,14 +141,28 @@ impl ZentinelProxy {
                 // The purge names the URL of the request: its path and query
                 // as sent, with no route prefix removed.
                 let url = crate::cache::request_url(&session.req_header().uri).to_string();
+                let is_true = |name: &str| {
+                    let value = session.req_header().headers.get(name);
+                    value.is_some_and(|value| value.as_bytes() == b"true")
+                };
+                // It covers the entries of the namespace or service this
+                // route is in, or every entry for a top-level route and for
+                // one with `purge-scope "all"`. No header changes that; one
+                // lifts the limit to the host.
+                let scope = match route_match.config.purge_scope.unwrap_or_default() {
+                    zentinel_config::PurgeScope::Namespace => ctx.scope(),
+                    zentinel_config::PurgeScope::All => zentinel_common::ids::Scope::Global,
+                };
+                let coverage = if is_true("X-Purge-All-Hosts") {
+                    crate::cache::PurgeCoverage::all_hosts(scope)
+                } else {
+                    let host = ctx.host.as_deref().unwrap_or("");
+                    crate::cache::PurgeCoverage::host(scope, host)
+                };
                 Some(builtin_handlers::CachePurgeRequest {
+                    coverage,
                     pattern: url,
-                    wildcard: session
-                        .req_header()
-                        .headers
-                        .get("X-Purge-Wildcard")
-                        .map(|v| v.to_str().unwrap_or("false") == "true")
-                        .unwrap_or(false),
+                    wildcard: is_true("X-Purge-Wildcard"),
                 })
             } else {
                 None

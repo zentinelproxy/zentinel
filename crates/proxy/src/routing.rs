@@ -7,6 +7,7 @@
 use dashmap::DashMap;
 use prometheus::{register_int_counter, IntCounter};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -46,6 +47,8 @@ struct CompiledRoute {
     config: Arc<RouteConfig>,
     /// Route ID for quick lookup
     id: RouteId,
+    /// The scope the route belongs to
+    scope: Scope,
     /// Priority for ordering
     priority: Priority,
     /// Compiled match conditions
@@ -216,10 +219,7 @@ impl RouteMatcher {
                     source = "cache",
                     "Route matched from cache"
                 );
-                return Some(RouteMatch {
-                    route_id,
-                    config: route.config.clone(),
-                });
+                return Some(route.matched());
             }
         }
 
@@ -262,10 +262,7 @@ impl RouteMatcher {
                     "Route added to cache"
                 );
 
-                return Some(RouteMatch {
-                    route_id: route.id.clone(),
-                    config: route.config.clone(),
-                });
+                return Some(route.matched());
             }
         }
 
@@ -278,10 +275,7 @@ impl RouteMatcher {
                 "Using default route (no explicit match)"
             );
             if let Some(route) = self.find_route_by_id(default_id) {
-                return Some(RouteMatch {
-                    route_id: default_id.clone(),
-                    config: route.config.clone(),
-                });
+                return Some(route.matched());
             }
         }
 
@@ -316,6 +310,15 @@ impl RouteMatcher {
 }
 
 impl CompiledRoute {
+    /// The result of a request matching this route.
+    fn matched(&self) -> RouteMatch {
+        RouteMatch {
+            route_id: self.id.clone(),
+            config: Arc::clone(&self.config),
+            scope: self.scope.clone(),
+        }
+    }
+
     /// Compile a route configuration into an optimized matcher
     fn compile(config: RouteConfig) -> Result<Self, RouteError> {
         let mut matchers = Vec::new();
@@ -349,6 +352,7 @@ impl CompiledRoute {
 
         Ok(Self {
             id: RouteId::new(&config.id),
+            scope: Scope::Global,
             priority: config.priority,
             config: Arc::new(config),
             matchers,
@@ -494,7 +498,17 @@ impl CompiledMatcher {
 ///   Both sides are normalized, so neither a mixed-case request nor a
 ///   mixed-case config silently matches nothing.
 pub(crate) fn normalize_host(host: &str) -> String {
-    host_without_port_and_dot(host).to_ascii_lowercase()
+    normalized_host(host).into_owned()
+}
+
+/// [`normalize_host`], which borrows a host that is already in lower case.
+pub(crate) fn normalized_host(host: &str) -> Cow<'_, str> {
+    let host = host_without_port_and_dot(host);
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 /// `host` without its port and without a trailing dot, not yet lowercased.
@@ -870,6 +884,12 @@ impl<'a> RequestInfo<'a> {
 pub struct RouteMatch {
     pub route_id: RouteId,
     pub config: Arc<RouteConfig>,
+    /// The scope of the route in the configuration its matcher was compiled
+    /// from. The current configuration can be a newer one, which no longer
+    /// has the route: a reload makes it current before it swaps the matchers.
+    /// Set by [`compile_route_set`]; a matcher made with [`RouteMatcher::new`]
+    /// has no configuration to take it from, and its routes are global.
+    pub scope: Scope,
 }
 
 impl RouteMatch {
@@ -955,18 +975,21 @@ pub fn route_sets(config: &zentinel_config::Config) -> Vec<(Scope, Vec<RouteConf
 }
 
 /// Compile one of the [`route_sets`] of `config` with the configured route
-/// cache size.
+/// cache size. Its matches carry the scope each route has in `config`.
 pub fn compile_route_set(
     config: &zentinel_config::Config,
     scope: &Scope,
     routes: Vec<RouteConfig>,
 ) -> Result<RouteMatcher, RouteSetError> {
-    RouteMatcher::with_cache_size(routes, None, config.server.route_cache_size).map_err(|source| {
-        RouteSetError {
-            scope: scope.clone(),
-            source,
-        }
-    })
+    let mut matcher = RouteMatcher::with_cache_size(routes, None, config.server.route_cache_size)
+        .map_err(|source| RouteSetError {
+        scope: scope.clone(),
+        source,
+    })?;
+    for route in &mut matcher.routes {
+        route.scope = config.route_scope(route.id.as_str());
+    }
+    Ok(matcher)
 }
 
 /// A route set that does not compile, with the scope whose listeners serve it.
@@ -1034,6 +1057,7 @@ mod tests {
             policies: Default::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -1365,6 +1389,7 @@ mod probe_113 {
             policies: Default::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -1464,6 +1489,7 @@ mod route_cache_correctness {
             policies: Default::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -1681,6 +1707,7 @@ mod route_matching_edges {
             policies: Default::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -2523,6 +2550,66 @@ mod default_configuration_routes {
                 "/cache/purge/x",
             ] {
                 assert_eq!(hit(&admin, path), None, "{name} {path}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod match_scope_tests {
+    use super::*;
+
+    /// The scope comes from the configuration the matcher was compiled from,
+    /// on the first match and on one from the route cache.
+    #[test]
+    fn a_match_carries_the_scope_of_its_route() {
+        let config = zentinel_config::Config::from_kdl(
+            r#"
+            system { worker-threads 1 }
+            listeners { listener "http" { address "127.0.0.1:8080"; protocol "http"; } }
+            routes {
+                route "health" {
+                    matches { path "/health" }
+                    builtin-handler "health"
+                }
+            }
+            namespace "shop" {
+                routes {
+                    route "purge" {
+                        matches { path-prefix "/shop"; method "PURGE" }
+                        builtin-handler "cache-purge"
+                    }
+                }
+                service "api" {
+                    routes {
+                        route "purge" {
+                            matches { path-prefix "/api"; method "PURGE" }
+                            builtin-handler "cache-purge"
+                        }
+                    }
+                }
+            }
+            "#,
+        )
+        .expect("the configuration is valid")
+        .lower_scopes();
+        let routes = routes_served_on(&config, &Scope::Global);
+        let matcher = compile_route_set(&config, &Scope::Global, routes).expect("compiles");
+
+        let shop = Scope::Namespace("shop".to_string());
+        let api = Scope::Service {
+            namespace: "shop".to_string(),
+            service: "api".to_string(),
+        };
+        for (method, path, scope) in [
+            ("GET", "/health", Scope::Global),
+            ("PURGE", "/shop/p", shop),
+            ("PURGE", "/api/p", api),
+        ] {
+            for _ in 0..2 {
+                let request = RequestInfo::new(method, path, "example.com");
+                let matched = matcher.match_request(&request).expect("a route matches");
+                assert_eq!(matched.scope, scope, "{method} {path}");
             }
         }
     }

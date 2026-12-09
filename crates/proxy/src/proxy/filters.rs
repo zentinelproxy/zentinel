@@ -1688,6 +1688,7 @@ mod tests {
             policies: RoutePolicies::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
@@ -1763,6 +1764,7 @@ mod tests {
         RouteMatch {
             route_id: zentinel_common::RouteId::new("matched"),
             config: Arc::new(route),
+            scope: zentinel_common::ids::Scope::Global,
         }
     }
 

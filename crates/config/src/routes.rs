@@ -67,6 +67,14 @@ pub struct RouteConfig {
     #[serde(default, rename = "builtin-handler")]
     pub builtin_handler: Option<BuiltinHandler>,
 
+    /// What the purges of a `cache-purge` route can reach (`purge-scope`).
+    ///
+    /// `None` when it is not written, which is [`PurgeScope::Namespace`]. It
+    /// is kept apart from that value because the setting is refused on a route
+    /// without `builtin-handler "cache-purge"`, whatever its value.
+    #[serde(default, rename = "purge-scope", alias = "purge_scope")]
+    pub purge_scope: Option<PurgeScope>,
+
     /// WAF enabled for this route (shorthand for adding WAF agent filter)
     #[serde(default)]
     pub waf_enabled: bool,
@@ -212,6 +220,36 @@ pub enum BuiltinHandler {
     CachePurge,
     /// Cache statistics endpoint (admin only)
     CacheStats,
+}
+
+/// The stored responses the purges of a `cache-purge` route can reach.
+///
+/// Only the configuration sets it: no header of a purge request widens it.
+/// Within it, a purge covers the host of its request, or every host with
+/// `X-Purge-All-Hosts: true`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PurgeScope {
+    /// Those of the namespace or service the purge route is in, or every one
+    /// for a top-level route.
+    #[default]
+    Namespace,
+    /// Those of every route, in every namespace and at the top level.
+    All,
+}
+
+impl RouteConfig {
+    /// Whether the response cache can store the responses of this route: it
+    /// has a `cache` block with `enabled #true`, and forwards its requests.
+    ///
+    /// A static or a builtin route answers from the proxy itself, so the
+    /// response cache never holds an entry for it.
+    pub fn stores_responses(&self) -> bool {
+        !matches!(
+            self.service_type,
+            ServiceType::Static | ServiceType::Builtin
+        ) && self.policies.cache.as_ref().is_some_and(|c| c.enabled)
+    }
 }
 
 // ============================================================================

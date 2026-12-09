@@ -17,7 +17,7 @@
 //! persistence needs, consider implementing a disk-based storage backend.
 
 use once_cell::sync::{Lazy, OnceCell};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use pingora_cache::eviction::simple_lru::Manager as LruEvictionManager;
 use pingora_cache::eviction::EvictionManager;
 use pingora_cache::key::CacheKey;
@@ -26,13 +26,16 @@ use pingora_cache::storage::Storage;
 use pingora_cache::MemCache;
 use prometheus::{IntCounterVec, Opts};
 use regex::{Regex, RegexBuilder};
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::disk_cache::DiskCacheStorage;
 use crate::hybrid_cache::HybridCacheStorage;
+use crate::routing::normalized_host;
+use zentinel_common::ids::Scope;
 use zentinel_config::{CacheBackend, CacheStorageConfig};
 
 // ============================================================================
@@ -421,7 +424,8 @@ impl HttpCacheStats {
     }
 }
 
-/// The most exact purges the cache manager remembers.
+/// The most exact purges the cache manager remembers for one scope: the top
+/// level, a namespace or a service.
 ///
 /// A purge is remembered until the proxy restarts: no time limit would be
 /// right, because a stored response can be served for as long as its
@@ -430,17 +434,19 @@ impl HttpCacheStats {
 /// served again. The number of purges is limited instead.
 ///
 /// When another purge is registered beyond the limit, the one registered
-/// longest ago is dropped, and every response created before the time of the
-/// newest purge dropped is treated as purged, whatever its URL: it is fetched
-/// again when next requested. Reaching the limit therefore costs cache
-/// misses, and never serves a purged response. A warning is logged, at most
-/// once a minute.
+/// longest ago is dropped, and every response the scope covers that was
+/// created before the time of the newest purge dropped is treated as purged,
+/// whatever its host and URL: it is fetched again when next requested.
+/// Reaching the limit therefore costs cache misses, and never serves a purged
+/// response. The purges of one namespace cannot cost another one its entries,
+/// because each scope has its own records. A warning is logged, at most once
+/// a minute for each scope.
 pub const MAX_EXACT_PURGES: usize = 10_000;
 
-/// The most wildcard purges the cache manager remembers. Every cache hit on a
-/// response created before a wildcard purge is matched against its pattern, so
-/// this limit is lower than [`MAX_EXACT_PURGES`]. Beyond it, the oldest is
-/// dropped, as for exact purges.
+/// The most wildcard purges the cache manager remembers for one scope. Every
+/// cache hit on a response created before a wildcard purge is matched against
+/// its pattern, so this limit is lower than [`MAX_EXACT_PURGES`]. Beyond it,
+/// the oldest is dropped, as for exact purges.
 pub const MAX_WILDCARD_PURGES: usize = 256;
 
 /// The longest URL or glob a purge can name, in bytes: 4 KiB.
@@ -450,6 +456,13 @@ pub const MAX_WILDCARD_PURGES: usize = 256;
 /// here. A longer purge is refused and nothing is recorded or compiled. An
 /// entry whose URL is longer than this can be purged with a glob.
 pub const MAX_PURGE_URL_BYTES: usize = 4 * 1024;
+
+/// The longest host a purge can be limited to, in bytes, without its port.
+///
+/// A host name has at most 253. A purge for a longer one is refused and
+/// nothing is recorded. Entries stored for such a host can be purged with a
+/// purge for every host.
+pub const MAX_PURGE_HOST_BYTES: usize = 255;
 
 /// The most a glob can compile to, in bytes: 256 KiB.
 ///
@@ -472,6 +485,58 @@ pub(crate) fn request_url(uri: &http::Uri) -> &str {
         .map_or_else(|| uri.path(), http::uri::PathAndQuery::as_str)
 }
 
+/// The stored responses a purge can reach, before its URL or glob is compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeCoverage {
+    scope: Scope,
+    host: Option<String>,
+}
+
+impl PurgeCoverage {
+    /// The responses of `scope` stored for `host`, which is normalized as it
+    /// is for the cache key: without its port and a trailing dot, in lower
+    /// case.
+    ///
+    /// A scope covers the routes in it. A namespace also covers the routes of
+    /// its services, and [`Scope::Global`] covers every route.
+    pub fn host(scope: Scope, host: &str) -> Self {
+        Self {
+            scope,
+            host: Some(normalized_host(host).into_owned()),
+        }
+    }
+
+    /// The responses of `scope` (see [`Self::host`]), whatever their host.
+    pub fn all_hosts(scope: Scope) -> Self {
+        Self { scope, host: None }
+    }
+
+    /// The scope whose responses are covered.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// The normalized host whose responses are covered, or `None` for all.
+    pub fn host_name(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+}
+
+/// A stored response, as [`CacheManager::should_invalidate`] looks it up.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredResponse<'a> {
+    /// The namespace of the route the response is stored for, if it has one.
+    pub namespace: Option<&'a str>,
+    /// The service of that route, if it has one.
+    pub service: Option<&'a str>,
+    /// The host of the request, not necessarily normalized.
+    pub host: &'a str,
+    /// The path and query of the request (`uri.path_and_query()`).
+    pub url: &'a str,
+    /// When the response was created, which is `CacheMeta::created`.
+    pub created_at: SystemTime,
+}
+
 /// Why a stored response counts as purged (see
 /// [`CacheManager::invalidation_reason`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,7 +547,8 @@ pub enum InvalidationReason {
     /// created.
     Wildcard,
     /// The response was created before a purge that was dropped for the
-    /// limit (see [`MAX_EXACT_PURGES`]); its URL is not necessarily purged.
+    /// limit (see [`MAX_EXACT_PURGES`]), or before the last purge of a scope
+    /// that a reload took out; its URL is not necessarily purged.
     DroppedPurges,
 }
 
@@ -565,37 +631,49 @@ impl PurgeCounters {
 /// The purge counters in the default registry, shared by every cache manager.
 static PURGE_COUNTERS: LazyLock<Option<PurgeCounters>> = LazyLock::new(PurgeCounters::registered);
 
-/// A wildcard purge: the glob it was given, compiled, and when it was recorded.
+/// A wildcard purge: the glob it was given, compiled, the host it is limited
+/// to, and when it was recorded.
 #[derive(Debug)]
 struct WildcardPurge {
+    host: Option<String>,
     pattern: String,
     regex: Regex,
     recorded_at: SystemTime,
 }
 
-/// The purges a [`CacheManager`] remembers.
+/// When a purge was recorded, and a sequence number that orders the purges
+/// recorded at the same time.
+type PurgeAge = (SystemTime, u64);
+
+/// The purges recorded in one scope.
 ///
 /// A purge is a record of the time it was made. A stored response is
-/// invalidated when a purge that matches its URL was recorded at or after the
-/// time the response was created.
+/// invalidated when a purge that matches its host and URL was recorded at or
+/// after the time the response was created.
 #[derive(Debug, Default)]
 struct PurgeRecords {
-    /// Exact purges, by URL, with their time and a sequence number.
-    /// Purging a URL again replaces its record.
-    exact: HashMap<Arc<str>, (SystemTime, u64)>,
-    /// The URLs of `exact`, oldest purge first, so that the oldest is dropped
-    /// without a scan.
-    exact_by_age: BTreeMap<(SystemTime, u64), Arc<str>>,
+    /// Exact purges for every host, by URL. Purging a URL again replaces its
+    /// record.
+    exact: HashMap<Arc<str>, PurgeAge>,
+    /// Exact purges for one host, by host and URL. No host is kept without a
+    /// purge.
+    exact_by_host: HashMap<Arc<str>, HashMap<Arc<str>, PurgeAge>>,
+    /// The host and URL of every exact purge, oldest purge first, so that the
+    /// oldest is dropped without a scan.
+    exact_by_age: BTreeMap<PurgeAge, (Option<Arc<str>>, Arc<str>)>,
     next_sequence: u64,
-    /// Wildcard purges. Purging a pattern again replaces its record.
+    /// Wildcard purges. Purging a pattern again for the same host, or again
+    /// for every host, replaces its record.
     wildcard: Vec<WildcardPurge>,
     /// The latest time any purge was recorded at, kept when a record is
     /// dropped. A response created after it matches no purge, so it is
     /// decided without looking at a record.
     latest: Option<SystemTime>,
     /// The latest time of a purge that was dropped for the limit. A response
-    /// created at or before it counts as purged, whatever its URL.
+    /// created at or before it counts as purged, whatever its host and URL.
     floor: Option<SystemTime>,
+    /// The purges dropped for the limit, to log them.
+    drop_log: DropLog,
 }
 
 impl PurgeRecords {
@@ -607,38 +685,77 @@ impl PurgeRecords {
         self.floor = Some(self.floor.map_or(dropped_at, |t| t.max(dropped_at)));
     }
 
-    /// Record a purge of `url`. Returns how many records were dropped for
-    /// the limit.
-    fn insert_exact(&mut self, url: &str, recorded_at: SystemTime) -> usize {
+    /// The number of purges held: exact and wildcard ones, one each.
+    fn len(&self) -> usize {
+        self.exact_by_age.len() + self.wildcard.len()
+    }
+
+    /// Record a purge of `url`, for `host` or for every host. Returns how
+    /// many records were dropped for the limit.
+    fn insert_exact(&mut self, host: Option<&str>, url: &str, recorded_at: SystemTime) -> usize {
         self.note(recorded_at);
-        let key = match self.exact.get_key_value(url) {
-            Some((held, _)) => Arc::clone(held),
-            None => Arc::from(url),
+        let host = host.map(|host| held_key(&self.exact_by_host, host));
+        let urls = match &host {
+            Some(host) => self.exact_by_host.entry(Arc::clone(host)).or_default(),
+            None => &mut self.exact,
         };
-        let sequence = self.next_sequence;
+        let url = held_key(urls, url);
+        // The later time is kept: a purge takes its time before it takes the
+        // lock, so two of one URL can be recorded in the other order.
+        let mut age = (recorded_at, self.next_sequence);
         self.next_sequence += 1;
-        if let Some(replaced) = self.exact.insert(Arc::clone(&key), (recorded_at, sequence)) {
-            self.exact_by_age.remove(&replaced);
+        if let Some(replaced) = urls.get(&url) {
+            self.exact_by_age.remove(replaced);
+            age.0 = age.0.max(replaced.0);
         }
-        self.exact_by_age.insert((recorded_at, sequence), key);
+        urls.insert(Arc::clone(&url), age);
+        self.exact_by_age.insert(age, (host, url));
 
         let mut dropped = 0;
-        while self.exact.len() > MAX_EXACT_PURGES {
-            let Some(((oldest_at, _), oldest)) = self.exact_by_age.pop_first() else {
+        while self.exact_by_age.len() > MAX_EXACT_PURGES {
+            let Some(((oldest_at, _), (host, url))) = self.exact_by_age.pop_first() else {
                 break;
             };
-            self.exact.remove(&oldest);
+            self.remove_exact(host.as_deref(), &url);
             self.raise_floor(oldest_at);
             dropped += 1;
         }
         dropped
     }
 
-    /// Record a purge of the URLs `regex` matches. Returns how many records
-    /// were dropped for the limit.
-    fn insert_wildcard(&mut self, pattern: &str, regex: Regex, recorded_at: SystemTime) -> usize {
+    /// Take an exact purge out of the map it is looked up in.
+    fn remove_exact(&mut self, host: Option<&str>, url: &str) {
+        let Some(host) = host else {
+            self.exact.remove(url);
+            return;
+        };
+        if let Some(urls) = self.exact_by_host.get_mut(host) {
+            urls.remove(url);
+            if urls.is_empty() {
+                self.exact_by_host.remove(host);
+            }
+        }
+    }
+
+    /// Record a purge of the URLs `regex` matches, for `host` or for every
+    /// host. Returns how many records were dropped for the limit.
+    fn insert_wildcard(
+        &mut self,
+        host: Option<&str>,
+        pattern: &str,
+        regex: Regex,
+        recorded_at: SystemTime,
+    ) -> usize {
         self.note(recorded_at);
-        self.wildcard.retain(|purge| purge.pattern != pattern);
+        // The later time is kept, as for an exact purge.
+        let mut recorded_at = recorded_at;
+        self.wildcard.retain(|purge| {
+            let replaced = purge.pattern == pattern && purge.host.as_deref() == host;
+            if replaced {
+                recorded_at = recorded_at.max(purge.recorded_at);
+            }
+            !replaced
+        });
 
         let mut dropped = 0;
         // At most `MAX_WILDCARD_PURGES` records: finding the oldest is cheap.
@@ -657,6 +774,7 @@ impl PurgeRecords {
             dropped += 1;
         }
         self.wildcard.push(WildcardPurge {
+            host: host.map(str::to_string),
             pattern: pattern.to_string(),
             regex,
             recorded_at,
@@ -664,21 +782,31 @@ impl PurgeRecords {
         dropped
     }
 
-    /// Why a response created at `created_at` for `url` is purged, if it is.
-    fn invalidation_reason(&self, url: &str, created_at: SystemTime) -> Option<InvalidationReason> {
+    /// Whether any purge is as new as a response created at `created_at`.
+    /// When none is, no record can cover the response.
+    fn any_since(&self, created_at: SystemTime) -> bool {
+        self.latest.is_some_and(|latest| latest >= created_at)
+    }
+
+    /// Why a response created at `created_at` for `host` (normalized) and
+    /// `url` is purged, if it is.
+    fn invalidation_reason(
+        &self,
+        host: &str,
+        url: &str,
+        created_at: SystemTime,
+    ) -> Option<InvalidationReason> {
         if self.floor.is_some_and(|floor| created_at <= floor) {
             trace!(url = %url, "Cache entry is older than the purges that were dropped");
             return Some(InvalidationReason::DroppedPurges);
         }
-        if self.latest.is_none_or(|latest| latest < created_at) {
-            return None;
-        }
-        if self
-            .exact
-            .get(url)
-            .is_some_and(|(recorded_at, _)| *recorded_at >= created_at)
+        if [Some(&self.exact), self.exact_by_host.get(host)]
+            .into_iter()
+            .flatten()
+            .filter_map(|urls| urls.get(url))
+            .any(|(recorded_at, _)| *recorded_at >= created_at)
         {
-            trace!(url = %url, "Cache entry matches purged URL");
+            trace!(host = %host, url = %url, "Cache entry matches purged URL");
             return Some(InvalidationReason::Exact);
         }
 
@@ -692,12 +820,150 @@ impl PurgeRecords {
             .wildcard
             .iter()
             .filter(|purge| purge.recorded_at >= created_at)
+            .filter(|purge| purge.host.as_deref().is_none_or(|purged| purged == host))
             .find(|purge| purge.regex.is_match(path) || has_query && purge.regex.is_match(url));
         if let Some(purge) = matched {
-            trace!(url = %url, pattern = %purge.pattern, "Cache entry matches purge pattern");
+            trace!(
+                host = %host,
+                url = %url,
+                pattern = %purge.pattern,
+                "Cache entry matches purge pattern"
+            );
             return Some(InvalidationReason::Wildcard);
         }
         None
+    }
+
+    /// Replace every record by the time of the latest one: what any of them
+    /// covers stays covered, along with the rest of the scope. Returns the
+    /// records that were replaced, or `None` if there were none.
+    fn collapse(&mut self) -> Option<Self> {
+        if self.len() == 0 {
+            return None;
+        }
+        let collapsed = Self {
+            latest: self.latest,
+            floor: self.latest,
+            ..Self::default()
+        };
+        Some(std::mem::replace(self, collapsed))
+    }
+}
+
+/// The key `map` holds for `key`, or a new one, so that a string that is
+/// already held is not stored twice.
+fn held_key<V>(map: &HashMap<Arc<str>, V>, key: &str) -> Arc<str> {
+    map.get_key_value(key)
+        .map_or_else(|| Arc::from(key), |(held, _)| Arc::clone(held))
+}
+
+/// The purges recorded in a namespace and in its services.
+#[derive(Debug, Default)]
+struct NamespacePurges {
+    namespace: PurgeRecords,
+    services: HashMap<String, PurgeRecords>,
+}
+
+/// The purges a [`CacheManager`] remembers, by the scope they were made in.
+///
+/// Each scope has records, limits and a floor of its own, so a purge, and
+/// purges past the limit, only affect the responses its scope covers. The
+/// memory the records can take is therefore limited for each scope, and the
+/// configuration limits how many scopes there are. A namespace or service
+/// that a reload takes out keeps its name and two times (see
+/// [`PurgeRecords::collapse`]).
+#[derive(Debug, Default)]
+struct ScopedPurges {
+    global: PurgeRecords,
+    namespaces: HashMap<String, NamespacePurges>,
+    /// The latest time any purge was recorded at, in any scope. A response
+    /// created after it is decided without looking up the scopes of its route.
+    latest: Option<SystemTime>,
+}
+
+impl ScopedPurges {
+    /// The records of `scope`, created if it has none.
+    fn records_mut(&mut self, scope: &Scope) -> &mut PurgeRecords {
+        match scope {
+            Scope::Global => &mut self.global,
+            Scope::Namespace(namespace) => {
+                &mut self
+                    .namespaces
+                    .entry(namespace.clone())
+                    .or_default()
+                    .namespace
+            }
+            Scope::Service { namespace, service } => self
+                .namespaces
+                .entry(namespace.clone())
+                .or_default()
+                .services
+                .entry(service.clone())
+                .or_default(),
+        }
+    }
+
+    /// The records of `scope`, if it has any.
+    fn records(&self, scope: &Scope) -> Option<&PurgeRecords> {
+        match scope {
+            Scope::Global => Some(&self.global),
+            Scope::Namespace(namespace) => self.namespaces.get(namespace).map(|ns| &ns.namespace),
+            Scope::Service { namespace, service } => {
+                self.namespaces.get(namespace)?.services.get(service)
+            }
+        }
+    }
+
+    /// Why `response` is purged, if it is: by a purge made at the top level,
+    /// in the namespace of its route, or in the service of its route.
+    fn invalidation_reason(&self, response: &StoredResponse<'_>) -> Option<InvalidationReason> {
+        if self
+            .latest
+            .is_none_or(|latest| latest < response.created_at)
+        {
+            return None;
+        }
+        let namespace = response.namespace.and_then(|id| self.namespaces.get(id));
+        let service = namespace
+            .zip(response.service)
+            .and_then(|(ns, id)| ns.services.get(id));
+
+        // The host is normalized once a purge could cover the response.
+        let mut host: Option<Cow<'_, str>> = None;
+        [
+            Some(&self.global),
+            namespace.map(|ns| &ns.namespace),
+            service,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|records| records.any_since(response.created_at))
+        .find_map(|records| {
+            let host = host.get_or_insert_with(|| normalized_host(response.host));
+            records.invalidation_reason(host, response.url, response.created_at)
+        })
+    }
+
+    /// Collapse the records of every namespace and service that is not in
+    /// `listed` (see [`PurgeRecords::collapse`]). Returns the records that
+    /// were replaced.
+    fn collapse_unlisted(&mut self, listed: &HashSet<Scope>) -> Vec<PurgeRecords> {
+        let mut replaced = Vec::new();
+        for (id, ns) in &mut self.namespaces {
+            if !listed.contains(&Scope::Namespace(id.clone())) {
+                replaced.extend(ns.namespace.collapse());
+            }
+            for (service, records) in &mut ns.services {
+                let scope = Scope::Service {
+                    namespace: id.clone(),
+                    service: service.clone(),
+                };
+                if !listed.contains(&scope) {
+                    replaced.extend(records.collapse());
+                }
+            }
+        }
+        replaced
     }
 }
 
@@ -735,9 +1001,7 @@ pub struct CacheManager {
     /// Global cache statistics
     stats: Arc<HttpCacheStats>,
     /// Purges that apply to responses created before them
-    purges: RwLock<PurgeRecords>,
-    /// The purges dropped for the limit, to log them
-    dropped_purges: Mutex<DropLog>,
+    purges: RwLock<ScopedPurges>,
     /// Counters of purges and of the hits they invalidate
     purge_counters: Option<PurgeCounters>,
 }
@@ -748,8 +1012,7 @@ impl CacheManager {
         Self {
             route_configs: RwLock::new(HashMap::new()),
             stats: Arc::new(HttpCacheStats::default()),
-            purges: RwLock::new(PurgeRecords::default()),
-            dropped_purges: Mutex::new(DropLog::default()),
+            purges: RwLock::new(ScopedPurges::default()),
             purge_counters: PURGE_COUNTERS.clone(),
         }
     }
@@ -999,21 +1262,27 @@ impl CacheManager {
     /// Purge the cache entries of one URL.
     ///
     /// `path_and_query` names the URL as a request line does: the path and,
-    /// after the first `?`, the query, as `uri.path_and_query()` gives it. An entry is
-    /// purged when its path and its query are both equal to it, whatever its
-    /// host, route or method, so `/p` purges the entry of `/p` and leaves the
-    /// entry of `/p?x=1`.
+    /// after the first `?`, the query, as `uri.path_and_query()` gives it. An
+    /// entry is purged when its path and its query are both equal to it and
+    /// `coverage` covers its route and host, whatever its method, so `/p`
+    /// purges the entry of `/p` and leaves the entry of `/p?x=1`.
     ///
     /// Returns the number of purge records registered: 1, or 0 when the URL
-    /// is longer than [`MAX_PURGE_URL_BYTES`], in which case nothing is
-    /// recorded. No entry is removed here. A stored response is fetched again
-    /// when it is next requested, if it was created before the purge (see
+    /// is longer than [`MAX_PURGE_URL_BYTES`] or the host longer than
+    /// [`MAX_PURGE_HOST_BYTES`], in which case nothing is recorded. No entry
+    /// is removed here. A stored response is fetched again when it is next
+    /// requested, if it was created before the purge (see
     /// [`Self::should_invalidate`]).
-    pub fn purge(&self, path_and_query: &str) -> usize {
-        self.purge_at(path_and_query, SystemTime::now())
+    pub fn purge(&self, coverage: &PurgeCoverage, path_and_query: &str) -> usize {
+        self.purge_at(coverage, path_and_query, SystemTime::now())
     }
 
-    fn purge_at(&self, path_and_query: &str, recorded_at: SystemTime) -> usize {
+    fn purge_at(
+        &self,
+        coverage: &PurgeCoverage,
+        path_and_query: &str,
+        recorded_at: SystemTime,
+    ) -> usize {
         if path_and_query.len() > MAX_PURGE_URL_BYTES {
             warn!(
                 url_bytes = path_and_query.len(),
@@ -1022,19 +1291,19 @@ impl CacheManager {
             );
             return 0;
         }
-        let (dropped, floor) = {
-            let mut purges = self.purges.write();
-            let dropped = purges.insert_exact(path_and_query, recorded_at);
-            (dropped, purges.floor)
-        };
-        self.report_dropped_purges("exact", dropped, MAX_EXACT_PURGES, floor);
-
-        debug!(url = %path_and_query, "Registered cache purge");
-
-        if let Some(counters) = &self.purge_counters {
-            counters.recorded.with_label_values(&["exact"]).inc();
+        if !host_fits(coverage) {
+            return 0;
         }
-        self.stats.record_eviction();
+        self.record_purge(coverage, "exact", MAX_EXACT_PURGES, |records| {
+            records.insert_exact(coverage.host_name(), path_and_query, recorded_at)
+        });
+
+        debug!(
+            scope = %coverage.scope,
+            host = coverage.host_name().unwrap_or("*"),
+            url = %path_and_query,
+            "Registered cache purge"
+        );
         1
     }
 
@@ -1049,21 +1318,33 @@ impl CacheManager {
     /// - `**` matches any sequence of characters including `/`
     /// - `?` matches any single character
     ///
+    /// The glob does not name the route or the host: `coverage` does, as for
+    /// [`Self::purge`].
+    ///
     /// Returns the number of purge records registered: 1, or 0 when nothing
     /// is recorded because the glob is longer than [`MAX_PURGE_URL_BYTES`] or
-    /// compiles to more than [`MAX_GLOB_REGEX_BYTES`]. No entry is removed
-    /// here; see [`Self::purge`].
-    pub fn purge_wildcard(&self, pattern: &str) -> usize {
-        self.purge_wildcard_at(pattern, SystemTime::now())
+    /// compiles to more than [`MAX_GLOB_REGEX_BYTES`], or the host is longer
+    /// than [`MAX_PURGE_HOST_BYTES`]. No entry is removed here; see
+    /// [`Self::purge`].
+    pub fn purge_wildcard(&self, coverage: &PurgeCoverage, pattern: &str) -> usize {
+        self.purge_wildcard_at(coverage, pattern, SystemTime::now())
     }
 
-    fn purge_wildcard_at(&self, pattern: &str, recorded_at: SystemTime) -> usize {
+    fn purge_wildcard_at(
+        &self,
+        coverage: &PurgeCoverage,
+        pattern: &str,
+        recorded_at: SystemTime,
+    ) -> usize {
         if pattern.len() > MAX_PURGE_URL_BYTES {
             warn!(
                 pattern_bytes = pattern.len(),
                 limit = MAX_PURGE_URL_BYTES,
                 "Cache purge refused: the glob is too long"
             );
+            return 0;
+        }
+        if !host_fits(coverage) {
             return 0;
         }
 
@@ -1088,85 +1369,99 @@ impl CacheManager {
             }
         };
 
-        let (dropped, floor) = {
-            let mut purges = self.purges.write();
-            let dropped = purges.insert_wildcard(pattern, regex, recorded_at);
-            (dropped, purges.floor)
-        };
-        self.report_dropped_purges("wildcard", dropped, MAX_WILDCARD_PURGES, floor);
+        self.record_purge(coverage, "wildcard", MAX_WILDCARD_PURGES, |records| {
+            records.insert_wildcard(coverage.host_name(), pattern, regex, recorded_at)
+        });
 
         debug!(
+            scope = %coverage.scope,
+            host = coverage.host_name().unwrap_or("*"),
             pattern = %pattern,
             regex = %regex_pattern,
             "Registered wildcard cache purge"
         );
-
-        if let Some(counters) = &self.purge_counters {
-            counters.recorded.with_label_values(&["wildcard"]).inc();
-        }
-        self.stats.record_eviction();
         1
     }
 
-    /// Log that purges were dropped for the limit, at most once per
-    /// [`DROP_WARNING_INTERVAL`]. Called without the purge lock held.
-    fn report_dropped_purges(
+    /// Record a purge in the scope of `coverage` with `insert`, which returns
+    /// how many records it dropped for `limit`, and count it.
+    ///
+    /// Drops are logged at most once per [`DROP_WARNING_INTERVAL`] for each
+    /// scope, after the purge lock is released.
+    fn record_purge(
         &self,
+        coverage: &PurgeCoverage,
         kind: &str,
-        dropped: usize,
         limit: usize,
-        floor: Option<SystemTime>,
+        insert: impl FnOnce(&mut PurgeRecords) -> usize,
     ) {
-        if dropped == 0 {
-            return;
-        }
-        if let Some(counters) = &self.purge_counters {
-            counters
-                .dropped
-                .with_label_values(&[kind])
-                .inc_by(dropped as u64);
-        }
-        let Some(unreported) = self
-            .dropped_purges
-            .lock()
-            .count(dropped as u64, Instant::now())
-        else {
-            return;
+        let (dropped, unreported, floor) = {
+            let mut purges = self.purges.write();
+            let records = purges.records_mut(&coverage.scope);
+            let dropped = insert(records) as u64;
+            let unreported = if dropped > 0 {
+                records.drop_log.count(dropped, Instant::now())
+            } else {
+                None
+            };
+            let (floor, latest) = (records.floor, records.latest);
+            purges.latest = purges.latest.max(latest);
+            (dropped, unreported, floor)
         };
-        let floor = floor.map(|floor| chrono::DateTime::<chrono::Utc>::from(floor).to_rfc3339());
-        warn!(
-            kind = kind,
-            dropped = unreported,
-            limit = limit,
-            created_before = floor.as_deref().unwrap_or(""),
-            "Cache purges dropped at the limit: responses created before the time shown are fetched again when requested"
-        );
+
+        if let Some(counters) = &self.purge_counters {
+            counters.recorded.with_label_values(&[kind]).inc();
+            counters.dropped.with_label_values(&[kind]).inc_by(dropped);
+        }
+        self.stats.record_eviction();
+
+        if let Some(unreported) = unreported {
+            let floor =
+                floor.map(|floor| chrono::DateTime::<chrono::Utc>::from(floor).to_rfc3339());
+            warn!(
+                scope = %coverage.scope,
+                kind = kind,
+                dropped = unreported,
+                limit = limit,
+                created_before = floor.as_deref().unwrap_or(""),
+                "Cache purges dropped at the limit: responses of the scope created before the time shown are fetched again when requested"
+            );
+        }
     }
 
     /// Whether a stored response must be fetched again because of a purge.
     ///
-    /// `url` is the path and query of the request the response is stored for
-    /// (`uri.path_and_query()`), and `created_at` is when the response was
-    /// created, which is `CacheMeta::created`. The response is invalidated
-    /// when a purge matching the URL was recorded at or after `created_at`,
-    /// or when a purge dropped for the limit was (see [`MAX_EXACT_PURGES`]).
-    /// A response created after the purge, such as the one fetched because of
-    /// it, is not.
+    /// It must when a purge that covers the response's route and host and
+    /// matches its URL was recorded at or after the time it was created, or
+    /// when a purge dropped for the limit of a scope that covers its route was
+    /// (see [`MAX_EXACT_PURGES`]). A response created after the purge, such as
+    /// the one fetched because of it, is not invalidated.
     ///
-    /// This is called from `cache_hit_filter`. It takes a read lock, does not
-    /// allocate, and looks at no record when no purge is newer than the
-    /// response.
-    pub fn should_invalidate(&self, url: &str, created_at: SystemTime) -> bool {
-        self.invalidation_reason(url, created_at).is_some()
+    /// This is called from `cache_hit_filter`. It takes a read lock, allocates
+    /// only to put a host in lower case, and looks up nothing when no purge of
+    /// any scope is newer than the response.
+    pub fn should_invalidate(&self, response: &StoredResponse<'_>) -> bool {
+        self.invalidation_reason(response).is_some()
     }
 
     /// [`Self::should_invalidate`], with the reason when the answer is yes.
-    pub fn invalidation_reason(
-        &self,
-        url: &str,
-        created_at: SystemTime,
-    ) -> Option<InvalidationReason> {
-        self.purges.read().invalidation_reason(url, created_at)
+    pub fn invalidation_reason(&self, response: &StoredResponse<'_>) -> Option<InvalidationReason> {
+        self.purges.read().invalidation_reason(response)
+    }
+
+    /// Collapse the purge records of every namespace and service that is not
+    /// in `listed`, the ones of the new configuration. Returns how many
+    /// records were replaced.
+    ///
+    /// Only the time of the last purge is kept for such a scope, and every
+    /// response created before it counts as purged: the stored responses
+    /// outlive a reload, so a purge must still apply if a later configuration
+    /// has the namespace again.
+    pub fn collapse_unlisted_purges(&self, listed: &HashSet<Scope>) -> usize {
+        // Freed after the lock is released: cache hits wait for it, and there
+        // can be 10,000 records for each scope.
+        let replaced = self.purges.write().collapse_unlisted(listed);
+        replaced.iter().map(PurgeRecords::len).sum()
     }
 
     /// Count a cache hit that `cache_hit_filter` treated as a miss because of
@@ -1180,18 +1475,35 @@ impl CacheManager {
         }
     }
 
-    /// Get count of purge records held (for stats/debugging): exact purges
-    /// and wildcard purges, one each.
-    pub fn active_purge_count(&self) -> usize {
-        let purges = self.purges.read();
-        purges.exact.len() + purges.wildcard.len()
+    /// Get count of purge records held for `scope` (for stats/debugging):
+    /// exact purges and wildcard purges, one each. The purges of the services
+    /// in a namespace are not counted for the namespace.
+    pub fn active_purge_count(&self, scope: &Scope) -> usize {
+        self.purges
+            .read()
+            .records(scope)
+            .map_or(0, PurgeRecords::len)
     }
 
     /// Clear all purge entries (for testing)
     #[cfg(test)]
     pub fn clear_purges(&self) {
-        *self.purges.write() = PurgeRecords::default();
+        *self.purges.write() = ScopedPurges::default();
     }
+}
+
+/// Whether the host of `coverage` is within [`MAX_PURGE_HOST_BYTES`]; logs a
+/// warning when it is not.
+fn host_fits(coverage: &PurgeCoverage) -> bool {
+    let host_bytes = coverage.host_name().map_or(0, str::len);
+    if host_bytes > MAX_PURGE_HOST_BYTES {
+        warn!(
+            host_bytes = host_bytes,
+            limit = MAX_PURGE_HOST_BYTES,
+            "Cache purge refused: the host is too long"
+        );
+    }
+    host_bytes <= MAX_PURGE_HOST_BYTES
 }
 
 /// Convert a glob-style pattern to a regex pattern.
@@ -1273,8 +1585,8 @@ fn glob_to_regex(pattern: &str) -> String {
 ///
 /// This is the key of the stored response. [`CacheManager::generate_cache_key`]
 /// builds a different, readable string that is not used to find a response.
-/// A purge does not use a key: it names the path and query of the entries to
-/// invalidate (see [`CacheManager::purge`]).
+/// A purge does not use a key: it names the scope, the host, and the path and
+/// query of the entries to invalidate (see [`CacheManager::purge`]).
 pub(crate) fn response_cache_key(
     route_id: &str,
     method: &str,
@@ -1599,7 +1911,7 @@ mod tests {
         manager.add_listed(&listed(&[("a", true, 60), ("b", true, 60)]));
         manager.stats().record_hit();
         manager.stats().record_store();
-        manager.purge("/x");
+        manager.purge(&everything(), "/x");
 
         let new = listed(&[("a", false, 60)]);
         manager.add_listed(&new);
@@ -1607,7 +1919,7 @@ mod tests {
 
         assert_eq!(manager.stats().hits(), 1);
         assert_eq!(manager.stats().stores(), 1);
-        assert!(manager.should_invalidate("/x", SystemTime::UNIX_EPOCH));
+        assert!(manager.should_invalidate(&stored_at("/x", SystemTime::UNIX_EPOCH)));
     }
 
     #[test]
@@ -1806,6 +2118,22 @@ mod tests {
     /// A response created at the epoch is older than any purge made now.
     const CREATED_LONG_AGO: SystemTime = SystemTime::UNIX_EPOCH;
 
+    /// A purge made at the top level, for every host.
+    fn everything() -> PurgeCoverage {
+        PurgeCoverage::all_hosts(Scope::Global)
+    }
+
+    /// A response of a top-level route, stored for `example.com` and `url`.
+    fn stored_at(url: &str, created_at: SystemTime) -> StoredResponse<'_> {
+        StoredResponse {
+            namespace: None,
+            service: None,
+            host: "example.com",
+            url,
+            created_at,
+        }
+    }
+
     /// `secs` seconds after the epoch, for purges and responses with a time
     /// of their own.
     fn t(secs: u64) -> SystemTime {
@@ -1817,17 +2145,17 @@ mod tests {
         let manager = CacheManager::new();
 
         // Purge a single path
-        let count = manager.purge("/api/users/123");
+        let count = manager.purge(&everything(), "/api/users/123");
         assert_eq!(count, 1);
 
         // Should have active purge entries
-        assert!(manager.active_purge_count() > 0);
+        assert!(manager.active_purge_count(&Scope::Global) > 0);
 
         // Should invalidate the matching entry
-        assert!(manager.should_invalidate("/api/users/123", CREATED_LONG_AGO));
+        assert!(manager.should_invalidate(&stored_at("/api/users/123", CREATED_LONG_AGO)));
 
         // Should not invalidate a non-matching entry
-        assert!(!manager.should_invalidate("/api/users/456", CREATED_LONG_AGO));
+        assert!(!manager.should_invalidate(&stored_at("/api/users/456", CREATED_LONG_AGO)));
 
         // Clean up for next test
         manager.clear_purges();
@@ -1838,17 +2166,17 @@ mod tests {
         let manager = CacheManager::new();
 
         // Purge with wildcard pattern
-        let count = manager.purge_wildcard("/api/users/*");
+        let count = manager.purge_wildcard(&everything(), "/api/users/*");
         assert_eq!(count, 1);
 
         // Should invalidate matching paths
-        assert!(manager.should_invalidate("/api/users/123", CREATED_LONG_AGO));
-        assert!(manager.should_invalidate("/api/users/456", CREATED_LONG_AGO));
-        assert!(manager.should_invalidate("/api/users/abc", CREATED_LONG_AGO));
+        assert!(manager.should_invalidate(&stored_at("/api/users/123", CREATED_LONG_AGO)));
+        assert!(manager.should_invalidate(&stored_at("/api/users/456", CREATED_LONG_AGO)));
+        assert!(manager.should_invalidate(&stored_at("/api/users/abc", CREATED_LONG_AGO)));
 
         // Should not invalidate non-matching paths
-        assert!(!manager.should_invalidate("/api/posts/123", CREATED_LONG_AGO));
-        assert!(!manager.should_invalidate("/api/users", CREATED_LONG_AGO)); // No trailing /
+        assert!(!manager.should_invalidate(&stored_at("/api/posts/123", CREATED_LONG_AGO)));
+        assert!(!manager.should_invalidate(&stored_at("/api/users", CREATED_LONG_AGO))); // No trailing /
 
         manager.clear_purges();
     }
@@ -1858,16 +2186,16 @@ mod tests {
         let manager = CacheManager::new();
 
         // Purge with ** pattern (matches anything including /)
-        let count = manager.purge_wildcard("/api/**");
+        let count = manager.purge_wildcard(&everything(), "/api/**");
         assert_eq!(count, 1);
 
         // Should match any path under /api/
-        assert!(manager.should_invalidate("/api/users/123", CREATED_LONG_AGO));
-        assert!(manager.should_invalidate("/api/posts/456/comments", CREATED_LONG_AGO));
-        assert!(manager.should_invalidate("/api/deep/nested/path", CREATED_LONG_AGO));
+        assert!(manager.should_invalidate(&stored_at("/api/users/123", CREATED_LONG_AGO)));
+        assert!(manager.should_invalidate(&stored_at("/api/posts/456/comments", CREATED_LONG_AGO)));
+        assert!(manager.should_invalidate(&stored_at("/api/deep/nested/path", CREATED_LONG_AGO)));
 
         // Should not match other paths
-        assert!(!manager.should_invalidate("/other/path", CREATED_LONG_AGO));
+        assert!(!manager.should_invalidate(&stored_at("/other/path", CREATED_LONG_AGO)));
 
         manager.clear_purges();
     }
@@ -1875,37 +2203,37 @@ mod tests {
     #[test]
     fn an_exact_purge_names_a_path_without_a_query() {
         let manager = CacheManager::new();
-        manager.purge_at("/p", t(100));
+        manager.purge_at(&everything(), "/p", t(100));
 
-        assert!(manager.should_invalidate("/p", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p", t(1))));
         // The entries of the same path with a query are other entries.
-        assert!(!manager.should_invalidate("/p?x=1", t(1)));
-        assert!(!manager.should_invalidate("/p?", t(1)));
+        assert!(!manager.should_invalidate(&stored_at("/p?x=1", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p?", t(1))));
         // Neither a longer path nor a shorter one is the URL.
-        assert!(!manager.should_invalidate("/p/a", t(1)));
-        assert!(!manager.should_invalidate("/pp", t(1)));
-        assert!(!manager.should_invalidate("/", t(1)));
+        assert!(!manager.should_invalidate(&stored_at("/p/a", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/pp", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/", t(1))));
     }
 
     #[test]
     fn an_exact_purge_names_a_path_with_a_query() {
         let manager = CacheManager::new();
-        manager.purge_at("/p?x=1", t(100));
+        manager.purge_at(&everything(), "/p?x=1", t(100));
 
-        assert!(manager.should_invalidate("/p?x=1", t(1)));
-        assert!(!manager.should_invalidate("/p?x=2", t(1)));
-        assert!(!manager.should_invalidate("/p?x=1&y=2", t(1)));
-        assert!(!manager.should_invalidate("/p", t(1)));
-        assert!(!manager.should_invalidate("/q?x=1", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p?x=1", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p?x=2", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p?x=1&y=2", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/q?x=1", t(1))));
     }
 
     #[test]
     fn an_exact_purge_of_an_empty_query_is_not_a_purge_of_no_query() {
         let manager = CacheManager::new();
-        manager.purge_at("/p?", t(100));
+        manager.purge_at(&everything(), "/p?", t(100));
 
-        assert!(manager.should_invalidate("/p?", t(1)));
-        assert!(!manager.should_invalidate("/p", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p?", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p", t(1))));
     }
 
     /// The URL is compared as it is, so a `:` or a bracket in it, as in an
@@ -1914,15 +2242,15 @@ mod tests {
     #[test]
     fn an_exact_purge_compares_urls_as_they_are_written() {
         let manager = CacheManager::new();
-        manager.purge_at("/a:b/[::1]:80?host=[::1]:80", t(100));
-        manager.purge_at("/a%2Fb", t(100));
+        manager.purge_at(&everything(), "/a:b/[::1]:80?host=[::1]:80", t(100));
+        manager.purge_at(&everything(), "/a%2Fb", t(100));
 
-        assert!(manager.should_invalidate("/a:b/[::1]:80?host=[::1]:80", t(1)));
-        assert!(!manager.should_invalidate("/[::1]:80?host=[::1]:80", t(1)));
-        assert!(!manager.should_invalidate("/a:b/[::1]:80", t(1)));
-        assert!(manager.should_invalidate("/a%2Fb", t(1)));
-        assert!(!manager.should_invalidate("/a%2fb", t(1)));
-        assert!(!manager.should_invalidate("/a/b", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/a:b/[::1]:80?host=[::1]:80", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/[::1]:80?host=[::1]:80", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/a:b/[::1]:80", t(1))));
+        assert!(manager.should_invalidate(&stored_at("/a%2Fb", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/a%2fb", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/a/b", t(1))));
     }
 
     #[test]
@@ -1943,93 +2271,110 @@ mod tests {
     #[test]
     fn a_wildcard_purge_matches_the_path_and_the_path_with_its_query() {
         let manager = CacheManager::new();
-        manager.purge_wildcard_at("/p*", t(100));
+        manager.purge_wildcard_at(&everything(), "/p*", t(100));
 
-        assert!(manager.should_invalidate("/p", t(1)));
-        assert!(manager.should_invalidate("/p?x=1", t(1)));
-        assert!(manager.should_invalidate("/pq?x=1", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p", t(1))));
+        assert!(manager.should_invalidate(&stored_at("/p?x=1", t(1))));
+        assert!(manager.should_invalidate(&stored_at("/pq?x=1", t(1))));
         // `*` does not cross a `/` of the path.
-        assert!(!manager.should_invalidate("/p/a", t(1)));
-        assert!(!manager.should_invalidate("/q?x=1", t(1)));
+        assert!(!manager.should_invalidate(&stored_at("/p/a", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/q?x=1", t(1))));
     }
 
     #[test]
     fn a_wildcard_purge_can_name_the_query() {
         let manager = CacheManager::new();
-        manager.purge_wildcard_at("/p?x=*", t(100));
+        manager.purge_wildcard_at(&everything(), "/p?x=*", t(100));
 
-        assert!(manager.should_invalidate("/p?x=1", t(1)));
-        assert!(manager.should_invalidate("/p?x=", t(1)));
-        assert!(!manager.should_invalidate("/p?y=1", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p?x=1", t(1))));
+        assert!(manager.should_invalidate(&stored_at("/p?x=", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p?y=1", t(1))));
         // The pattern needs a query to match.
-        assert!(!manager.should_invalidate("/p", t(1)));
+        assert!(!manager.should_invalidate(&stored_at("/p", t(1))));
     }
 
     #[test]
     fn a_wildcard_purge_without_wildcards_covers_the_entries_with_a_query_too() {
         let manager = CacheManager::new();
-        manager.purge_wildcard_at("/p", t(100));
+        manager.purge_wildcard_at(&everything(), "/p", t(100));
 
-        assert!(manager.should_invalidate("/p", t(1)));
-        assert!(manager.should_invalidate("/p?x=1", t(1)));
-        assert!(!manager.should_invalidate("/p/a", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/p", t(1))));
+        assert!(manager.should_invalidate(&stored_at("/p?x=1", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/p/a", t(1))));
     }
 
     #[test]
     fn a_double_wildcard_purge_crosses_slashes_in_the_path_and_the_query() {
         let manager = CacheManager::new();
-        manager.purge_wildcard_at("/a/**", t(100));
+        manager.purge_wildcard_at(&everything(), "/a/**", t(100));
 
-        assert!(manager.should_invalidate("/a/b/c?next=/x/y", t(1)));
-        assert!(!manager.should_invalidate("/b/c?next=/a/y", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/a/b/c?next=/x/y", t(1))));
+        assert!(!manager.should_invalidate(&stored_at("/b/c?next=/a/y", t(1))));
     }
 
     #[test]
     fn a_response_created_before_a_purge_is_invalidated_and_one_created_after_is_not() {
         let manager = CacheManager::new();
-        manager.purge_at("/p", t(100));
-        manager.purge_wildcard_at("/w/*", t(100));
+        manager.purge_at(&everything(), "/p", t(100));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(100));
 
         for url in ["/p", "/w/a?x=1"] {
-            assert!(manager.should_invalidate(url, t(99)), "{url}");
+            assert!(manager.should_invalidate(&stored_at(url, t(99))), "{url}");
             // At the very time of the purge, the response is taken as older.
-            assert!(manager.should_invalidate(url, t(100)), "{url}");
-            assert!(!manager.should_invalidate(url, t(101)), "{url}");
+            assert!(manager.should_invalidate(&stored_at(url, t(100))), "{url}");
+            assert!(!manager.should_invalidate(&stored_at(url, t(101))), "{url}");
         }
     }
 
     #[test]
     fn a_purge_applies_only_to_responses_created_before_it_whatever_the_other_purges() {
         let manager = CacheManager::new();
-        manager.purge_at("/old", t(10));
-        manager.purge_at("/new", t(200));
-        manager.purge_wildcard_at("/w/*", t(300));
+        manager.purge_at(&everything(), "/old", t(10));
+        manager.purge_at(&everything(), "/new", t(200));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(300));
 
         // Created at 100: after the purge of /old, before the others.
-        assert!(!manager.should_invalidate("/old", t(100)));
-        assert!(manager.should_invalidate("/new", t(100)));
-        assert!(manager.should_invalidate("/w/a", t(100)));
+        assert!(!manager.should_invalidate(&stored_at("/old", t(100))));
+        assert!(manager.should_invalidate(&stored_at("/new", t(100))));
+        assert!(manager.should_invalidate(&stored_at("/w/a", t(100))));
         // Created at 250: after /new, before the wildcard.
-        assert!(!manager.should_invalidate("/new", t(250)));
-        assert!(manager.should_invalidate("/w/a", t(250)));
+        assert!(!manager.should_invalidate(&stored_at("/new", t(250))));
+        assert!(manager.should_invalidate(&stored_at("/w/a", t(250))));
         // Created at 400: after every purge.
-        assert!(!manager.should_invalidate("/w/a", t(400)));
+        assert!(!manager.should_invalidate(&stored_at("/w/a", t(400))));
+    }
+
+    /// Two purges of one URL at the same moment: the one with the later time
+    /// can be recorded first, and its time must not be lost.
+    #[test]
+    fn purging_a_url_again_with_an_earlier_time_keeps_the_later_one() {
+        let manager = CacheManager::new();
+        for at in [200, 100] {
+            manager.purge_at(&everything(), "/p", t(at));
+            manager.purge_wildcard_at(&everything(), "/w/*", t(at));
+        }
+        for url in ["/p", "/w/a"] {
+            assert!(manager.should_invalidate(&stored_at(url, t(200))), "{url}");
+            assert!(!manager.should_invalidate(&stored_at(url, t(201))), "{url}");
+        }
+        assert_eq!(manager.active_purge_count(&Scope::Global), 2);
+        assert_eq!(manager.purges.read().global.exact_by_age.len(), 1);
     }
 
     #[test]
     fn purging_a_url_again_replaces_the_time_of_its_purge() {
         let manager = CacheManager::new();
-        manager.purge_at("/p", t(100));
-        assert!(!manager.should_invalidate("/p", t(150)));
+        manager.purge_at(&everything(), "/p", t(100));
+        assert!(!manager.should_invalidate(&stored_at("/p", t(150))));
 
-        manager.purge_at("/p", t(200));
-        assert!(manager.should_invalidate("/p", t(150)));
-        assert_eq!(manager.active_purge_count(), 1);
+        manager.purge_at(&everything(), "/p", t(200));
+        assert!(manager.should_invalidate(&stored_at("/p", t(150))));
+        assert_eq!(manager.active_purge_count(&Scope::Global), 1);
 
-        manager.purge_wildcard_at("/w/*", t(100));
-        manager.purge_wildcard_at("/w/*", t(200));
-        assert!(manager.should_invalidate("/w/a", t(150)));
-        assert_eq!(manager.active_purge_count(), 2);
+        manager.purge_wildcard_at(&everything(), "/w/*", t(100));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(200));
+        assert!(manager.should_invalidate(&stored_at("/w/a", t(150))));
+        assert_eq!(manager.active_purge_count(&Scope::Global), 2);
     }
 
     /// The purge of 60 seconds ago stood for 60 seconds, and only on a hit.
@@ -2040,20 +2385,20 @@ mod tests {
         let manager = CacheManager::new();
         let day = Duration::from_secs(24 * 60 * 60);
         let now = SystemTime::now();
-        manager.purge_at("/p", now - day);
-        manager.purge_wildcard_at("/w/*", now - day);
+        manager.purge_at(&everything(), "/p", now - day);
+        manager.purge_wildcard_at(&everything(), "/w/*", now - day);
 
-        assert!(manager.should_invalidate("/p", now - 2 * day));
-        assert!(manager.should_invalidate("/w/a", now - 2 * day));
-        assert!(!manager.should_invalidate("/p", now));
-        assert_eq!(manager.active_purge_count(), 2);
+        assert!(manager.should_invalidate(&stored_at("/p", now - 2 * day)));
+        assert!(manager.should_invalidate(&stored_at("/w/a", now - 2 * day)));
+        assert!(!manager.should_invalidate(&stored_at("/p", now)));
+        assert_eq!(manager.active_purge_count(&Scope::Global), 2);
     }
 
     #[test]
     fn nothing_is_invalidated_without_a_purge() {
         let manager = CacheManager::new();
-        assert!(!manager.should_invalidate("/p", CREATED_LONG_AGO));
-        assert_eq!(manager.active_purge_count(), 0);
+        assert!(!manager.should_invalidate(&stored_at("/p", CREATED_LONG_AGO)));
+        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
     }
 
     /// Records are dropped oldest first, and everything created before the
@@ -2062,108 +2407,452 @@ mod tests {
     fn dropping_exact_purges_for_the_limit_purges_what_was_created_before_them() {
         let manager = CacheManager::new();
         for i in 0..MAX_EXACT_PURGES as u64 {
-            manager.purge_at(&format!("/p/{i}"), t(1_000 + i));
+            manager.purge_at(&everything(), &format!("/p/{i}"), t(1_000 + i));
         }
-        assert_eq!(manager.active_purge_count(), MAX_EXACT_PURGES);
+        assert_eq!(manager.active_purge_count(&Scope::Global), MAX_EXACT_PURGES);
         // No record is dropped yet: an unrelated URL created before them all
         // is not purged.
-        assert!(!manager.should_invalidate("/other", t(1)));
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1))));
 
         // Purging a URL that is held again drops nothing.
-        manager.purge_at("/p/0", t(2_000_000));
-        assert_eq!(manager.active_purge_count(), MAX_EXACT_PURGES);
-        assert!(!manager.should_invalidate("/other", t(1)));
+        manager.purge_at(&everything(), "/p/0", t(2_000_000));
+        assert_eq!(manager.active_purge_count(&Scope::Global), MAX_EXACT_PURGES);
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1))));
 
         // Another URL drops the purge made longest ago, which is now /p/1, at
         // 1,001 seconds.
-        manager.purge_at("/p/new", t(2_000_001));
-        assert_eq!(manager.active_purge_count(), MAX_EXACT_PURGES);
-        assert!(manager.should_invalidate("/p/new", t(1)));
+        manager.purge_at(&everything(), "/p/new", t(2_000_001));
+        assert_eq!(manager.active_purge_count(&Scope::Global), MAX_EXACT_PURGES);
+        assert!(manager.should_invalidate(&stored_at("/p/new", t(1))));
         // The dropped purge still purges what it purged, as part of the floor.
-        assert!(manager.should_invalidate("/p/1", t(1_001)));
+        assert!(manager.should_invalidate(&stored_at("/p/1", t(1_001))));
         // So does every response created before the floor, whatever its URL.
-        assert!(manager.should_invalidate("/other", t(1_001)));
-        assert!(manager.should_invalidate("/other", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/other", t(1_001))));
+        assert!(manager.should_invalidate(&stored_at("/other", t(1))));
         // Not a response created after it: that one is newer than the purge it
         // could have been purged by.
-        assert!(!manager.should_invalidate("/other", t(1_002)));
-        assert!(!manager.should_invalidate("/p/1", t(1_002)));
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1_002))));
+        assert!(!manager.should_invalidate(&stored_at("/p/1", t(1_002))));
         // The records that are kept still apply.
-        assert!(manager.should_invalidate("/p/5", t(1_004)));
-        assert!(!manager.should_invalidate("/p/5", t(1_006)));
-        assert!(!manager.should_invalidate("/p/6", t(1_007)));
+        assert!(manager.should_invalidate(&stored_at("/p/5", t(1_004))));
+        assert!(!manager.should_invalidate(&stored_at("/p/5", t(1_006))));
+        assert!(!manager.should_invalidate(&stored_at("/p/6", t(1_007))));
     }
 
     #[test]
     fn the_floor_is_the_newest_purge_dropped() {
         let manager = CacheManager::new();
         for i in 0..MAX_EXACT_PURGES as u64 {
-            manager.purge_at(&format!("/p/{i}"), t(1_000 + i));
+            manager.purge_at(&everything(), &format!("/p/{i}"), t(1_000 + i));
         }
-        manager.purge_at("/new/1", t(100_000));
-        manager.purge_at("/new/2", t(100_001));
+        manager.purge_at(&everything(), "/new/1", t(100_000));
+        manager.purge_at(&everything(), "/new/2", t(100_001));
         // /p/0 and /p/1 are dropped; the floor is the time of /p/1.
-        assert!(manager.should_invalidate("/other", t(1_001)));
-        assert!(!manager.should_invalidate("/other", t(1_002)));
+        assert!(manager.should_invalidate(&stored_at("/other", t(1_001))));
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1_002))));
     }
 
     #[test]
     fn dropping_wildcard_purges_for_the_limit_purges_what_was_created_before_them() {
         let manager = CacheManager::new();
         for i in 0..MAX_WILDCARD_PURGES as u64 {
-            manager.purge_wildcard_at(&format!("/w{i}/*"), t(1_000 + i));
+            manager.purge_wildcard_at(&everything(), &format!("/w{i}/*"), t(1_000 + i));
         }
-        assert_eq!(manager.active_purge_count(), MAX_WILDCARD_PURGES);
-        assert!(!manager.should_invalidate("/other", t(1)));
+        assert_eq!(
+            manager.active_purge_count(&Scope::Global),
+            MAX_WILDCARD_PURGES
+        );
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1))));
 
-        manager.purge_wildcard_at("/new/*", t(60_000));
-        assert_eq!(manager.active_purge_count(), MAX_WILDCARD_PURGES);
-        assert!(manager.should_invalidate("/new/a", t(1)));
+        manager.purge_wildcard_at(&everything(), "/new/*", t(60_000));
+        assert_eq!(
+            manager.active_purge_count(&Scope::Global),
+            MAX_WILDCARD_PURGES
+        );
+        assert!(manager.should_invalidate(&stored_at("/new/a", t(1))));
         // /w0/* was dropped, at 1,000 seconds.
-        assert!(manager.should_invalidate("/w0/a", t(1_000)));
-        assert!(manager.should_invalidate("/other", t(1_000)));
-        assert!(!manager.should_invalidate("/w0/a", t(1_001)));
-        assert!(!manager.should_invalidate("/other", t(1_001)));
-        assert!(manager.should_invalidate("/w1/a", t(1_001)));
+        assert!(manager.should_invalidate(&stored_at("/w0/a", t(1_000))));
+        assert!(manager.should_invalidate(&stored_at("/other", t(1_000))));
+        assert!(!manager.should_invalidate(&stored_at("/w0/a", t(1_001))));
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1_001))));
+        assert!(manager.should_invalidate(&stored_at("/w1/a", t(1_001))));
+    }
+
+    fn namespace(id: &str) -> Scope {
+        Scope::Namespace(id.to_string())
+    }
+
+    fn service(namespace: &str, id: &str) -> Scope {
+        Scope::Service {
+            namespace: namespace.to_string(),
+            service: id.to_string(),
+        }
+    }
+
+    /// The response of [`stored_at`], stored for `host`.
+    fn for_host<'a>(host: &'a str, url: &'a str, created_at: SystemTime) -> StoredResponse<'a> {
+        StoredResponse {
+            host,
+            ..stored_at(url, created_at)
+        }
+    }
+
+    /// The response of [`stored_at`], stored for a route of `scope`.
+    fn in_scope<'a>(scope: &'a Scope, url: &'a str, created_at: SystemTime) -> StoredResponse<'a> {
+        StoredResponse {
+            namespace: scope.namespace(),
+            service: scope.service(),
+            ..stored_at(url, created_at)
+        }
+    }
+
+    /// A purge takes its time before it takes the lock, so one scope can
+    /// record an older purge after another scope recorded a newer one.
+    #[test]
+    fn an_older_purge_recorded_later_in_another_scope_hides_no_newer_one() {
+        let manager = CacheManager::new();
+        let (blog, shop) = (namespace("blog"), namespace("shop"));
+        manager.purge_at(&PurgeCoverage::all_hosts(blog.clone()), "/p", t(200));
+        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/p", t(100));
+
+        for (scope, purged_at) in [(&blog, 200), (&shop, 100)] {
+            assert!(manager.should_invalidate(&in_scope(scope, "/p", t(purged_at))));
+            assert!(!manager.should_invalidate(&in_scope(scope, "/p", t(purged_at + 1))));
+        }
+    }
+
+    #[test]
+    fn a_purge_for_a_host_leaves_the_entries_of_other_hosts() {
+        let manager = CacheManager::new();
+        let a = PurgeCoverage::host(Scope::Global, "a.example");
+        manager.purge_at(&a, "/p", t(100));
+        manager.purge_wildcard_at(&a, "/w/*", t(100));
+
+        for url in ["/p", "/w/1"] {
+            assert!(manager.should_invalidate(&for_host("a.example", url, t(1))));
+            for other in ["b.example", "www.a.example", "example", ""] {
+                assert!(
+                    !manager.should_invalidate(&for_host(other, url, t(1))),
+                    "{other}{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_purge_for_every_host_covers_each_of_them() {
+        let manager = CacheManager::new();
+        manager.purge_at(&everything(), "/p", t(100));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(100));
+
+        for host in ["a.example", "B.example:8080", "[::1]:80", ""] {
+            for url in ["/p", "/w/1"] {
+                assert!(
+                    manager.should_invalidate(&for_host(host, url, t(1))),
+                    "{host}{url}"
+                );
+            }
+        }
+    }
+
+    /// The host of a purge and the host of an entry are compared as the cache
+    /// key compares them.
+    #[test]
+    fn a_purge_normalizes_its_host_as_the_cache_key_does() {
+        let spellings = [
+            "example.com",
+            "Example.COM:80",
+            "example.com.",
+            "EXAMPLE.com",
+        ];
+        for purged in spellings {
+            let manager = CacheManager::new();
+            let coverage = PurgeCoverage::host(Scope::Global, purged);
+            assert_eq!(coverage.host_name(), Some("example.com"));
+            manager.purge_at(&coverage, "/p", t(100));
+            for stored in spellings {
+                assert!(
+                    manager.should_invalidate(&for_host(stored, "/p", t(1))),
+                    "{purged} {stored}"
+                );
+            }
+        }
+
+        let manager = CacheManager::new();
+        let ipv6 = PurgeCoverage::host(Scope::Global, "[2001:DB8::1]:8080");
+        manager.purge_at(&ipv6, "/p", t(100));
+        assert!(manager.should_invalidate(&for_host("[2001:db8::1]", "/p", t(1))));
+        assert!(!manager.should_invalidate(&for_host("[2001:db8::2]", "/p", t(1))));
+    }
+
+    /// A request without a host has an entry of its own, and a purge without
+    /// one covers that entry, not those of every host.
+    #[test]
+    fn a_purge_without_a_host_is_not_a_purge_for_every_host() {
+        let manager = CacheManager::new();
+        manager.purge_at(&PurgeCoverage::host(Scope::Global, ""), "/p", t(100));
+
+        assert!(manager.should_invalidate(&for_host("", "/p", t(1))));
+        assert!(!manager.should_invalidate(&for_host("example.com", "/p", t(1))));
+    }
+
+    #[test]
+    fn purges_of_one_url_for_different_hosts_are_kept_apart() {
+        let manager = CacheManager::new();
+        let a = PurgeCoverage::host(Scope::Global, "a.example");
+        let b = PurgeCoverage::host(Scope::Global, "b.example");
+        for (coverage, at) in [(&a, 100), (&b, 200), (&everything(), 50)] {
+            manager.purge_at(coverage, "/p", t(at));
+            manager.purge_wildcard_at(coverage, "/w/*", t(at));
+        }
+        assert_eq!(manager.active_purge_count(&Scope::Global), 6);
+
+        for url in ["/p", "/w/1"] {
+            assert!(!manager.should_invalidate(&for_host("a.example", url, t(150))));
+            assert!(manager.should_invalidate(&for_host("b.example", url, t(150))));
+            assert!(!manager.should_invalidate(&for_host("c.example", url, t(150))));
+            assert!(manager.should_invalidate(&for_host("c.example", url, t(50))));
+        }
+
+        // Again for a host: its record is replaced, the others stay.
+        manager.purge_at(&a, "/p", t(300));
+        manager.purge_wildcard_at(&a, "/w/*", t(300));
+        assert_eq!(manager.active_purge_count(&Scope::Global), 6);
+        for url in ["/p", "/w/1"] {
+            assert!(manager.should_invalidate(&for_host("a.example", url, t(250))));
+            assert!(!manager.should_invalidate(&for_host("b.example", url, t(250))));
+        }
+    }
+
+    #[test]
+    fn a_purge_for_a_host_over_the_limit_is_not_recorded() {
+        let manager = CacheManager::new();
+        let longest = "a".repeat(MAX_PURGE_HOST_BYTES);
+        let longer = "a".repeat(MAX_PURGE_HOST_BYTES + 1);
+
+        let coverage = PurgeCoverage::host(Scope::Global, &longer);
+        assert_eq!(manager.purge(&coverage, "/p"), 0);
+        assert_eq!(manager.purge_wildcard(&coverage, "/p/*"), 0);
+        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
+
+        // The port is not part of the host that is recorded.
+        let coverage = PurgeCoverage::host(Scope::Global, &format!("{longest}:8080"));
+        assert_eq!(manager.purge(&coverage, "/p"), 1);
+        assert_eq!(manager.purge_wildcard(&coverage, "/p/*"), 1);
+    }
+
+    /// Each purge covers the entries of its own scope and of the scopes
+    /// inside it.
+    #[test]
+    fn a_purge_covers_the_scope_it_is_made_in_and_the_scopes_inside_it() {
+        let scopes = [
+            Scope::Global,
+            namespace("shop"),
+            service("shop", "api"),
+            service("shop", "web"),
+            namespace("blog"),
+            service("blog", "api"),
+        ];
+        for purged in &scopes {
+            let manager = CacheManager::new();
+            let coverage = PurgeCoverage::all_hosts(purged.clone());
+            manager.purge_at(&coverage, "/p", t(100));
+            manager.purge_wildcard_at(&coverage, "/w/**", t(100));
+            for stored in &scopes {
+                let covered = stored.chain().contains(purged);
+                for url in ["/p", "/w/1"] {
+                    assert_eq!(
+                        manager.should_invalidate(&in_scope(stored, url, t(1))),
+                        covered,
+                        "a purge in {purged}, an entry in {stored}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_purge_in_a_namespace_is_limited_to_its_host_too() {
+        let manager = CacheManager::new();
+        let shop = namespace("shop");
+        manager.purge_at(
+            &PurgeCoverage::host(shop.clone(), "a.example"),
+            "/p",
+            t(100),
+        );
+
+        let entry = |scope, host| StoredResponse {
+            host,
+            ..in_scope(scope, "/p", t(1))
+        };
+        assert!(manager.should_invalidate(&entry(&shop, "a.example")));
+        assert!(!manager.should_invalidate(&entry(&shop, "b.example")));
+        assert!(!manager.should_invalidate(&entry(&Scope::Global, "a.example")));
+    }
+
+    /// Purges past the limit of one scope refetch what that scope covers, and
+    /// leave the other entries and the records of every other scope.
+    #[test]
+    fn purges_past_the_limit_stay_in_their_scope() {
+        let shop = namespace("shop");
+        let api = service("shop", "api");
+        let blog = namespace("blog");
+        for flooded in [&shop, &api] {
+            for wildcard in [false, true] {
+                let manager = CacheManager::new();
+                let kept = PurgeCoverage::all_hosts(blog.clone());
+                manager.purge_at(&kept, "/kept", t(10));
+
+                let coverage = PurgeCoverage::all_hosts(flooded.clone());
+                let limit = if wildcard {
+                    MAX_WILDCARD_PURGES
+                } else {
+                    MAX_EXACT_PURGES
+                };
+                for i in 0..=limit as u64 {
+                    if wildcard {
+                        manager.purge_wildcard_at(&coverage, &format!("/{i}/*"), t(1_000 + i));
+                    } else {
+                        manager.purge_at(&coverage, &format!("/{i}"), t(1_000 + i));
+                    }
+                }
+                assert_eq!(manager.active_purge_count(flooded), limit);
+                assert_eq!(manager.active_purge_count(&blog), 1);
+
+                assert_eq!(
+                    manager.invalidation_reason(&in_scope(&api, "/other", t(1_000))),
+                    Some(InvalidationReason::DroppedPurges)
+                );
+                assert_eq!(
+                    manager.should_invalidate(&in_scope(&shop, "/other", t(1_000))),
+                    flooded == &shop
+                );
+                for untouched in [&Scope::Global, &blog, &service("shop", "web")] {
+                    if untouched.chain().contains(flooded) {
+                        continue;
+                    }
+                    assert!(
+                        !manager.should_invalidate(&in_scope(untouched, "/other", t(1_000))),
+                        "{flooded} past the limit, an entry in {untouched}"
+                    );
+                }
+                assert!(manager.should_invalidate(&in_scope(&blog, "/kept", t(1))));
+            }
+        }
+    }
+
+    /// The limit counts the purges of a scope, whatever their hosts, and the
+    /// hosts of dropped purges are not kept.
+    #[test]
+    fn the_limit_on_exact_purges_counts_the_purges_of_every_host() {
+        let manager = CacheManager::new();
+        for i in 0..MAX_EXACT_PURGES as u64 {
+            let coverage = PurgeCoverage::host(Scope::Global, &format!("h{i}.example"));
+            manager.purge_at(&coverage, "/p", t(1_000 + i));
+        }
+        assert_eq!(manager.active_purge_count(&Scope::Global), MAX_EXACT_PURGES);
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1))));
+
+        manager.purge_at(&everything(), "/new", t(100_000));
+        manager.purge_at(&everything(), "/newer", t(100_001));
+        assert_eq!(manager.active_purge_count(&Scope::Global), MAX_EXACT_PURGES);
+        assert!(manager.should_invalidate(&stored_at("/other", t(1_001))));
+        assert!(!manager.should_invalidate(&stored_at("/other", t(1_002))));
+
+        let purges = manager.purges.read();
+        let records = &purges.global;
+        assert_eq!(records.exact.len(), 2);
+        assert_eq!(records.exact_by_host.len(), MAX_EXACT_PURGES - 2);
+        assert!(!records.exact_by_host.contains_key("h1.example"));
+        assert!(records.exact_by_host.contains_key("h2.example"));
+    }
+
+    /// A reload that takes out a namespace keeps the time of its last purge
+    /// and nothing else: if the namespace comes back, so do the entries that
+    /// are still stored for its routes.
+    #[test]
+    fn the_purges_of_a_scope_a_reload_takes_out_become_the_time_of_the_last_one() {
+        let manager = CacheManager::new();
+        let shop = namespace("shop");
+        let api = service("shop", "api");
+        let blog = namespace("blog");
+        for (scope, at) in [
+            (&Scope::Global, 10),
+            (&shop, 100),
+            (&api, 200),
+            (&blog, 300),
+        ] {
+            let coverage = PurgeCoverage::host(scope.clone(), "a.example");
+            manager.purge_at(&coverage, "/p", t(at - 5));
+            manager.purge_wildcard_at(&coverage, "/w/*", t(at));
+        }
+
+        // The service goes, its namespace stays.
+        let listed = HashSet::from([shop.clone(), blog.clone()]);
+        assert_eq!(manager.collapse_unlisted_purges(&listed), 2);
+        assert_eq!(manager.active_purge_count(&api), 0);
+        assert!(manager.should_invalidate(&in_scope(&api, "/other", t(200))));
+        assert!(!manager.should_invalidate(&in_scope(&api, "/other", t(201))));
+        for kept in [&Scope::Global, &shop, &blog] {
+            assert_eq!(manager.active_purge_count(kept), 2, "{kept}");
+            assert!(!manager.should_invalidate(&in_scope(kept, "/other", t(1))));
+        }
+
+        // The namespace goes too. What is left of the service stays.
+        assert_eq!(
+            manager.collapse_unlisted_purges(&HashSet::from([blog.clone()])),
+            2
+        );
+        assert!(manager.should_invalidate(&in_scope(&shop, "/other", t(100))));
+        assert!(!manager.should_invalidate(&in_scope(&shop, "/other", t(101))));
+        assert!(manager.should_invalidate(&in_scope(&api, "/other", t(200))));
+        assert_eq!(manager.active_purge_count(&blog), 2);
+
+        // Nothing is left to replace, and a purge made there later is recorded.
+        assert_eq!(manager.collapse_unlisted_purges(&HashSet::from([blog])), 0);
+        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/p", t(400));
+        assert_eq!(manager.active_purge_count(&shop), 1);
+        assert!(manager.should_invalidate(&in_scope(&shop, "/p", t(400))));
+        assert!(!manager.should_invalidate(&in_scope(&shop, "/other", t(400))));
     }
 
     #[test]
     fn the_reason_tells_a_matching_purge_from_the_dropped_ones() {
         let manager = CacheManager::new();
-        assert_eq!(manager.invalidation_reason("/p", t(1)), None);
+        assert_eq!(manager.invalidation_reason(&stored_at("/p", t(1))), None);
 
-        manager.purge_at("/p", t(100));
-        manager.purge_wildcard_at("/w/*", t(100));
+        manager.purge_at(&everything(), "/p", t(100));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(100));
         assert_eq!(
-            manager.invalidation_reason("/p", t(1)),
+            manager.invalidation_reason(&stored_at("/p", t(1))),
             Some(InvalidationReason::Exact)
         );
         assert_eq!(
-            manager.invalidation_reason("/w/a", t(1)),
+            manager.invalidation_reason(&stored_at("/w/a", t(1))),
             Some(InvalidationReason::Wildcard)
         );
-        assert_eq!(manager.invalidation_reason("/p", t(101)), None);
+        assert_eq!(manager.invalidation_reason(&stored_at("/p", t(101))), None);
         assert_eq!(InvalidationReason::Exact.as_str(), "exact");
         assert_eq!(InvalidationReason::Wildcard.as_str(), "wildcard");
         assert_eq!(InvalidationReason::DroppedPurges.as_str(), "dropped_purges");
 
         for i in 0..MAX_EXACT_PURGES as u64 {
-            manager.purge_at(&format!("/q/{i}"), t(1_000 + i));
+            manager.purge_at(&everything(), &format!("/q/{i}"), t(1_000 + i));
         }
         // The first purge made is dropped (/p at 100): its floor is reported
         // for any URL, even one that no purge names.
         assert_eq!(
-            manager.invalidation_reason("/other", t(1)),
+            manager.invalidation_reason(&stored_at("/other", t(1))),
             Some(InvalidationReason::DroppedPurges)
         );
         assert_eq!(
-            manager.invalidation_reason("/p", t(1)),
+            manager.invalidation_reason(&stored_at("/p", t(1))),
             Some(InvalidationReason::DroppedPurges)
         );
         // Created after the floor, a purge that is still kept is reported as
         // itself.
         assert_eq!(
-            manager.invalidation_reason("/q/5", t(1_004)),
+            manager.invalidation_reason(&stored_at("/q/5", t(1_004))),
             Some(InvalidationReason::Exact)
         );
     }
@@ -2175,13 +2864,13 @@ mod tests {
         let over_limit = format!("{at_limit}a");
         assert_eq!(at_limit.len(), MAX_PURGE_URL_BYTES);
 
-        assert_eq!(manager.purge_at(&over_limit, t(100)), 0);
-        assert_eq!(manager.active_purge_count(), 0);
-        assert!(!manager.should_invalidate(&over_limit, t(1)));
+        assert_eq!(manager.purge_at(&everything(), &over_limit, t(100)), 0);
+        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
+        assert!(!manager.should_invalidate(&stored_at(&over_limit, t(1))));
         assert_eq!(counted(&manager, Counter::Recorded, "exact"), 0);
 
-        assert_eq!(manager.purge_at(&at_limit, t(100)), 1);
-        assert!(manager.should_invalidate(&at_limit, t(1)));
+        assert_eq!(manager.purge_at(&everything(), &at_limit, t(100)), 1);
+        assert!(manager.should_invalidate(&stored_at(&at_limit, t(1))));
     }
 
     #[test]
@@ -2190,15 +2879,18 @@ mod tests {
         let at_limit = "a".repeat(MAX_PURGE_URL_BYTES);
 
         assert_eq!(
-            manager.purge_wildcard_at(&format!("{at_limit}a"), t(100)),
+            manager.purge_wildcard_at(&everything(), &format!("{at_limit}a"), t(100)),
             0
         );
-        assert_eq!(manager.active_purge_count(), 0);
+        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
         assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 0);
 
         // The longest glob that is not refused for its length compiles.
-        assert_eq!(manager.purge_wildcard_at(&at_limit, t(100)), 1);
-        assert!(manager.should_invalidate(&at_limit, t(1)));
+        assert_eq!(
+            manager.purge_wildcard_at(&everything(), &at_limit, t(100)),
+            1
+        );
+        assert!(manager.should_invalidate(&stored_at(&at_limit, t(1))));
     }
 
     #[test]
@@ -2208,14 +2900,21 @@ mod tests {
         // About 1 KiB of program for each `?`, with the length well within
         // the limit on its own.
         let too_big = "?".repeat(MAX_PURGE_URL_BYTES / 4);
-        assert_eq!(manager.purge_wildcard_at(&too_big, t(100)), 0);
-        assert_eq!(manager.active_purge_count(), 0);
+        assert_eq!(
+            manager.purge_wildcard_at(&everything(), &too_big, t(100)),
+            0
+        );
+        assert_eq!(manager.active_purge_count(&Scope::Global), 0);
 
         // Globs of the kind purges use are far below it.
         for glob in ["/api/v1/users/*/posts/**", "/a/**/b/**/c/**?x=*", "/p?"] {
-            assert_eq!(manager.purge_wildcard_at(glob, t(100)), 1, "{glob}");
+            assert_eq!(
+                manager.purge_wildcard_at(&everything(), glob, t(100)),
+                1,
+                "{glob}"
+            );
         }
-        assert!(manager.should_invalidate("/api/v1/users/7/posts/1/2", t(1)));
+        assert!(manager.should_invalidate(&stored_at("/api/v1/users/7/posts/1/2", t(1))));
         assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 3);
     }
 
@@ -2239,10 +2938,10 @@ mod tests {
     #[test]
     fn recorded_purges_are_counted_by_kind() {
         let manager = CacheManager::with_private_purge_counters();
-        manager.purge_at("/p", t(100));
-        manager.purge_at("/p", t(101));
-        manager.purge_at("/q?x=1", t(102));
-        manager.purge_wildcard_at("/w/*", t(103));
+        manager.purge_at(&everything(), "/p", t(100));
+        manager.purge_at(&everything(), "/p", t(101));
+        manager.purge_at(&everything(), "/q?x=1", t(102));
+        manager.purge_wildcard_at(&everything(), "/w/*", t(103));
 
         assert_eq!(counted(&manager, Counter::Recorded, "exact"), 3);
         assert_eq!(counted(&manager, Counter::Recorded, "wildcard"), 1);
@@ -2254,10 +2953,10 @@ mod tests {
     fn purges_dropped_at_the_limit_are_counted_by_kind() {
         let manager = CacheManager::with_private_purge_counters();
         for i in 0..MAX_EXACT_PURGES as u64 + 2 {
-            manager.purge_at(&format!("/p/{i}"), t(1_000 + i));
+            manager.purge_at(&everything(), &format!("/p/{i}"), t(1_000 + i));
         }
         for i in 0..MAX_WILDCARD_PURGES as u64 + 1 {
-            manager.purge_wildcard_at(&format!("/w{i}/*"), t(1_000 + i));
+            manager.purge_wildcard_at(&everything(), &format!("/w{i}/*"), t(1_000 + i));
         }
 
         // Every drop is counted, though the warning is logged once a minute.
@@ -2281,8 +2980,8 @@ mod tests {
         assert_eq!(counted(&manager, Counter::Invalidated, "wildcard"), 1);
         assert_eq!(counted(&manager, Counter::Invalidated, "dropped_purges"), 1);
         // Asking why does not count.
-        manager.purge_at("/p", t(100));
-        assert!(manager.should_invalidate("/p", t(1)));
+        manager.purge_at(&everything(), "/p", t(100));
+        assert!(manager.should_invalidate(&stored_at("/p", t(1))));
         assert_eq!(counted(&manager, Counter::Invalidated, "exact"), 2);
     }
 
@@ -2359,9 +3058,9 @@ mod tests {
         let initial_evictions = manager.stats().evictions();
 
         // Each purge should record an eviction
-        manager.purge("/path1");
-        manager.purge("/path2");
-        manager.purge_wildcard("/pattern/*");
+        manager.purge(&everything(), "/path1");
+        manager.purge(&everything(), "/path2");
+        manager.purge_wildcard(&everything(), "/pattern/*");
 
         assert_eq!(manager.stats().evictions(), initial_evictions + 3);
 

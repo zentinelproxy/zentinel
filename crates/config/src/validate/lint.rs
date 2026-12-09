@@ -290,6 +290,7 @@ mod tests {
             policies: RoutePolicies::default(),
             filters: vec![],
             builtin_handler: None,
+            purge_scope: None,
             waf_enabled: false,
             retry_policy: None,
             static_files: None,
