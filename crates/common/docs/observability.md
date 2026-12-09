@@ -496,7 +496,7 @@ refusals are `zentinel_blocked_requests_total{reason="rate_limited"}` and
 | `zentinel_cache_not_stored_total` | Counter | route, reason | Responses the response cache did not store: under the shared-cache rules, or for being longer than the route's `max-size-bytes`. `reason` is `authorization`, `set_cookie`, `vary_any`, `vary_invalid` or `too_large` |
 | `zentinel_cache_purges_recorded_total` | Counter | kind | Cache purges recorded. `kind` is `exact` or `wildcard` |
 | `zentinel_cache_purges_dropped_total` | Counter | kind | Cache purges dropped because the limit on purges kept was reached (10,000 exact and 256 wildcard for the top level, for each namespace and for each service). After a drop, every entry that scope covers and that was created before the newest dropped purge is fetched again; the log has the scope. `kind` is `exact` or `wildcard` |
-| `zentinel_cache_hits_invalidated_total` | Counter | reason | Cache hits treated as misses because of a purge. `reason` is `exact`, `wildcard`, or `dropped_purges` for an entry older than a purge that was dropped at the limit, or than the last purge of a namespace or service that a reload took out |
+| `zentinel_cache_hits_invalidated_total` | Counter | reason | Cache hits treated as misses because of a purge. `reason` is `exact`, `wildcard`, `dropped_purges` for an entry older than a purge that was dropped at the limit, `scope_added` for an entry older than the reload that added the namespace or service of its route, or `scope_removed` for an entry of a namespace or service that a reload took out, requested on a route of the configuration before, and older than a purge or than a reload that added a namespace or service |
 
 ## Structured Logging
 

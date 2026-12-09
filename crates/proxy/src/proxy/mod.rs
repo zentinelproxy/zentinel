@@ -66,6 +66,9 @@ use listener_addr::ListenerMatchers;
 use zentinel_common::TraceIdFormat;
 use zentinel_config::Config;
 
+/// The most namespaces and services a log line names; the rest are counted.
+const LOGGED_SCOPES: usize = 20;
+
 /// Main proxy service implementing Pingora's ProxyHttp trait
 ///
 /// Every field is a shared handle, so a clone serves from the same state:
@@ -869,9 +872,10 @@ impl ZentinelProxy {
                     // health check or upstream it changed, is never served without
                     // them, and a route of the previous configuration keeps what it
                     // uses until the swap. That holds for the route components, the
-                    // rate limiters, the route cache settings, the inference token
-                    // limits, the health checks, the upstream pools, the geo
-                    // filters and the agents. The exceptions are routes the new
+                    // rate limiters, the route cache settings, the namespaces and
+                    // services of the cache purges, the inference token limits, the
+                    // health checks, the upstream pools, the geo filters and the
+                    // agents. The exceptions are routes the new
                     // configuration still lists that no longer have something of a
                     // kind: one whose `api-schema` was taken out, or that a handler
                     // now serves instead of static files, loses that component
@@ -906,6 +910,20 @@ impl ZentinelProxy {
                     // Responses already in the cache stay as they are.
                     let new_cache_configs = Self::route_cache_configs(&new_config);
                     cache_manager.add_listed(&new_cache_configs);
+                    // A namespace or service the reload adds starts with every
+                    // response stored before now counting as purged: one stored
+                    // when an earlier configuration had it is not served, since
+                    // the purges made then were not kept.
+                    let purge_scopes = Self::purge_scopes(&new_config);
+                    let purge_scopes_added = cache_manager.add_listed_purge_scopes(&purge_scopes);
+                    if !purge_scopes_added.is_empty() {
+                        info!(
+                            added = purge_scopes_added.len(),
+                            scopes = %Self::scope_list(&purge_scopes_added),
+                            "Namespaces and services added: the responses cached for their \
+                             routes before this reload are fetched again"
+                        );
+                    }
 
                     // The `rate-limit`, `budget` and `cost-attribution` of each
                     // inference route were registered once at startup, so a change
@@ -1008,15 +1026,15 @@ impl ZentinelProxy {
                     // Only now, with the routes that used them gone, drop the cache
                     // settings of the routes the new configuration dropped.
                     let cache_removed = cache_manager.remove_unlisted(&new_cache_configs);
-                    // The purges made in a namespace or service it dropped are
-                    // reduced to the time of the last one.
-                    let purges_collapsed =
-                        cache_manager.collapse_unlisted_purges(&Self::purge_scopes(&new_config));
+                    // And the purges made in the namespaces and services it
+                    // dropped.
+                    let purges_removed = cache_manager.remove_unlisted_purge_scopes(&purge_scopes);
                     info!(
                         registered = new_cache_configs.len(),
                         enabled = new_cache_configs.values().filter(|c| c.enabled).count(),
                         removed = cache_removed,
-                        purges_collapsed = purges_collapsed,
+                        purge_scopes_added = purge_scopes_added.len(),
+                        purges_removed = purges_removed,
                         "Route cache settings reloaded"
                     );
 
@@ -1432,6 +1450,20 @@ impl ZentinelProxy {
             .collect()
     }
 
+    /// `scopes` sorted and joined for a log line, at most
+    /// [`LOGGED_SCOPES`] of them.
+    fn scope_list(scopes: &[Scope]) -> String {
+        let mut names: Vec<String> = scopes.iter().map(ToString::to_string).collect();
+        names.sort();
+        let more = names.len().saturating_sub(LOGGED_SCOPES);
+        names.truncate(LOGGED_SCOPES);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        list
+    }
+
     /// The namespaces and services of `config`: the scopes, next to the top
     /// level, a cache purge can be made in.
     fn purge_scopes(config: &Config) -> HashSet<Scope> {
@@ -1467,6 +1499,9 @@ impl ZentinelProxy {
             }
             manager.register_route(&route.id, cache_config);
         }
+        // The first configuration given: it adds no scope, so the responses a
+        // `disk` or `hybrid` cache kept over a restart are served as before.
+        manager.add_listed_purge_scopes(&Self::purge_scopes(config));
 
         if enabled_count > 0 {
             info!(enabled_routes = enabled_count, "HTTP caching initialized");
@@ -3842,6 +3877,109 @@ mod reload_rollback_tests {
         );
     }
 
+    /// A configuration with one route and the namespaces `namespaces`,
+    /// without routes of their own.
+    fn kdl_namespaces(namespaces: &[&str]) -> String {
+        let namespaces: String = namespaces
+            .iter()
+            .map(|id| format!("namespace \"{id}\" {{}}\n"))
+            .collect();
+        format!(
+            r#"
+            schema-version "1.0"
+            system {{ worker-threads 0 }}
+            listeners {{
+                listener "http" {{ address "127.0.0.1:19291" protocol "http" }}
+            }}
+            routes {{
+                route "a" {{
+                    matches {{ path-prefix "/a" }}
+                    builtin-handler "status"
+                }}
+            }}
+            {namespaces}
+            "#
+        )
+    }
+
+    /// The namespaces a reload adds start anew before the routes swap, so no
+    /// new route serves a response stored when an earlier configuration had
+    /// them. The ones it takes out keep their purges until the swap, as the
+    /// previous routes still serve them, and are dropped after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // As above: the read lock holds the handler at the swap, and the parked
+    // handler blocks a worker thread.
+    #[allow(clippy::await_holding_lock)]
+    async fn purge_scopes_are_added_before_the_routes_swap_and_removed_after() {
+        use crate::cache::{InvalidationReason, PurgeCoverage, StoredResponse};
+        let h = Harness::start_with(true, &kdl_namespaces(&["kept", "gone"])).await;
+        let namespace = |id: &str| Scope::Namespace(id.to_string());
+        // Stored long ago for a route of the namespace `id`.
+        let reason = |id: &str| {
+            h.cache.invalidation_reason(&StoredResponse {
+                namespace: Some(id),
+                service: None,
+                host: "example.com",
+                url: "/p",
+                created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            })
+        };
+        assert_eq!(
+            h.cache
+                .purge(&PurgeCoverage::all_hosts(namespace("gone")), "/p"),
+            1
+        );
+        assert_eq!(reason("gone"), Some(InvalidationReason::Exact));
+        assert_eq!(reason("kept"), None);
+
+        let at_the_swap = h.hold_the_swap();
+        h.write(&kdl_namespaces(&["kept", "added"]));
+        h.manager
+            .reload(ReloadTrigger::Manual)
+            .await
+            .expect("the reload applies");
+        assert!(
+            h.parked_at_the_swap().await,
+            "the reload handler never reached the route swap"
+        );
+        assert_eq!(
+            reason("added"),
+            Some(InvalidationReason::ScopeAdded),
+            "namespace `added` did not start anew before the route matcher was swapped"
+        );
+        assert_eq!(
+            reason("gone"),
+            Some(InvalidationReason::Exact),
+            "the purges of namespace `gone` were dropped before the route matcher was \
+             swapped, while the previous routes still serve it"
+        );
+        assert_eq!(reason("kept"), None);
+
+        drop(at_the_swap);
+        assert!(
+            within_5s(async || reason("gone") == Some(InvalidationReason::ScopeRemoved)).await,
+            "namespace `gone` was not taken out after the swap"
+        );
+        assert_eq!(h.cache.active_purge_count(&namespace("gone")), 0);
+        assert_eq!(reason("kept"), None);
+
+        // A rollback puts back the previous configuration: `gone` starts anew,
+        // and `added` is taken out.
+        h.manager
+            .rollback("test".to_string())
+            .await
+            .expect("rollback");
+        assert!(
+            within_5s(async || {
+                reason("gone") == Some(InvalidationReason::ScopeAdded)
+                    && reason("added") == Some(InvalidationReason::ScopeRemoved)
+            })
+            .await,
+            "after the rollback the namespaces are not the previous configuration's"
+        );
+        assert_eq!(reason("kept"), None);
+    }
+
     /// Routes `(id, settings)` on the path prefix `/<id>`, each with an
     /// `inference` block that holds `settings` (`rate-limit`, `budget`,
     /// `cost-attribution`), sent to an upstream.
@@ -4317,7 +4455,9 @@ mod cache_default_ttl_log_tests {
 #[cfg(test)]
 mod purge_scope_tests {
     use super::ZentinelProxy;
+    use crate::cache::StoredResponse;
     use std::collections::HashSet;
+    use std::time::{Duration, SystemTime};
     use zentinel_common::ids::Scope;
 
     /// The warning about a purge route that covers nothing goes by
@@ -4376,9 +4516,10 @@ mod purge_scope_tests {
         }
     }
 
-    /// A reload collapses the purges of the scopes this does not list, so it
-    /// has to list every namespace and service of the configuration as it is
-    /// after lowering, with or without routes.
+    /// A reload takes out the purges of the scopes this does not list and
+    /// starts the ones it adds anew, so it has to list every namespace and
+    /// service of the configuration as it is after lowering, with or without
+    /// routes.
     #[test]
     fn the_purge_scopes_of_a_lowered_configuration_are_its_namespaces_and_services() {
         let config = zentinel_config::Config::from_kdl(
@@ -4413,8 +4554,9 @@ mod purge_scope_tests {
         .expect("the configuration is valid")
         .lower_scopes();
 
+        let scopes = ZentinelProxy::purge_scopes(&config);
         assert_eq!(
-            ZentinelProxy::purge_scopes(&config),
+            scopes,
             HashSet::from([
                 Scope::Namespace("shop".to_string()),
                 Scope::Service {
@@ -4424,5 +4566,89 @@ mod purge_scope_tests {
                 Scope::Namespace("empty".to_string()),
             ])
         );
+        // A route whose scope were missing would have its responses taken for
+        // those of a namespace or service that a reload took out.
+        for route in &config.routes {
+            let scope = config.route_scope(&route.id);
+            assert!(
+                scope.is_global() || scopes.contains(&scope),
+                "route {} in {scope}",
+                route.id
+            );
+        }
+        assert!(config
+            .routes
+            .iter()
+            .any(|route| !config.route_scope(&route.id).is_global()));
+    }
+
+    /// At most [`LOGGED_SCOPES`] scopes are named in a log line.
+    #[test]
+    fn a_long_list_of_scopes_is_cut_in_the_log() {
+        let scopes: Vec<Scope> = (0..25)
+            .map(|i| Scope::Namespace(format!("ns{i:02}")))
+            .collect();
+        let list = ZentinelProxy::scope_list(&scopes);
+        assert!(
+            list.starts_with("namespace:ns00, namespace:ns01, "),
+            "{list}"
+        );
+        assert!(list.ends_with("namespace:ns19 and 5 more"), "{list}");
+        assert_eq!(
+            ZentinelProxy::scope_list(&scopes[..2]),
+            "namespace:ns00, namespace:ns01"
+        );
+    }
+
+    /// The configuration a proxy starts with adds no namespace or service: a
+    /// `disk` or `hybrid` cache keeps its responses over a restart, and they
+    /// are served as before. A reload adds the ones the configuration before
+    /// it did not have.
+    #[test]
+    fn the_configuration_a_proxy_starts_with_adds_no_purge_scope() {
+        let config = |namespaces: &str| {
+            zentinel_config::Config::from_kdl(&format!(
+                r#"
+                system {{ worker-threads 1 }}
+                listeners {{ listener "http" {{ address "127.0.0.1:8080"; protocol "http"; }} }}
+                {namespaces}
+                "#
+            ))
+            .expect("the configuration is valid")
+            .lower_scopes()
+        };
+        let with_shop = config(r#"namespace "shop" { service "api" {} }"#);
+        let without_shop = config("");
+        // Stored by an earlier process, long before this one started.
+        let stored = |service: Option<&'static str>| StoredResponse {
+            namespace: Some("shop"),
+            service,
+            host: "example.com",
+            url: "/p",
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        };
+
+        let scopes = ZentinelProxy::purge_scopes;
+
+        let manager = ZentinelProxy::initialize_cache_manager(&with_shop);
+        for service in [None, Some("api")] {
+            assert_eq!(manager.invalidation_reason(&stored(service)), None);
+        }
+        assert!(manager
+            .add_listed_purge_scopes(&scopes(&with_shop))
+            .is_empty());
+
+        // Started without the namespace, the first reload that has it adds it.
+        let manager = ZentinelProxy::initialize_cache_manager(&without_shop);
+        assert_eq!(
+            manager.add_listed_purge_scopes(&scopes(&with_shop)).len(),
+            2
+        );
+        for service in [None, Some("api")] {
+            assert_eq!(
+                manager.invalidation_reason(&stored(service)),
+                Some(crate::cache::InvalidationReason::ScopeAdded)
+            );
+        }
     }
 }

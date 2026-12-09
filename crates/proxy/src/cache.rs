@@ -27,6 +27,7 @@ use pingora_cache::MemCache;
 use prometheus::{IntCounterVec, Opts};
 use regex::Regex;
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -543,13 +544,28 @@ pub enum InvalidationReason {
     /// created.
     Wildcard,
     /// The response was created before a purge that was dropped for the
-    /// limit (see [`MAX_EXACT_PURGES`]), or before the last purge of a scope
-    /// that a reload took out; its URL is not necessarily purged.
+    /// limit (see [`MAX_EXACT_PURGES`]); its URL is not necessarily purged.
     DroppedPurges,
+    /// The response was created before a reload added the namespace or
+    /// service of its route. It was stored when an earlier configuration had
+    /// that scope, and the purges made then are not kept (see
+    /// [`CacheManager::add_listed_purge_scopes`]).
+    ScopeAdded,
+    /// The response's route is in a namespace or service that is no longer
+    /// in the configuration, whose purges are not kept, and a purge in any
+    /// scope, or a reload that added a namespace or service, came after the
+    /// response was created (see [`CacheManager::remove_unlisted_purge_scopes`]).
+    ScopeRemoved,
 }
 
 impl InvalidationReason {
-    const ALL: [Self; 3] = [Self::Exact, Self::Wildcard, Self::DroppedPurges];
+    const ALL: [Self; 5] = [
+        Self::Exact,
+        Self::Wildcard,
+        Self::DroppedPurges,
+        Self::ScopeAdded,
+        Self::ScopeRemoved,
+    ];
 
     /// The name logged for this reason.
     pub fn as_str(self) -> &'static str {
@@ -557,6 +573,8 @@ impl InvalidationReason {
             Self::Exact => "exact",
             Self::Wildcard => "wildcard",
             Self::DroppedPurges => "dropped_purges",
+            Self::ScopeAdded => "scope_added",
+            Self::ScopeRemoved => "scope_removed",
         }
     }
 }
@@ -662,17 +680,31 @@ struct PurgeRecords {
     /// for every host, replaces its record.
     wildcard: Vec<WildcardPurge>,
     /// The latest time any purge was recorded at, kept when a record is
-    /// dropped. A response created after it matches no purge, so it is
-    /// decided without looking at a record.
+    /// dropped, or the time a reload added the scope if that is later. A
+    /// response created after it matches no purge, so it is decided without
+    /// looking at a record.
     latest: Option<SystemTime>,
     /// The latest time of a purge that was dropped for the limit. A response
     /// created at or before it counts as purged, whatever its host and URL.
     floor: Option<SystemTime>,
+    /// When a reload added the scope. A response created at or before it
+    /// counts as purged, whatever its host and URL.
+    added_at: Option<SystemTime>,
     /// The purges dropped for the limit, to log them.
     drop_log: DropLog,
 }
 
 impl PurgeRecords {
+    /// The records of a scope that a reload added at `added_at`: no purge,
+    /// and every response created before then counts as purged.
+    fn added(added_at: SystemTime) -> Self {
+        Self {
+            latest: Some(added_at),
+            added_at: Some(added_at),
+            ..Self::default()
+        }
+    }
+
     fn note(&mut self, recorded_at: SystemTime) {
         self.latest = Some(self.latest.map_or(recorded_at, |t| t.max(recorded_at)));
     }
@@ -792,6 +824,10 @@ impl PurgeRecords {
         url: &str,
         created_at: SystemTime,
     ) -> Option<InvalidationReason> {
+        if self.added_at.is_some_and(|added_at| created_at <= added_at) {
+            trace!(url = %url, "Cache entry is older than the reload that added its scope");
+            return Some(InvalidationReason::ScopeAdded);
+        }
         if self.floor.is_some_and(|floor| created_at <= floor) {
             trace!(url = %url, "Cache entry is older than the purges that were dropped");
             return Some(InvalidationReason::DroppedPurges);
@@ -825,21 +861,6 @@ impl PurgeRecords {
         }
         None
     }
-
-    /// Replace every record by the time of the latest one: what any of them
-    /// covers stays covered, along with the rest of the scope. Returns the
-    /// records that were replaced, or `None` if there were none.
-    fn collapse(&mut self) -> Option<Self> {
-        if self.len() == 0 {
-            return None;
-        }
-        let collapsed = Self {
-            latest: self.latest,
-            floor: self.latest,
-            ..Self::default()
-        };
-        Some(std::mem::replace(self, collapsed))
-    }
 }
 
 /// The key `map` holds for `key`, or a new one, so that a string that is
@@ -861,16 +882,46 @@ struct NamespacePurges {
 /// Each scope has records, limits and a floor of its own, so a purge, and
 /// purges past the limit, only affect the responses its scope covers. The
 /// memory the records can take is therefore limited for each scope, and the
-/// configuration limits how many scopes there are. A namespace or service
-/// that a reload takes out keeps its name and two times (see
-/// [`PurgeRecords::collapse`]).
+/// configuration limits how many scopes there are: the records of the
+/// namespaces and services a reload takes out are dropped, and the ones a
+/// reload adds start with every earlier response counting as purged (see
+/// [`CacheManager::add_listed_purge_scopes`] and
+/// [`CacheManager::remove_unlisted_purge_scopes`]).
 #[derive(Debug, Default)]
 struct ScopedPurges {
     global: PurgeRecords,
     namespaces: HashMap<String, NamespacePurges>,
-    /// The latest time any purge was recorded at, in any scope. A response
-    /// created after it is decided without looking up the scopes of its route.
+    /// The latest time any purge was recorded at, or a scope was added at, in
+    /// any scope. A response created after it is decided without looking up
+    /// the scopes of its route.
     latest: Option<SystemTime>,
+    /// The namespaces and services whose routes can be selected, `None`
+    /// before the first configuration is given: every one is then taken as
+    /// listed.
+    listed: Option<ListedScopes>,
+}
+
+/// Namespaces, each with its services.
+type ListedScopes = HashMap<String, HashSet<String>>;
+
+/// The namespaces and services of `scopes`, the top level left out.
+fn listed_scopes(scopes: &HashSet<Scope>) -> ListedScopes {
+    let mut listed = ListedScopes::new();
+    for scope in scopes {
+        match scope {
+            Scope::Global => {}
+            Scope::Namespace(namespace) => {
+                listed.entry(namespace.clone()).or_default();
+            }
+            Scope::Service { namespace, service } => {
+                listed
+                    .entry(namespace.clone())
+                    .or_default()
+                    .insert(service.clone());
+            }
+        }
+    }
+    listed
 }
 
 impl ScopedPurges {
@@ -915,6 +966,13 @@ impl ScopedPurges {
         {
             return None;
         }
+        if !self.is_listed(response) {
+            trace!(
+                url = %response.url,
+                "Cache entry belongs to a namespace or service that is no longer configured"
+            );
+            return Some(InvalidationReason::ScopeRemoved);
+        }
         let namespace = response.namespace.and_then(|id| self.namespaces.get(id));
         let service = namespace
             .zip(response.service)
@@ -936,26 +994,77 @@ impl ScopedPurges {
         })
     }
 
-    /// Collapse the records of every namespace and service that is not in
-    /// `listed` (see [`PurgeRecords::collapse`]). Returns the records that
-    /// were replaced.
-    fn collapse_unlisted(&mut self, listed: &HashSet<Scope>) -> Vec<PurgeRecords> {
-        let mut replaced = Vec::new();
-        for (id, ns) in &mut self.namespaces {
-            if !listed.contains(&Scope::Namespace(id.clone())) {
-                replaced.extend(ns.namespace.collapse());
-            }
-            for (service, records) in &mut ns.services {
-                let scope = Scope::Service {
-                    namespace: id.clone(),
-                    service: service.clone(),
-                };
-                if !listed.contains(&scope) {
-                    replaced.extend(records.collapse());
+    /// Whether the namespace and service of `response`'s route are listed.
+    fn is_listed(&self, response: &StoredResponse<'_>) -> bool {
+        let (Some(listed), Some(namespace)) = (&self.listed, response.namespace) else {
+            return true;
+        };
+        listed.get(namespace).is_some_and(|services| {
+            response
+                .service
+                .is_none_or(|service| services.contains(service))
+        })
+    }
+
+    /// Start anew, as added at `added_at`, the records of every namespace and
+    /// service in `new` that is not listed, and list them along with the
+    /// ones that are. The first configuration adds nothing and is listed as
+    /// it is. Returns the scopes added and the records they replaced.
+    fn add_listed(
+        &mut self,
+        new: ListedScopes,
+        added_at: SystemTime,
+    ) -> (Vec<Scope>, Vec<PurgeRecords>) {
+        let Some(listed) = &mut self.listed else {
+            self.listed = Some(new);
+            return (Vec::new(), Vec::new());
+        };
+        let mut added = Vec::new();
+        for (namespace, services) in new {
+            let known = match listed.entry(namespace.clone()) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(unknown) => {
+                    added.push(Scope::Namespace(namespace.clone()));
+                    unknown.insert(HashSet::new())
+                }
+            };
+            for service in services {
+                if known.insert(service.clone()) {
+                    added.push(Scope::Service {
+                        namespace: namespace.clone(),
+                        service,
+                    });
                 }
             }
         }
-        replaced
+        let replaced = added
+            .iter()
+            .map(|scope| std::mem::replace(self.records_mut(scope), PurgeRecords::added(added_at)))
+            .collect();
+        if !added.is_empty() {
+            self.latest = self.latest.max(Some(added_at));
+        }
+        (added, replaced)
+    }
+
+    /// List the namespaces and services of `new` only, and take out the
+    /// records of every one it does not have. Returns the scopes that were
+    /// listed before and the records taken out.
+    fn remove_unlisted(&mut self, new: ListedScopes) -> (Option<ListedScopes>, Vec<PurgeRecords>) {
+        let mut removed = Vec::new();
+        self.namespaces.retain(|id, ns| {
+            let Some(services) = new.get(id) else {
+                removed.push(std::mem::take(&mut ns.namespace));
+                removed.extend(ns.services.drain().map(|(_, records)| records));
+                return false;
+            };
+            let gone = ns
+                .services
+                .extract_if(|service, _| !services.contains(service));
+            removed.extend(gone.map(|(_, records)| records));
+            true
+        });
+        (self.listed.replace(new), removed)
     }
 }
 
@@ -1432,19 +1541,59 @@ impl CacheManager {
         self.purges.read().invalidation_reason(response)
     }
 
-    /// Collapse the purge records of every namespace and service that is not
-    /// in `listed`, the ones of the new configuration. Returns how many
-    /// records were replaced.
+    /// Take the namespaces and services of a new configuration, `listed`, and
+    /// start each one that the configuration before did not have as added
+    /// now: every response created for its routes until now counts as purged,
+    /// whatever its host and URL. Returns the scopes added.
     ///
-    /// Only the time of the last purge is kept for such a scope, and every
-    /// response created before it counts as purged: the stored responses
-    /// outlive a reload, so a purge must still apply if a later configuration
-    /// has the namespace again.
-    pub fn collapse_unlisted_purges(&self, listed: &HashSet<Scope>) -> usize {
+    /// The stored responses outlive a reload, so a namespace or service that
+    /// a later configuration has again can find responses stored for its
+    /// routes before, and the purges made then are not kept (see
+    /// [`Self::remove_unlisted_purge_scopes`]). Call this before the routes
+    /// of `listed` go live, so that none of them serves such a response. The
+    /// scopes of the configuration before stay listed, with their purges,
+    /// until [`Self::remove_unlisted_purge_scopes`].
+    ///
+    /// The first configuration given, the one the proxy starts with, adds
+    /// nothing: a `disk` or `hybrid` cache keeps its responses over a restart,
+    /// and they are served as before.
+    pub fn add_listed_purge_scopes(&self, listed: &HashSet<Scope>) -> Vec<Scope> {
+        self.add_listed_purge_scopes_at(listed, SystemTime::now())
+    }
+
+    fn add_listed_purge_scopes_at(
+        &self,
+        listed: &HashSet<Scope>,
+        added_at: SystemTime,
+    ) -> Vec<Scope> {
+        let listed = listed_scopes(listed);
+        // Freed after the lock is released, as below.
+        let (added, _replaced) = self.purges.write().add_listed(listed, added_at);
+        added
+    }
+
+    /// List the namespaces and services of the new configuration, `listed`,
+    /// and no others, and drop the purge records of every one it does not
+    /// have. Returns how many records were dropped.
+    ///
+    /// Call this once the routes of the configuration before are no longer
+    /// selected. A request that was matched to one of them before the reload
+    /// can still reach the cache after it, for example once an agent answers.
+    /// From now on, a response of a namespace or service that is not listed
+    /// counts as purged when a purge in any scope, or a reload that added a
+    /// namespace or service, came after it was created, and is served
+    /// otherwise: no purge covers a response created after every purge. A
+    /// purge that a route of the configuration before records after this
+    /// call is kept until the next reload. A namespace or service that a
+    /// later configuration
+    /// has again starts as added (see [`Self::add_listed_purge_scopes`]), so
+    /// nothing has to be kept for it.
+    pub fn remove_unlisted_purge_scopes(&self, listed: &HashSet<Scope>) -> usize {
+        let listed = listed_scopes(listed);
         // Freed after the lock is released: cache hits wait for it, and there
         // can be 10,000 records for each scope.
-        let replaced = self.purges.write().collapse_unlisted(listed);
-        replaced.iter().map(PurgeRecords::len).sum()
+        let (_listed_before, removed) = self.purges.write().remove_unlisted(listed);
+        removed.iter().map(PurgeRecords::len).sum()
     }
 
     /// Count a cache hit that `cache_hit_filter` treated as a miss because of
@@ -2753,15 +2902,24 @@ mod tests {
         assert!(records.exact_by_host.contains_key("h2.example"));
     }
 
-    /// A reload that takes out a namespace keeps the time of its last purge
-    /// and nothing else: if the namespace comes back, so do the entries that
-    /// are still stored for its routes.
+    /// The scopes of a configuration, as `ZentinelProxy::purge_scopes` lists
+    /// them.
+    fn scopes<const N: usize>(listed: [&Scope; N]) -> HashSet<Scope> {
+        listed.into_iter().cloned().collect()
+    }
+
+    /// A reload keeps the purges of the scopes it takes out until the routes
+    /// of the configuration before are no longer selected, then drops them.
+    /// A response of such a scope that a request matched to an old route
+    /// still looks up counts as purged if any purge is newer than it.
     #[test]
-    fn the_purges_of_a_scope_a_reload_takes_out_become_the_time_of_the_last_one() {
+    fn the_purges_of_a_scope_a_reload_takes_out_are_dropped() {
         let manager = CacheManager::new();
         let shop = namespace("shop");
         let api = service("shop", "api");
         let blog = namespace("blog");
+        let all = scopes([&shop, &api, &blog]);
+        assert!(manager.add_listed_purge_scopes_at(&all, t(1)).is_empty());
         for (scope, at) in [
             (&Scope::Global, 10),
             (&shop, 100),
@@ -2773,33 +2931,117 @@ mod tests {
             manager.purge_wildcard_at(&coverage, "/w/*", t(at));
         }
 
-        // The service goes, its namespace stays.
-        let listed = HashSet::from([shop.clone(), blog.clone()]);
-        assert_eq!(manager.collapse_unlisted_purges(&listed), 2);
-        assert_eq!(manager.active_purge_count(&api), 0);
-        assert!(manager.should_invalidate(&in_scope(&api, "/other", t(200))));
-        assert!(!manager.should_invalidate(&in_scope(&api, "/other", t(201))));
+        // The service goes, its namespace stays. Until the routes swap, it is
+        // still listed and keeps its purges.
+        let without_api = scopes([&shop, &blog]);
+        assert!(manager
+            .add_listed_purge_scopes_at(&without_api, t(400))
+            .is_empty());
+        assert_eq!(manager.active_purge_count(&api), 2);
+        assert_eq!(
+            manager.invalidation_reason(&in_scope(&api, "/other", t(250))),
+            None
+        );
+        assert_eq!(manager.remove_unlisted_purge_scopes(&without_api), 2);
+        assert!(manager.purges.read().records(&api).is_none());
+        assert_eq!(
+            manager.invalidation_reason(&in_scope(&api, "/other", t(250))),
+            Some(InvalidationReason::ScopeRemoved)
+        );
+        assert!(!manager.should_invalidate(&in_scope(&api, "/other", t(301))));
         for kept in [&Scope::Global, &shop, &blog] {
             assert_eq!(manager.active_purge_count(kept), 2, "{kept}");
             assert!(!manager.should_invalidate(&in_scope(kept, "/other", t(1))));
         }
 
-        // The namespace goes too. What is left of the service stays.
+        // A purge made on a route of the service as it goes is recorded, and
+        // dropped with the namespace.
+        manager.purge_at(&PurgeCoverage::all_hosts(api.clone()), "/late", t(450));
+        assert_eq!(manager.active_purge_count(&api), 1);
+        let only_blog = scopes([&blog]);
+        assert!(manager
+            .add_listed_purge_scopes_at(&only_blog, t(500))
+            .is_empty());
+        assert_eq!(manager.remove_unlisted_purge_scopes(&only_blog), 3);
+        assert!(!manager.purges.read().namespaces.contains_key("shop"));
         assert_eq!(
-            manager.collapse_unlisted_purges(&HashSet::from([blog.clone()])),
-            2
+            manager.invalidation_reason(&in_scope(&shop, "/other", t(1))),
+            Some(InvalidationReason::ScopeRemoved)
         );
-        assert!(manager.should_invalidate(&in_scope(&shop, "/other", t(100))));
-        assert!(!manager.should_invalidate(&in_scope(&shop, "/other", t(101))));
-        assert!(manager.should_invalidate(&in_scope(&api, "/other", t(200))));
-        assert_eq!(manager.active_purge_count(&blog), 2);
+        for kept in [&Scope::Global, &blog] {
+            assert_eq!(manager.active_purge_count(kept), 2, "{kept}");
+        }
+    }
 
-        // Nothing is left to replace, and a purge made there later is recorded.
-        assert_eq!(manager.collapse_unlisted_purges(&HashSet::from([blog])), 0);
-        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/p", t(400));
-        assert_eq!(manager.active_purge_count(&shop), 1);
-        assert!(manager.should_invalidate(&in_scope(&shop, "/p", t(400))));
-        assert!(!manager.should_invalidate(&in_scope(&shop, "/other", t(400))));
+    /// A namespace or service that a reload adds counts every response
+    /// created before the reload as purged: one stored when an earlier
+    /// configuration had it may have been purged then. The first
+    /// configuration adds nothing.
+    #[test]
+    fn a_scope_a_reload_adds_starts_with_every_earlier_response_purged() {
+        let manager = CacheManager::new();
+        let shop = namespace("shop");
+        let api = service("shop", "api");
+        let web = service("shop", "web");
+        let blog = namespace("blog");
+        let added = |listed: &HashSet<Scope>, at: u64| -> HashSet<Scope> {
+            manager
+                .add_listed_purge_scopes_at(listed, t(at))
+                .into_iter()
+                .collect()
+        };
+        assert!(added(&scopes([&blog]), 10).is_empty());
+        assert!(!manager.should_invalidate(&in_scope(&blog, "/p", t(1))));
+
+        let all = scopes([&shop, &api, &blog]);
+        assert_eq!(added(&all, 100), scopes([&shop, &api]));
+        manager.remove_unlisted_purge_scopes(&all);
+        for scope in [&shop, &api] {
+            assert_eq!(
+                manager.invalidation_reason(&in_scope(scope, "/p", t(100))),
+                Some(InvalidationReason::ScopeAdded),
+                "{scope}"
+            );
+            assert!(!manager.should_invalidate(&in_scope(scope, "/p", t(101))));
+        }
+        for kept in [&Scope::Global, &blog] {
+            assert!(!manager.should_invalidate(&in_scope(kept, "/p", t(1))));
+        }
+
+        // The same configuration again adds nothing.
+        assert!(added(&all, 200).is_empty());
+        assert!(!manager.should_invalidate(&in_scope(&shop, "/p", t(150))));
+
+        // A purge made after the reload counts for itself.
+        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/p", t(300));
+        assert_eq!(
+            manager.invalidation_reason(&in_scope(&shop, "/p", t(250))),
+            Some(InvalidationReason::Exact)
+        );
+        assert!(!manager.should_invalidate(&in_scope(&shop, "/other", t(250))));
+
+        // A service added on its own, in a namespace that stays.
+        let with_web = scopes([&shop, &api, &web, &blog]);
+        assert_eq!(added(&with_web, 350), scopes([&web]));
+        assert_eq!(
+            manager.invalidation_reason(&in_scope(&web, "/other", t(340))),
+            Some(InvalidationReason::ScopeAdded)
+        );
+        assert!(!manager.should_invalidate(&in_scope(&api, "/other", t(340))));
+
+        // Taken out and put back, the namespace starts again from the reload
+        // that adds it, and nothing it held is kept.
+        let only_blog = scopes([&blog]);
+        assert!(added(&only_blog, 400).is_empty());
+        assert_eq!(manager.remove_unlisted_purge_scopes(&only_blog), 1);
+        manager.purge_at(&PurgeCoverage::all_hosts(shop.clone()), "/late", t(450));
+        assert_eq!(added(&all, 500), scopes([&shop, &api]));
+        assert_eq!(manager.active_purge_count(&shop), 0);
+        assert_eq!(
+            manager.invalidation_reason(&in_scope(&shop, "/other", t(460))),
+            Some(InvalidationReason::ScopeAdded)
+        );
+        assert!(!manager.should_invalidate(&in_scope(&shop, "/late", t(501))));
     }
 
     #[test]
@@ -2821,6 +3063,8 @@ mod tests {
         assert_eq!(InvalidationReason::Exact.as_str(), "exact");
         assert_eq!(InvalidationReason::Wildcard.as_str(), "wildcard");
         assert_eq!(InvalidationReason::DroppedPurges.as_str(), "dropped_purges");
+        assert_eq!(InvalidationReason::ScopeAdded.as_str(), "scope_added");
+        assert_eq!(InvalidationReason::ScopeRemoved.as_str(), "scope_removed");
 
         for i in 0..MAX_EXACT_PURGES as u64 {
             manager.purge_at(&everything(), &format!("/q/{i}"), t(1_000 + i));
@@ -3007,7 +3251,13 @@ mod tests {
         );
         assert_eq!(
             labels("zentinel_cache_hits_invalidated_total", "reason"),
-            ["dropped_purges", "exact", "wildcard"]
+            [
+                "dropped_purges",
+                "exact",
+                "scope_added",
+                "scope_removed",
+                "wildcard"
+            ]
         );
     }
 

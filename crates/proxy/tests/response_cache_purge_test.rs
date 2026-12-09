@@ -747,7 +747,7 @@ fn a_purge_in_a_namespace_applies_to_the_host_of_its_request() {
 /// back. It has no listener of its own: its routes are served on the top-level
 /// one, and a purge still covers the namespace only.
 #[test]
-fn the_purges_of_a_namespace_outlive_reloads() {
+fn the_purges_of_a_namespace_outlive_reloads_that_keep_it() {
     let backend = Backend::start(false);
     let dir = tempfile::tempdir().unwrap();
     let upstream_port = backend.port;
@@ -810,21 +810,76 @@ observability {{ metrics {{ enabled #false }} }}
     let before = backend.count();
     assert_eq!(
         request(port, "GET", "shop.example", "/kept", ""),
-        (200, kept)
+        (200, kept.clone())
     );
     assert_eq!(backend.count(), before, "an entry that was not purged");
+    // Stored after every purge of the namespace.
+    let fresh = until_cached(port, &backend, "GET", "shop.example", "/fresh");
 
-    // Taken out, its purges become the time of the last one. The entry of
-    // `/p` is still stored when the namespace is back, and is not served.
+    // Taken out, its purges are dropped. Put back, the namespace starts with
+    // nothing served from before: the entry of `/p` is still stored and is
+    // not served, and neither are the ones of `/kept` and `/fresh`, which no
+    // purge covers.
     reload("/_3", false);
     assert_eq!(request(port, "GET", "shop.example", "/p", "").0, 404);
     reload("/_4", true);
     purge("/r", 1);
-    let before = backend.count();
-    let (status, body) = request(port, "GET", "shop.example", "/p", "");
-    assert_eq!(status, 200);
-    assert_ne!(body, purged, "the purged response was served");
-    assert_eq!(backend.count(), before + 1);
+    for (target, old) in [("/p", &purged), ("/kept", &kept), ("/fresh", &fresh)] {
+        let before = backend.count();
+        let (status, body) = request(port, "GET", "shop.example", target, "");
+        assert_eq!(status, 200);
+        assert_ne!(body, *old, "{target}: a response stored before was served");
+        assert_eq!(backend.count(), before + 1, "{target}");
+    }
+}
+
+/// The configuration a proxy starts with adds no namespace: after a restart,
+/// the entries a `disk` cache kept for the routes of a namespace are served
+/// from the cache, as the ones of the top level are.
+#[test]
+fn a_restart_serves_what_a_disk_cache_kept_for_a_namespace() {
+    let backend = Backend::start(false);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("cache");
+    std::fs::create_dir_all(&disk).unwrap();
+    let upstream_port = backend.port;
+    let top = site(r#"host "top.example""#);
+    let shop = site(r#"host "shop.example""#);
+    let config = |ports: &[u16]| {
+        format!(
+            r#"
+system {{ worker-threads 2 }}
+cache {{
+    enabled #true
+    backend "disk"
+    disk-path "{disk}"
+}}
+listeners {{ listener "http" {{ address "127.0.0.1:{port}"; protocol "http"; }} }}
+upstreams {{ upstream "backend" {{ target "127.0.0.1:{upstream_port}" }} }}
+{top}
+namespace "shop" {{ {shop} }}
+observability {{ metrics {{ enabled #false }} }}
+"#,
+            disk = disk.display(),
+            port = ports[0]
+        )
+    };
+    let hosts = ["top.example", "shop.example"];
+
+    let (proxy, ports) = start_proxy(dir.path(), 1, config);
+    let stored = hosts.map(|host| until_cached(ports[0], &backend, "GET", host, "/p"));
+    drop(proxy);
+
+    let (_proxy, ports) = start_proxy(dir.path(), 1, config);
+    for (host, body) in hosts.into_iter().zip(stored) {
+        let before = backend.count();
+        assert_eq!(request(ports[0], "GET", host, "/p", ""), (200, body));
+        assert_eq!(
+            backend.count(),
+            before,
+            "{host}: not served from the disk cache"
+        );
+    }
 }
 
 /// A reload makes the new configuration current, builds its upstream pools and
