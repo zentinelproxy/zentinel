@@ -4205,6 +4205,17 @@ mod cache_default_ttl_log_tests {
         }
     }
 
+    /// A dispatcher that does nothing and is never dropped. While only one
+    /// dispatcher exists, `tracing` decides whether a call site is wanted by
+    /// asking the default subscriber of the thread that reaches it first, so a
+    /// test on another thread can mark a line as never wanted and the buffer
+    /// of [`log_of`] misses it. With this one, `tracing` asks every
+    /// dispatcher.
+    static SECOND_DISPATCHER: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+
     /// The log lines written while the cache manager is initialized for a
     /// route with caching on and the given `default-ttl-secs`.
     fn startup_log(default_ttl_secs: &str) -> String {
@@ -4239,6 +4250,7 @@ mod cache_default_ttl_log_tests {
             "#
         );
         let config = Config::from_kdl(&kdl).expect("config parses");
+        std::sync::LazyLock::force(&SECOND_DISPATCHER);
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())
