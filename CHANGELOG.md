@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_11](#261211---2026-12-09) | 0.6.78 | 2026-12-09 | **Cache purges are scoped by namespace and host**: a purge covers only the namespace (or service) of its route and the host of its request; `purge-scope "all"` and `X-Purge-All-Hosts: true` widen it; per-scope purge limits. See the upgrade notes |
 | [26.12_10](#261210---2026-12-08) | 0.6.77 | 2026-12-08 | **Eleven metrics that were registered but never recorded are recorded** (agent timeouts and latency, body sizes, TLS handshakes, open connections, process memory and CPU), the connection pool metrics removed; the response cache remembers responses it refused for their size |
 | [26.12_9](#26129---2026-12-08) | 0.6.76 | 2026-12-08 | **Gateway API: HTTPS listeners serve the Gateways' certificates** (by SNI) and headless Services work as backends; the conformance suite passes; a reload applies a listener's new certificates; `serde_json` and `wasmtime` updated for RUSTSEC advisories |
 | [26.12_8](#26128---2026-12-07) | 0.6.75 | 2026-12-07 | Bundle pins **ZentinelSec 0.9.0** (zentinel-modsec 0.17.0): ModSecurity's unicode map loaded by default, `SecRuleUpdateActionById` takes effect, `@rx` matches per line (**read the upgrade notes**: an unloadable `SecUnicodeMapFile` now fails the load) |
@@ -116,6 +117,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_11] - 2026-12-09
+
+**Crate version:** 0.6.78
 
 ### Upgrade notes
 - **A cache purge route in a namespace now covers only that namespace** (#958),
