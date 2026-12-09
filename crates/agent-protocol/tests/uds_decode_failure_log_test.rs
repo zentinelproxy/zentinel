@@ -8,10 +8,15 @@
 //! This is its own test binary because it reads the log through a subscriber
 //! set for the thread. Another test that logs through the same call at the
 //! same moment on another thread can leave that subscriber without the event,
-//! and in the library's own tests, which run side by side, it does.
+//! and in the library's own tests, which run side by side, it does. While only
+//! one dispatcher exists, `tracing` decides whether a call site is wanted by
+//! asking the default subscriber of the thread that reaches it first, and a
+//! thread with none marks it as never wanted; [`SECOND_DISPATCHER`] keeps
+//! another dispatcher alive so that `tracing` asks every one, which also
+//! covers the two tests here.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio::io::{BufReader, BufWriter};
@@ -27,6 +32,11 @@ use zentinel_agent_protocol::v2::AgentCapabilities;
 use zentinel_agent_protocol::{
     AgentProtocolError, EventType, RequestHeadersEvent, RequestMetadata,
 };
+
+/// A dispatcher that does nothing and is never dropped, so that a capture is
+/// never the only dispatcher (see the module docs).
+static SECOND_DISPATCHER: LazyLock<tracing::Dispatch> =
+    LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
 
 /// The fields of every event logged on the current thread.
 struct LogCapture(Arc<Mutex<Vec<String>>>);
@@ -130,6 +140,7 @@ fn logged_lines(logged: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 #[tokio::test]
 async fn the_failure_is_logged_with_the_correlation_id_and_not_the_payload() {
     let logged = Arc::new(Mutex::new(Vec::new()));
+    LazyLock::force(&SECOND_DISPATCHER);
     let _capture = tracing::subscriber::set_default(LogCapture(Arc::clone(&logged)));
     let (_dir, server_task, mut reader, mut writer) = connect_to_agent().await;
 
@@ -176,6 +187,7 @@ async fn the_failure_is_logged_with_the_correlation_id_and_not_the_payload() {
 #[tokio::test]
 async fn an_undecodable_request_complete_is_logged_once_and_the_connection_is_kept() {
     let logged = Arc::new(Mutex::new(Vec::new()));
+    LazyLock::force(&SECOND_DISPATCHER);
     let _capture = tracing::subscriber::set_default(LogCapture(Arc::clone(&logged)));
     let (_dir, server_task, mut reader, mut writer) = connect_to_agent().await;
 
