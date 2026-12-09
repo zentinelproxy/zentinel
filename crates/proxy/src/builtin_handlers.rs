@@ -16,8 +16,7 @@ use tracing::{debug, info, trace, warn};
 use zentinel_config::{BuiltinHandler, Config};
 
 use crate::cache::{
-    CacheManager, HttpCacheStats, PurgeCoverage, MAX_GLOB_REGEX_BYTES, MAX_PURGE_HOST_BYTES,
-    MAX_PURGE_URL_BYTES,
+    CacheManager, HttpCacheStats, PurgeCoverage, MAX_PURGE_HOST_BYTES, MAX_PURGE_URL_BYTES,
 };
 
 /// Application state for builtin handlers
@@ -555,7 +554,7 @@ fn cache_purge_handler(
     request_id: &str,
 ) -> Response<Full<Bytes>> {
     let (status, body) = match (&purge_request, cache_manager) {
-        // Nothing is recorded or compiled for a URL or glob this long, and
+        // Nothing is recorded or parsed for a URL or glob this long, and
         // only its length is logged.
         (Some(request), _) if request.pattern.len() > MAX_PURGE_URL_BYTES => {
             warn!(
@@ -619,21 +618,19 @@ fn cache_purge_handler(
             };
 
             if registered == 0 {
-                // Only a glob can be refused here: the URL and the host are not
-                // too long.
+                // Not reached: the cache manager refuses a purge only for the
+                // lengths checked above, and logs why.
                 warn!(
                     pattern_bytes = request.pattern.len(),
-                    limit = MAX_GLOB_REGEX_BYTES,
+                    wildcard = request.wildcard,
                     request_id = %request_id,
-                    "Cache purge refused: the glob cannot be compiled within the limit"
+                    "Cache purge not recorded"
                 );
                 (
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     error_body(
-                        StatusCode::BAD_REQUEST,
-                        &format!(
-                            "The glob compiles to more than {MAX_GLOB_REGEX_BYTES} bytes. Use fewer wildcards."
-                        ),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "The cache manager did not record the purge.",
                         request_id,
                     ),
                 )
@@ -941,16 +938,16 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_purge_glob_that_compiles_too_large_is_refused_with_400() {
+    fn a_cache_purge_glob_of_many_wildcards_is_recorded() {
         let cache_manager = Arc::new(CacheManager::new());
         let request = CachePurgeRequest {
             coverage: everything(),
-            pattern: "?".repeat(MAX_PURGE_URL_BYTES / 4),
+            pattern: "?".repeat(MAX_PURGE_URL_BYTES),
             wildcard: true,
         };
         let response = cache_purge_handler(Some(request), Some(&cache_manager), "test-request-id");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(cache_manager.active_purge_count(&Scope::Global), 0);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(cache_manager.active_purge_count(&Scope::Global), 1);
     }
 
     #[test]

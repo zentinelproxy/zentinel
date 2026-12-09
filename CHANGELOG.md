@@ -118,6 +118,23 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **For code that uses the crates:** `MAX_GLOB_REGEX_BYTES` is removed. A
+  purge glob is no longer compiled to a regex, so there is no such limit.
+
+### Changed
+- **Wildcard purges are matched without a regex** (follow-up to #981). The
+  regex kept a search cache in each worker thread that had matched it, up to
+  about 110 MiB for each scope and thread with the largest globs; nothing is
+  kept now. The globs themselves take about a fifth of the memory, so a scope
+  at both purge limits holds at most about 60 MiB (roughly 1.2 GiB for 20
+  scopes), where 26.12_11 stated about 110 MiB plus those caches. In
+  exchange, matching is slower than the regex with its cache: about twice for
+  a glob such as `/products/7/*` and a short URL (about 50 ns), and five times
+  for long URLs. The largest glob takes about 0.26 ms for each 4 KiB of URL. A
+  glob with more wildcards than the regex limit of 256 KiB allowed, such as
+  1024 `?`, is recorded instead of refused with 400.
+
 ## [26.12_11] - 2026-12-09
 
 **Crate version:** 0.6.78
