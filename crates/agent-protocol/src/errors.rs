@@ -15,7 +15,7 @@ pub enum AgentProtocolError {
     #[error("Protocol version mismatch: expected {expected}, got {actual}")]
     VersionMismatch { expected: u32, actual: u32 },
 
-    #[error("Message too large: {size} bytes (max: {max}")]
+    #[error("Message too large: {size} bytes (max: {max})")]
     MessageTooLarge { size: usize, max: usize },
 
     #[error("Invalid message format: {0}")]

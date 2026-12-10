@@ -531,6 +531,26 @@ impl PooledConnection {
         self.in_flight.load(Ordering::Relaxed)
     }
 
+    /// Count a failed call against this connection. Returns the number of
+    /// calls that have failed in a row on it, this one included, or 0 if this
+    /// call did not extend the run.
+    ///
+    /// A call refused for the size of its message (`MessageTooLarge`) is not
+    /// a failure of the connection: the message never reached the agent, and
+    /// the connection is as good as it was. It is not counted in `error_count`,
+    /// the numerator of `error_rate` (the key health-based selection sorts on),
+    /// neither adds to the run of failures nor ends it, and returns 0, so the
+    /// caller does not act on a run it did not extend. It still counts as a
+    /// request in `request_count`, so it does not raise the error rate. The
+    /// pool's `total_errors`, which only reports, counts it.
+    fn record_error(&self, error: &AgentProtocolError) -> u64 {
+        if matches!(error, AgentProtocolError::MessageTooLarge { .. }) {
+            return 0;
+        }
+        self.error_count.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn error_rate(&self) -> f64 {
         let requests = self.request_count.load(Ordering::Relaxed);
         let errors = self.error_count.load(Ordering::Relaxed);
@@ -1116,8 +1136,7 @@ impl AgentPool {
                 self.protocol_metrics.inc_responses();
             }
             Err(e) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
 
                 match e {
@@ -1582,8 +1601,7 @@ impl AgentPool {
                 self.protocol_metrics.inc_responses();
             }
             Err(e) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
 
                 // Record error type
@@ -1666,9 +1684,8 @@ impl AgentPool {
             Ok(_) => {
                 conn.consecutive_errors.store(0, Ordering::Relaxed);
             }
-            Err(_) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(e) => {
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
                 if consecutive >= 3 {
                     conn.healthy_cached.store(false, Ordering::Release);
@@ -1717,9 +1734,8 @@ impl AgentPool {
             Ok(_) => {
                 conn.consecutive_errors.store(0, Ordering::Relaxed);
             }
-            Err(_) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(e) => {
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
                 if consecutive >= 3 {
                     conn.healthy_cached.store(false, Ordering::Release);
@@ -1778,9 +1794,8 @@ impl AgentPool {
             Ok(_) => {
                 conn.consecutive_errors.store(0, Ordering::Relaxed);
             }
-            Err(_) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(e) => {
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
                 if consecutive >= 3 {
                     conn.healthy_cached.store(false, Ordering::Release);
@@ -1826,9 +1841,8 @@ impl AgentPool {
             Ok(_) => {
                 conn.consecutive_errors.store(0, Ordering::Relaxed);
             }
-            Err(_) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(e) => {
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
                 if consecutive >= 3 {
                     conn.healthy_cached.store(false, Ordering::Release);
@@ -1886,9 +1900,8 @@ impl AgentPool {
             Ok(_) => {
                 conn.consecutive_errors.store(0, Ordering::Relaxed);
             }
-            Err(_) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(e) => {
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
                 if consecutive >= 3 {
                     conn.healthy_cached.store(false, Ordering::Release);
@@ -1954,8 +1967,7 @@ impl AgentPool {
                 self.protocol_metrics.inc_responses();
             }
             Err(e) => {
-                conn.error_count.fetch_add(1, Ordering::Relaxed);
-                let consecutive = conn.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                let consecutive = conn.record_error(e);
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
 
                 match e {
@@ -3120,7 +3132,7 @@ mod tests {
         use crate::{RequestHeadersEvent, RequestMetadata};
         use std::collections::HashMap;
 
-        fn request_headers(correlation_id: &str) -> RequestHeadersEvent {
+        pub(super) fn request_headers(correlation_id: &str) -> RequestHeadersEvent {
             RequestHeadersEvent {
                 metadata: RequestMetadata {
                     correlation_id: correlation_id.to_string(),
@@ -3161,7 +3173,7 @@ mod tests {
             pool
         }
 
-        async fn the_connection(pool: &AgentPool) -> Arc<PooledConnection> {
+        pub(super) async fn the_connection(pool: &AgentPool) -> Arc<PooledConnection> {
             let entry = pool.agents.get("control-agent").unwrap().clone();
             let connections = entry.connections.read().await;
             assert_eq!(connections.len(), 1, "one connection, not replaced");
@@ -3262,6 +3274,166 @@ mod tests {
                 .await
                 .expect("a recovered agent is called again");
             assert!(Arc::ptr_eq(&connection, &the_connection(&pool).await));
+        }
+    }
+
+    /// A call refused for the size of its message never reached the agent and
+    /// says nothing about the connection, so the pool does not count it among
+    /// the failures that take a connection out of use (three in a row), nor
+    /// in the connection's own error count.
+    mod oversized_messages {
+        use super::agent_reported_state::{request_headers, the_connection};
+        use super::*;
+        use crate::v2::uds::test_agent::ControlAgent;
+        use crate::v2::uds::MAX_UDS_MESSAGE_SIZE;
+        use crate::ResponseHeadersEvent;
+        use std::collections::HashMap;
+
+        /// More refused calls than the three failures that take a connection
+        /// out of use.
+        const REFUSED_CALLS: usize = 4;
+
+        async fn pool_with_agent(
+            agent: &ControlAgent,
+            request_timeout: Duration,
+        ) -> Arc<AgentPool> {
+            let pool = Arc::new(AgentPool::with_config(AgentPoolConfig {
+                connections_per_agent: 1,
+                request_timeout,
+                health_check_interval: Duration::from_secs(3600),
+                ..Default::default()
+            }));
+            pool.add_agent("control-agent", format!("unix:{}", agent.socket_path))
+                .await
+                .unwrap();
+            pool
+        }
+
+        fn large_request_headers(correlation_id: &str) -> RequestHeadersEvent {
+            let mut event = request_headers(correlation_id);
+            event.headers.insert(
+                "x-large".to_string(),
+                vec!["a".repeat(MAX_UDS_MESSAGE_SIZE)],
+            );
+            event
+        }
+
+        fn response_headers(correlation_id: &str, size: usize) -> ResponseHeadersEvent {
+            let mut headers = HashMap::new();
+            headers.insert("x-large".to_string(), vec!["a".repeat(size)]);
+            ResponseHeadersEvent {
+                correlation_id: correlation_id.to_string(),
+                status: 200,
+                headers,
+            }
+        }
+
+        /// The test agent answers request headers only, so a call for any
+        /// other event times out: an ordinary failed call.
+        async fn failed_call(pool: &AgentPool, correlation_id: &str) {
+            let result = pool
+                .send_response_headers(
+                    "control-agent",
+                    correlation_id,
+                    &response_headers(correlation_id, 0),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AgentProtocolError::Timeout(_))),
+                "expected a timeout, got {result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn calls_refused_for_their_size_leave_the_connection_healthy() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, Duration::from_secs(30)).await;
+            let connection = the_connection(&pool).await;
+            let event = large_request_headers("cid-big");
+
+            for call in 1..=REFUSED_CALLS {
+                let result = pool
+                    .send_request_headers("control-agent", "cid-big", &event)
+                    .await;
+                assert!(
+                    matches!(result, Err(AgentProtocolError::MessageTooLarge { .. })),
+                    "call {call}: expected MessageTooLarge, got {result:?}"
+                );
+            }
+
+            // The health logic of maintenance: connected, and fewer than three
+            // failures in a row.
+            assert!(connection.check_and_update_health().await);
+            assert_eq!(connection.consecutive_errors.load(Ordering::Relaxed), 0);
+            // Not an error of the connection (its error rate is what
+            // health-based selection sorts on); the pool's total still
+            // counts the call.
+            assert_eq!(connection.error_count.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                pool.total_errors.load(Ordering::Relaxed),
+                REFUSED_CALLS as u64
+            );
+
+            pool.send_request_headers("control-agent", "cid-1", &request_headers("cid-1"))
+                .await
+                .expect("the connection is still used");
+        }
+
+        /// Another of the pool's calls, counted the same way.
+        #[tokio::test]
+        async fn so_do_response_headers_refused_for_their_size() {
+            let agent = ControlAgent::start().await;
+            let pool = pool_with_agent(&agent, Duration::from_secs(30)).await;
+            let connection = the_connection(&pool).await;
+            let event = response_headers("cid-big", MAX_UDS_MESSAGE_SIZE);
+
+            for call in 1..=REFUSED_CALLS {
+                let result = pool
+                    .send_response_headers("control-agent", "cid-big", &event)
+                    .await;
+                assert!(
+                    matches!(result, Err(AgentProtocolError::MessageTooLarge { .. })),
+                    "call {call}: expected MessageTooLarge, got {result:?}"
+                );
+            }
+
+            assert!(connection.check_and_update_health().await);
+            assert_eq!(connection.consecutive_errors.load(Ordering::Relaxed), 0);
+            assert_eq!(connection.error_count.load(Ordering::Relaxed), 0);
+        }
+
+        /// A refused call neither adds to a run of failures nor ends it, and
+        /// three ordinary failures in a row still take the connection out of
+        /// use.
+        #[tokio::test]
+        async fn ordinary_failures_still_take_the_connection_out_of_use() {
+            let agent = ControlAgent::start().await;
+            // The ordinary failures here are timeouts.
+            let pool = pool_with_agent(&agent, Duration::from_millis(50)).await;
+            let connection = the_connection(&pool).await;
+
+            failed_call(&pool, "cid-1").await;
+            failed_call(&pool, "cid-2").await;
+            assert_eq!(connection.consecutive_errors.load(Ordering::Relaxed), 2);
+            assert!(connection.check_and_update_health().await);
+
+            let event = large_request_headers("cid-big");
+            for _ in 0..REFUSED_CALLS {
+                let result = pool
+                    .send_request_headers("control-agent", "cid-big", &event)
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(AgentProtocolError::MessageTooLarge { .. })
+                ));
+            }
+            assert_eq!(connection.consecutive_errors.load(Ordering::Relaxed), 2);
+            assert_eq!(connection.error_count.load(Ordering::Relaxed), 2);
+            assert!(connection.check_and_update_health().await);
+
+            failed_call(&pool, "cid-3").await;
+            assert_eq!(connection.consecutive_errors.load(Ordering::Relaxed), 3);
+            assert!(!connection.check_and_update_health().await);
         }
     }
 }
