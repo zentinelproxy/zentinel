@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_13](#261213---2026-12-10) | 0.6.80 | 2026-12-10 | **Reloads drop the purges of removed namespaces and services**; a namespace or service a reload adds starts with nothing cached from before. The bundle pins ZentinelSec 0.10.0 (JSON bodies that fail to parse are still inspected). See the upgrade notes |
 | [26.12_12](#261212---2026-12-09) | 0.6.79 | 2026-12-09 | **Wildcard purges are matched without a regex**: no per-thread search cache (up to about 110 MiB per scope and thread before), about a fifth of the memory for the globs; globs with many wildcards are recorded instead of refused |
 | [26.12_11](#261211---2026-12-09) | 0.6.78 | 2026-12-09 | **Cache purges are scoped by namespace and host**: a purge covers only the namespace (or service) of its route and the host of its request; `purge-scope "all"` and `X-Purge-All-Hosts: true` widen it; per-scope purge limits. See the upgrade notes |
 | [26.12_10](#261210---2026-12-08) | 0.6.77 | 2026-12-08 | **Eleven metrics that were registered but never recorded are recorded** (agent timeouts and latency, body sizes, TLS handshakes, open connections, process memory and CPU), the connection pool metrics removed; the response cache remembers responses it refused for their size |
@@ -118,6 +119,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_13] - 2026-12-10
+
+**Crate version:** 0.6.80
 
 ### Upgrade notes
 - **For code that uses the crates:** `CacheManager::collapse_unlisted_purges`
