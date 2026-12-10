@@ -64,7 +64,7 @@ chaos = "0.5.1"
 image-optimization = "0.3.1"
 
 # Identity agents
-spiffe = "0.4.1"
+spiffe = "0.5.0"
 auth = "0.3.1"
 
 # Not in the bundle, because no release asset exists under the URL above:
