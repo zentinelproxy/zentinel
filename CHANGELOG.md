@@ -127,6 +127,12 @@ for details.
   `remove_unlisted_purge_scopes`, called once the routes of the configuration
   before are gone. `InvalidationReason` has two new variants, `ScopeAdded` and
   `ScopeRemoved`, so an exhaustive `match` on it needs arms for them.
+- **ZentinelSec 0.10.0 inspects JSON bodies it cannot parse in full.** Every
+  complete value before the parse error is in `ARGS_POST`, as in ModSecurity
+  v3, so a body cut short by `ProcessPartial`, or a document followed by other
+  data, can now match `ARGS` rules it passed before. A chain link inherits the
+  `SecDefaultAction` of its starter's phase, not phase 2's. See the agent's
+  "Upgrading to 0.10.0" notes.
 
 ### Changed
 - **The purges of a namespace or service that a reload takes out are no longer
@@ -143,6 +149,10 @@ for details.
   nothing, so a `disk` or `hybrid` cache still serves what it kept over a
   restart. The log line `Route cache settings reloaded` has
   `purge_scopes_added` and `purges_removed` in place of `purges_collapsed`.
+- **The bundle pins ZentinelSec 0.10.0**, built on zentinel-modsec 0.18.0
+  (stock CRS: 5,063 of 5,184 regression cases, unchanged). JSON arguments
+  parsed before an error are inspected (zentinel-modsec#188), and the logging
+  actions of chain links and of a `SecAction`'s phase defaults apply.
 
 ## [26.12_12] - 2026-12-09
 
