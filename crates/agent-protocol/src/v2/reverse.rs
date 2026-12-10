@@ -40,7 +40,9 @@ use tracing::{debug, error, info, warn};
 use crate::v2::client::FlowState;
 use crate::v2::pending::{InFlight, PendingCalls, WaitError};
 use crate::v2::pool::CHANNEL_BUFFER_SIZE;
-use crate::v2::uds::{read_message, write_message, MessageType, UdsCapabilities};
+use crate::v2::uds::{
+    check_payload_size, read_message, write_message, MessageType, UdsCapabilities,
+};
 use crate::v2::{AgentCapabilities, AgentPool, PROTOCOL_VERSION_2};
 use crate::{AgentProtocolError, AgentResponse};
 
@@ -491,13 +493,29 @@ impl ReverseConnectionClient {
         let agent_id_clone = agent_id.clone();
         tokio::spawn(async move {
             while let Some((msg_type, payload)) = rx.recv().await {
-                if let Err(e) = write_message(&mut writer, msg_type, &payload).await {
-                    error!(
-                        agent_id = %agent_id_clone,
-                        error = %e,
-                        "Failed to write to reverse connection"
-                    );
-                    break;
+                match write_message(&mut writer, msg_type, &payload).await {
+                    Ok(()) => {}
+                    // Nothing of this message was written, so the stream is
+                    // intact: drop it and go on with the next. The calls
+                    // check the size before they queue, so a message gets
+                    // here only if one of them does not; its call is not
+                    // answered and ends at its timeout.
+                    Err(e @ AgentProtocolError::MessageTooLarge { .. }) => {
+                        error!(
+                            agent_id = %agent_id_clone,
+                            msg_type = ?msg_type,
+                            error = %e,
+                            "Message over the size limit not sent; connection kept"
+                        );
+                    }
+                    Err(e) => {
+                        error!(
+                            agent_id = %agent_id_clone,
+                            error = %e,
+                            "Failed to write to reverse connection"
+                        );
+                        break;
+                    }
                 }
             }
             debug!(agent_id = %agent_id_clone, "Reverse connection writer ended");
@@ -672,6 +690,10 @@ impl ReverseConnectionClient {
 
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| AgentProtocolError::Serialization(e.to_string()))?;
+
+        // An event over the size limit fails this call, here, before anything
+        // is registered or queued; see `check_payload_size`.
+        check_payload_size(&payload_bytes)?;
 
         // Register the call. Dropping `call` removes the registration, whether
         // the call returns early, times out or is dropped by its caller.
@@ -1014,6 +1036,159 @@ mod tests {
             assert!(matches!(result, Err(AgentProtocolError::Timeout(_))));
             assert_eq!(client.in_flight(), 0);
             assert_eq!(client.cancel_all(CancelReason::Manual).await.unwrap(), 0);
+        }
+    }
+
+    /// A message over the size limit fails the call that carries it, and
+    /// nothing else: the connection stays open for the calls that follow.
+    ///
+    /// Before, such a message was queued like any other. The writer task
+    /// refused it and ended, so the call waited out its timeout and every
+    /// later call on the connection failed.
+    mod oversized_messages {
+        use super::*;
+        use crate::v2::uds::MAX_UDS_MESSAGE_SIZE;
+        use crate::{RequestHeadersEvent, RequestMetadata};
+        use std::collections::HashMap;
+        use tokio::io::DuplexStream;
+
+        /// An agent that answers every request headers event with an allow.
+        fn answering_agent(agent_io: DuplexStream) {
+            tokio::spawn(async move {
+                let (mut agent_read, mut agent_write) = tokio::io::split(agent_io);
+                while let Ok((msg_type, payload)) = read_message(&mut agent_read).await {
+                    if msg_type != MessageType::RequestHeaders {
+                        continue;
+                    }
+                    let event: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    let correlation_id = event["correlation_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut response = AgentResponse::default_allow();
+                    response.audit.custom.insert(
+                        "correlation_id".to_string(),
+                        serde_json::Value::String(correlation_id),
+                    );
+                    let sent = write_message(
+                        &mut agent_write,
+                        MessageType::AgentResponse,
+                        &serde_json::to_vec(&response).unwrap(),
+                    )
+                    .await;
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+
+        async fn connected_client() -> ReverseConnectionClient {
+            let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
+            answering_agent(agent_io);
+            let (client_read, client_write) = tokio::io::split(client_io);
+            ReverseConnectionClient::new(
+                "agent-a".to_string(),
+                "conn-1".to_string(),
+                AgentCapabilities::new("agent-a", "Agent A", "1.0.0"),
+                BufReader::new(client_read),
+                BufWriter::new(client_write),
+                Duration::from_secs(2),
+            )
+            .await
+        }
+
+        fn request_headers(
+            correlation_id: &str,
+            headers: HashMap<String, Vec<String>>,
+        ) -> RequestHeadersEvent {
+            RequestHeadersEvent {
+                metadata: RequestMetadata {
+                    correlation_id: correlation_id.to_string(),
+                    request_id: "req-1".to_string(),
+                    client_ip: "127.0.0.1".to_string(),
+                    client_port: 40000,
+                    server_name: Some("a.example".to_string()),
+                    protocol: "HTTP/1.1".to_string(),
+                    tls_version: None,
+                    tls_cipher: None,
+                    route_id: None,
+                    upstream_id: None,
+                    timestamp: "2026-01-01T00:00:00Z".to_string(),
+                    traceparent: None,
+                },
+                method: "GET".to_string(),
+                uri: "/".to_string(),
+                headers,
+            }
+        }
+
+        #[tokio::test]
+        async fn an_event_over_the_limit_fails_with_the_size_error() {
+            let client = connected_client().await;
+            let mut headers = HashMap::new();
+            headers.insert(
+                "x-large".to_string(),
+                vec!["a".repeat(MAX_UDS_MESSAGE_SIZE)],
+            );
+
+            let result = client
+                .send_request_headers("cid-big", &request_headers("cid-big", headers))
+                .await;
+
+            match result {
+                Err(AgentProtocolError::MessageTooLarge { size, max }) => {
+                    assert_eq!(max, MAX_UDS_MESSAGE_SIZE);
+                    assert!(size > max, "size {size} is not over the limit {max}");
+                }
+                other => panic!("expected MessageTooLarge, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_normal_event_after_an_oversized_one_still_gets_its_answer() {
+            let client = connected_client().await;
+            let mut headers = HashMap::new();
+            headers.insert(
+                "x-large".to_string(),
+                vec!["a".repeat(MAX_UDS_MESSAGE_SIZE)],
+            );
+            let refused = client
+                .send_request_headers("cid-big", &request_headers("cid-big", headers))
+                .await;
+            assert!(matches!(
+                refused,
+                Err(AgentProtocolError::MessageTooLarge { .. })
+            ));
+
+            let answer = client
+                .send_request_headers("cid-small", &request_headers("cid-small", HashMap::new()))
+                .await
+                .expect("the connection is still usable");
+            assert!(matches!(answer.decision, crate::Decision::Allow));
+        }
+
+        /// The check before queueing is the first line. This is the second: a
+        /// message that reaches the writer anyway is dropped with an error in
+        /// the log, and the writer carries on with the next message.
+        #[tokio::test]
+        async fn the_writer_goes_on_after_a_message_it_refuses() {
+            let client = connected_client().await;
+            {
+                let outbound = client.outbound_tx.lock().await;
+                outbound
+                    .as_ref()
+                    .unwrap()
+                    .send((MessageType::Ping, vec![0u8; MAX_UDS_MESSAGE_SIZE + 1]))
+                    .await
+                    .unwrap();
+            }
+
+            let answer = client
+                .send_request_headers("cid-small", &request_headers("cid-small", HashMap::new()))
+                .await
+                .expect("the writer is still running");
+            assert!(matches!(answer.decision, crate::Decision::Allow));
         }
     }
 }

@@ -120,6 +120,32 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **For code that uses the crates:** `write_message` refuses a payload of
+  exactly 16 MiB (16,777,216 bytes), which the reading side always refused.
+  The `size` of the `MessageTooLarge` it returns is the size of the whole
+  message, the payload plus its type byte, as `read_message` reports it. The
+  errors that the calls of `AgentV2` return (`ZentinelError::Agent`) now carry
+  the protocol error as their `source`; their text is unchanged, so code that
+  prints the chain of causes shows it twice.
+
+### Fixed
+- **A message the proxy sends over the 16 MiB limit of a Unix socket fails its
+  own call, not the connection** (#993). Such a message (an event over about
+  12 MiB of body chunk or frame data, sent base64-encoded) was queued like any
+  other and refused by the connection's writer task, which then ended and
+  closed its side of the socket. Every other call on that connection, of other
+  requests and routes, failed with it until the pool replaced it. The call now
+  fails with `MessageTooLarge` before anything is queued, and the connection
+  stays open. The call is not counted toward the pool's three failures in a
+  row, as an error of the connection (it does not add to the pool statistics'
+  `total_errors`, but counts as a request) or toward the agent's circuit
+  breaker threshold; the agent's failed calls still count it. A message the
+  writer task refuses anyway is logged and dropped, and the task goes on.
+  Reverse connections had the same fault and have the same fix. The limit
+  counts the type byte, as the reading side does, so a payload of exactly
+  16 MiB is refused too.
+
 ## [26.12_13] - 2026-12-10
 
 **Crate version:** 0.6.80

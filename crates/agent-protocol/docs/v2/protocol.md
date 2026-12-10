@@ -94,7 +94,14 @@ Proxy                                    Agent
 - **Length prefix**: 4-byte unsigned integer in big-endian byte order (includes type byte)
 - **Type byte**: Message type identifier (see table below)
 - **Payload**: JSON-encoded message body
-- **Maximum size**: 16 MB total
+- **Maximum size**: the length prefix is at most 16 MiB (16,777,216 bytes). It
+  counts the type byte and the payload, not itself, so a payload is at most
+  16,777,215 bytes. A receiver treats a larger prefix as an error and closes
+  the connection.
+
+The proxy does not send a message over the limit: the call that carries it
+fails with `MessageTooLarge`, and the connection stays open for the other calls
+on it. This holds for reverse connections too.
 
 ### Message Types
 

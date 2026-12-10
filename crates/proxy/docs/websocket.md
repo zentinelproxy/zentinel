@@ -160,9 +160,14 @@ socket, or about 3MiB over gRPC, is already too large.
 A frame that is within `websocket-max-frame-size` and too large for the agent's
 transport is a failed call to the agent, and follows the agent filter's
 `failure-mode`: `open` forwards the frame without the agent having seen it,
-`closed` closes the connection. After such a failed call the agent can be
-unavailable for a short time (a few hundred milliseconds in testing), so a
-request to it that arrives then fails as well. Keep `websocket-max-frame-size`
+`closed` closes the connection. Over a Unix socket, and a reverse connection,
+which uses the same framing, the proxy refuses the message before it sends it,
+and logs `V2 agent WebSocket frame call failed` with the error `Message too
+large`. Only that call fails: the connection to the agent stays open, and
+the call is not counted toward the failures in a row that take a connection
+out of use, as an error of the connection, or toward the agent's circuit
+breaker, so other calls to the agent are not affected. It is still counted as
+a request and in the agent's failed calls. Keep `websocket-max-frame-size`
 below what the agents' transport carries if every frame must be seen.
 
 ### Memory
