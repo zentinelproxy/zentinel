@@ -120,6 +120,13 @@ for details.
 ## [Unreleased]
 
 ### Upgrade notes
+- **For code that uses the crates:** `CacheManager::collapse_unlisted_purges`
+  is replaced by `add_listed_purge_scopes`, called with the namespaces and
+  services of a configuration before its routes go live (the first call, for
+  the configuration the proxy starts with, adds none), and
+  `remove_unlisted_purge_scopes`, called once the routes of the configuration
+  before are gone. `InvalidationReason` has two new variants, `ScopeAdded` and
+  `ScopeRemoved`, so an exhaustive `match` on it needs arms for them.
 - **ZentinelSec 0.10.0 inspects JSON bodies it cannot parse in full.** Every
   complete value before the parse error is in `ARGS_POST`, as in ModSecurity
   v3, so a body cut short by `ProcessPartial`, or a document followed by other
@@ -128,6 +135,20 @@ for details.
   "Upgrading to 0.10.0" notes.
 
 ### Changed
+- **The purges of a namespace or service that a reload takes out are no longer
+  kept for the life of the process** (follow-up to #981). They are dropped once
+  its routes are no longer selected. A request matched to one of those routes
+  before the reload that reaches the cache after it gets an entry of that
+  namespace or service fetched again if a purge, or a reload that added a
+  namespace or service, is newer than the entry (new `reason` `scope_removed`
+  in `zentinel_cache_hits_invalidated_total`). In exchange, a namespace or
+  service that a reload adds, compared with the configuration before it, starts
+  with nothing served from before: an entry stored for its routes before the
+  reload counts as purged (new `reason` `scope_added`), and the reload logs the
+  namespaces and services it adds. The configuration the proxy starts with adds
+  nothing, so a `disk` or `hybrid` cache still serves what it kept over a
+  restart. The log line `Route cache settings reloaded` has
+  `purge_scopes_added` and `purges_removed` in place of `purges_collapsed`.
 - **The bundle pins ZentinelSec 0.10.0**, built on zentinel-modsec 0.18.0
   (stock CRS: 5,063 of 5,184 regression cases, unchanged). JSON arguments
   parsed before an error are inspected (zentinel-modsec#188), and the logging
