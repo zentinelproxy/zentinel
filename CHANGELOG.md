@@ -119,6 +119,20 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **ZentinelSec 0.10.0 inspects JSON bodies it cannot parse in full.** Every
+  complete value before the parse error is in `ARGS_POST`, as in ModSecurity
+  v3, so a body cut short by `ProcessPartial`, or a document followed by other
+  data, can now match `ARGS` rules it passed before. A chain link inherits the
+  `SecDefaultAction` of its starter's phase, not phase 2's. See the agent's
+  "Upgrading to 0.10.0" notes.
+
+### Changed
+- **The bundle pins ZentinelSec 0.10.0**, built on zentinel-modsec 0.18.0
+  (stock CRS: 5,063 of 5,184 regression cases, unchanged). JSON arguments
+  parsed before an error are inspected (zentinel-modsec#188), and the logging
+  actions of chain links and of a `SecAction`'s phase defaults apply.
+
 ## [26.12_12] - 2026-12-09
 
 **Crate version:** 0.6.79
