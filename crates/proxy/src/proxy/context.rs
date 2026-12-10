@@ -356,6 +356,10 @@ pub struct RequestContext {
     // === Client info ===
     /// Client IP address
     pub(crate) client_ip: String,
+    /// The client certificate chain the listener verified on this
+    /// connection (`client-auth`), base64 DER, leaf first; sent to agents in
+    /// `RequestMetadata::client_cert_chain`.
+    pub(crate) client_cert_chain: Option<Arc<Vec<String>>>,
     /// The scheme the client used, `http` or `https`, as `X-Forwarded-Proto`
     /// carries it once `early_request_filter` has cleaned it: the
     /// connection's own, or what a peer in the listener's `trusted-proxies`
@@ -846,6 +850,7 @@ impl RequestContext {
             path: String::new(),
             query: None,
             client_ip: String::new(),
+            client_cert_chain: None,
             scheme: None,
             trusted_peer: false,
             user_agent: None,

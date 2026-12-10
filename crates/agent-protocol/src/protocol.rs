@@ -235,6 +235,17 @@ pub struct RequestMetadata {
     /// Agents can use this to create child spans that link to the proxy's span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
+    /// The client certificate chain the proxy verified on this connection,
+    /// leaf first, each certificate base64-encoded DER (standard alphabet,
+    /// with padding).
+    ///
+    /// Set only on a listener with `client-auth`, where the TLS handshake
+    /// checked the chain against the listener's `ca-file`; `None` otherwise.
+    /// It comes from the connection, never from a request header, so an
+    /// agent can take an identity from it (a SPIFFE ID in the leaf's URI SAN,
+    /// for example). Agents that predate the field ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_chain: Option<Vec<String>>,
 }
 
 /// Request headers event

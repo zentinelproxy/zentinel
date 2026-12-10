@@ -121,6 +121,24 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **For code that uses the crates:** `RequestMetadata` has a new field,
+  `client_cert_chain: Option<Vec<String>>`. Code that builds a
+  `RequestMetadata` with a struct literal (agent tests, for example) needs
+  `client_cert_chain: None`. The proxy needs `zentinel-pingora-core` 0.9.5.
+
+### Added
+- **Agents are told which client certificate the listener verified**
+  (zentinelproxy/zentinel-agent-spiffe#5). On a listener with `client-auth`,
+  every agent event's `RequestMetadata` carries `client_cert_chain`: the chain
+  the TLS handshake checked against the listener's `ca-file`, leaf first, each
+  certificate base64-encoded DER. Everywhere else it is absent. The value comes
+  from the connection, never from a request header, so an agent can take an
+  identity from it (a SPIFFE ID in the leaf's URI SAN, for example) instead of
+  trusting a header like `X-Forwarded-Client-Cert` that a client can set. Over
+  gRPC it is `repeated string client_cert_chain = 12`, empty when absent.
+  Agents that predate the field ignore it.
+
 ## [26.12_14] - 2026-12-10
 
 **Crate version:** 0.6.81

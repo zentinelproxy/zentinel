@@ -326,6 +326,10 @@ message RequestMetadata {
   optional string upstream_id = 9;
   uint64 timestamp_ms = 10;
   optional string traceparent = 11;
+  // The client certificate chain the proxy verified on this connection (mTLS),
+  // leaf first, each certificate base64-encoded DER (standard alphabet, with
+  // padding). Empty when the listener did not verify a client certificate.
+  repeated string client_cert_chain = 12;
 }
 
 message Header {

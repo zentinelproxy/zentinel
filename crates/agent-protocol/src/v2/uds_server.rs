@@ -926,6 +926,7 @@ mod tests {
                 upstream_id: None,
                 timestamp: "0".to_string(),
                 traceparent: None,
+                client_cert_chain: None,
             }
         }
 
@@ -1147,6 +1148,7 @@ mod tests {
                 upstream_id: None,
                 timestamp: "0".to_string(),
                 traceparent: None,
+                client_cert_chain: None,
             },
             method: "GET".to_string(),
             uri: "/test".to_string(),
@@ -1187,6 +1189,7 @@ mod tests {
                 upstream_id: None,
                 timestamp: "0".to_string(),
                 traceparent: None,
+                client_cert_chain: None,
             },
             method: "GET".to_string(),
             uri: "/".to_string(),
@@ -1713,6 +1716,7 @@ mod tests {
                             upstream_id: None,
                             timestamp: "0".to_string(),
                             traceparent: None,
+                            client_cert_chain: None,
                         },
                         method: "GET".to_string(),
                         uri: "/".to_string(),
