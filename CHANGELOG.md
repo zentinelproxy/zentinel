@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_14](#261214---2026-12-10) | 0.6.80 | 2026-12-10 | **The response cache honours `s-maxage`** and reads every `Cache-Control` line; an agent message over the Unix socket limit fails only its own call; a `grpc` agent subscribed to `websocket-frame` is refused at load. See the upgrade notes |
 | [26.12_13](#261213---2026-12-10) | 0.6.80 | 2026-12-10 | **Reloads drop the purges of removed namespaces and services**; a namespace or service a reload adds starts with nothing cached from before. The bundle pins ZentinelSec 0.10.0 (JSON bodies that fail to parse are still inspected). See the upgrade notes |
 | [26.12_12](#261212---2026-12-09) | 0.6.79 | 2026-12-09 | **Wildcard purges are matched without a regex**: no per-thread search cache (up to about 110 MiB per scope and thread before), about a fifth of the memory for the globs; globs with many wildcards are recorded instead of refused |
 | [26.12_11](#261211---2026-12-09) | 0.6.78 | 2026-12-09 | **Cache purges are scoped by namespace and host**: a purge covers only the namespace (or service) of its route and the host of its request; `purge-scope "all"` and `X-Purge-All-Hosts: true` widen it; per-scope purge limits. See the upgrade notes |
@@ -119,6 +120,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_14] - 2026-12-10
+
+**Crate version:** 0.6.80
 
 ### Upgrade notes
 - **For code that uses the crates:** `write_message` refuses a payload of
