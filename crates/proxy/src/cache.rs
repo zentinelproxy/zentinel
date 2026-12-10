@@ -1585,9 +1585,8 @@ impl CacheManager {
     /// otherwise: no purge covers a response created after every purge. A
     /// purge that a route of the configuration before records after this
     /// call is kept until the next reload. A namespace or service that a
-    /// later configuration
-    /// has again starts as added (see [`Self::add_listed_purge_scopes`]), so
-    /// nothing has to be kept for it.
+    /// later configuration has again starts as added (see
+    /// [`Self::add_listed_purge_scopes`]), so nothing has to be kept for it.
     pub fn remove_unlisted_purge_scopes(&self, listed: &HashSet<Scope>) -> usize {
         let listed = listed_scopes(listed);
         // Freed after the lock is released: cache hits wait for it, and there

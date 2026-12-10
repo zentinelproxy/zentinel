@@ -1450,8 +1450,8 @@ impl ZentinelProxy {
             .collect()
     }
 
-    /// `scopes` sorted and joined for a log line, at most
-    /// [`LOGGED_SCOPES`] of them.
+    /// `scopes` sorted and joined for a log line, at most [`LOGGED_SCOPES`]
+    /// of them.
     fn scope_list(scopes: &[Scope]) -> String {
         let mut names: Vec<String> = scopes.iter().map(ToString::to_string).collect();
         names.sort();
