@@ -1,6 +1,7 @@
 //! Which responses the response cache stores and serves, end to end against
-//! the real binary: `Authorization`, `Set-Cookie` and `Vary`, and very long
-//! `Cache-Control` lifetimes.
+//! the real binary: `Authorization`, `Set-Cookie` and `Vary`, the lifetime
+//! that `Cache-Control` gives (`s-maxage`, directive names, more than one
+//! field line, a byte outside visible ASCII), and very long lifetimes.
 //!
 //! The backend counts the requests that reach it. A response counts as stored
 //! when a repeated request is answered without a new request reaching the
@@ -90,6 +91,86 @@ fn reply(
                 ("Cache-Control", "private"),
             ],
             "two-lines".into(),
+        ),
+
+        // The second line has `private` only inside a quoted string, not as a
+        // directive. The check for the three words looks at the whole value.
+        "/cc-later-line-word-in-a-value" => (
+            vec![
+                ("Cache-Control", "max-age=60"),
+                ("Cache-Control", "community=\"private\""),
+            ],
+            "word-in-a-value".into(),
+        ),
+
+        // `max-age` and `s-maxage` on one line, in both orders and in
+        // different cases. The route's default lifetime is 60 seconds, so a
+        // directive that is not read leaves the response stored.
+        "/s-maxage-after-max-age-zero" => (
+            vec![("Cache-Control", "max-age=0, s-maxage=60")],
+            "lifetime".into(),
+        ),
+        "/s-maxage-zero-after-max-age" => (
+            vec![("Cache-Control", "max-age=60, s-maxage=0")],
+            "lifetime".into(),
+        ),
+        "/directive-names-in-capitals" => (
+            vec![("Cache-Control", "S-MAXAGE=0, MAX-AGE=60")],
+            "lifetime".into(),
+        ),
+        "/max-age-zero-in-capitals" => (vec![("Cache-Control", "MAX-AGE=0")], "lifetime".into()),
+
+        // The lifetime is read across `Cache-Control` lines.
+        "/lifetime-on-second-line-zero" => (
+            vec![("Cache-Control", "public"), ("Cache-Control", "max-age=0")],
+            "lifetime".into(),
+        ),
+        "/lifetime-on-second-line-s-maxage" => (
+            vec![
+                ("Cache-Control", "max-age=0"),
+                ("Cache-Control", "s-maxage=60"),
+            ],
+            "lifetime".into(),
+        ),
+
+        "/s-maxage-zero-then-max-age" => (
+            vec![
+                ("Cache-Control", "s-maxage=0"),
+                ("Cache-Control", "max-age=60"),
+            ],
+            "lifetime".into(),
+        ),
+
+        // A `Cache-Control` line with a byte outside visible ASCII is read
+        // like any other. These values are UTF-8, so `caf\u{e9}` is two such
+        // bytes.
+        "/cc-non-ascii-max-age" => (
+            vec![("Cache-Control", "max-age=60, community=\"caf\u{e9}\"")],
+            "non-ascii".into(),
+        ),
+        "/cc-non-ascii-max-age-zero" => (
+            vec![("Cache-Control", "max-age=0, community=\"caf\u{e9}\"")],
+            "non-ascii".into(),
+        ),
+        "/cc-non-ascii-private" => (
+            vec![("Cache-Control", "private, community=\"caf\u{e9}\"")],
+            "non-ascii".into(),
+        ),
+        "/cc-non-ascii-private-second-line" => (
+            vec![
+                ("Cache-Control", "community=\"caf\u{e9}\""),
+                ("Cache-Control", "no-store"),
+            ],
+            "non-ascii".into(),
+        ),
+        // These are requested with `Authorization`.
+        "/auth-public-non-ascii" => (
+            vec![("Cache-Control", "public, community=\"caf\u{e9}\"")],
+            "auth".into(),
+        ),
+        "/auth-max-age-non-ascii" => (
+            vec![("Cache-Control", "max-age=60, community=\"caf\u{e9}\"")],
+            "auth".into(),
         ),
 
         "/vary-lang" => (vec![("Vary", "Accept-Language")], lang.into()),
@@ -591,6 +672,124 @@ fn a_later_cache_control_line_that_forbids_storing_is_honored() {
 
     // The first line has `public, max-age=60`, the second `private`.
     assert_not_stored(&proxy, &backend, "/cc-two-lines", &[&[], &[], &[]]);
+}
+
+#[test]
+fn a_later_cache_control_line_with_one_of_those_words_in_a_value_is_refused() {
+    let (proxy, backend) = start("memory");
+    get(&proxy, "/plain", &[]);
+    wait_until_stored(&proxy, &backend, "/plain", &[]);
+
+    // The first line has `max-age=60`, the second `community="private"`:
+    // `private` is not a directive of the response, but the word is in its
+    // `Cache-Control`, and it is refused as it is on the first line.
+    assert_not_stored(
+        &proxy,
+        &backend,
+        "/cc-later-line-word-in-a-value",
+        &[&[], &[], &[]],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lifetime: `s-maxage`, directive names, and more than one line
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s_maxage_is_used_instead_of_max_age_wherever_it_is_written() {
+    let (proxy, backend) = start("memory");
+    get(&proxy, "/plain", &[]);
+    wait_until_stored(&proxy, &backend, "/plain", &[]);
+
+    // `max-age=0, s-maxage=60`: the lifetime is 60 seconds, so it is stored.
+    get(&proxy, "/s-maxage-after-max-age-zero", &[]);
+    wait_until_stored(&proxy, &backend, "/s-maxage-after-max-age-zero", &[]);
+
+    // `max-age=60, s-maxage=0`: the lifetime is zero, so it is not.
+    assert_not_stored(
+        &proxy,
+        &backend,
+        "/s-maxage-zero-after-max-age",
+        &[&[], &[], &[]],
+    );
+}
+
+#[test]
+fn cache_control_directive_names_are_read_without_regard_to_case() {
+    let (proxy, backend) = start("memory");
+    get(&proxy, "/plain", &[]);
+    wait_until_stored(&proxy, &backend, "/plain", &[]);
+
+    // `S-MAXAGE=0, MAX-AGE=60` and `MAX-AGE=0` end freshness at once.
+    for path in ["/directive-names-in-capitals", "/max-age-zero-in-capitals"] {
+        assert_not_stored(&proxy, &backend, path, &[&[], &[], &[]]);
+    }
+}
+
+#[test]
+fn the_lifetime_is_read_from_every_cache_control_line() {
+    let (proxy, backend) = start("memory");
+    get(&proxy, "/plain", &[]);
+    wait_until_stored(&proxy, &backend, "/plain", &[]);
+
+    // `public`, then `max-age=0`: the lifetime is zero, not the route's default.
+    assert_not_stored(
+        &proxy,
+        &backend,
+        "/lifetime-on-second-line-zero",
+        &[&[], &[], &[]],
+    );
+
+    // `max-age=0`, then `s-maxage=60`: the lifetime is 60 seconds.
+    let path = "/lifetime-on-second-line-s-maxage";
+    get(&proxy, path, &[]);
+    wait_until_stored(&proxy, &backend, path, &[]);
+
+    // `s-maxage=0`, then `max-age=60`: the lifetime is zero. An
+    // implementation that read the last line only would store this one, and
+    // one that read the first line only would not store the one above.
+    assert_not_stored(
+        &proxy,
+        &backend,
+        "/s-maxage-zero-then-max-age",
+        &[&[], &[], &[]],
+    );
+}
+
+#[test]
+fn a_cache_control_line_with_bytes_outside_visible_ascii_is_read() {
+    let (proxy, backend) = start("memory");
+    get(&proxy, "/plain", &[]);
+    wait_until_stored(&proxy, &backend, "/plain", &[]);
+
+    // The extension on the line does not stop the response being stored.
+    let path = "/cc-non-ascii-max-age";
+    get(&proxy, path, &[]);
+    wait_until_stored(&proxy, &backend, path, &[]);
+
+    // The directives on such a line are read: its lifetime and `private`.
+    // The last path pins that a line after one with such a byte is still
+    // read; it was refused before this change as well.
+    for path in [
+        "/cc-non-ascii-max-age-zero",
+        "/cc-non-ascii-private",
+        "/cc-non-ascii-private-second-line",
+    ] {
+        assert_not_stored(&proxy, &backend, path, &[&[], &[], &[]]);
+    }
+
+    // So is `public`, which allows a response to a request with
+    // `Authorization` to be stored. `max-age` on such a line does not; that
+    // pins the reading, and was refused before this change as well.
+    let path = "/auth-public-non-ascii";
+    get(&proxy, path, &[AUTH]);
+    wait_until_stored(&proxy, &backend, path, &[AUTH]);
+    assert_not_stored(
+        &proxy,
+        &backend,
+        "/auth-max-age-non-ascii",
+        &[&[AUTH], &[AUTH]],
+    );
 }
 
 // ---------------------------------------------------------------------------
