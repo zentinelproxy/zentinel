@@ -574,6 +574,13 @@ if consecutive_errors >= UNHEALTHY_THRESHOLD {
 }
 ```
 
+A call refused for the size of its message (over the 16 MiB limit of a Unix
+socket or reverse connection) is not a failure of the connection: it neither
+adds to the consecutive errors nor ends them, and it is not counted as an error
+of the connection, so it does not add to the pool statistics' `total_errors`.
+It still counts as a request, in `total_requests`, so it does not raise the
+`error_rate`.
+
 ### Performance Characteristics
 
 | Operation | Latency | Sync Points |

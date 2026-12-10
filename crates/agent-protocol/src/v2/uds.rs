@@ -56,6 +56,9 @@ use super::client::{
 use super::pending::{InFlight, PendingCalls, WaitError};
 
 /// Maximum message size for UDS transport (16 MB).
+///
+/// The limit applies to the length prefix, which counts the type byte, so the
+/// largest payload is one byte less.
 pub const MAX_UDS_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
 /// Payload encoding for UDS transport.
@@ -624,13 +627,29 @@ impl AgentClientV2Uds {
         let agent_id_clone = self.agent_id.clone();
         tokio::spawn(async move {
             while let Some((msg_type, payload)) = rx.recv().await {
-                if let Err(e) = write_message(&mut writer, msg_type, &payload).await {
-                    error!(
-                        agent_id = %agent_id_clone,
-                        error = %e,
-                        "Failed to write message to UDS"
-                    );
-                    break;
+                match write_message(&mut writer, msg_type, &payload).await {
+                    Ok(()) => {}
+                    // Nothing of this message was written, so the stream is
+                    // intact: drop it and go on with the next. The calls
+                    // check the size before they queue, so a message gets
+                    // here only if one of them does not; its call is not
+                    // answered and ends at its timeout.
+                    Err(e @ AgentProtocolError::MessageTooLarge { .. }) => {
+                        error!(
+                            agent_id = %agent_id_clone,
+                            msg_type = ?msg_type,
+                            error = %e,
+                            "Message over the size limit not sent; connection kept"
+                        );
+                    }
+                    Err(e) => {
+                        error!(
+                            agent_id = %agent_id_clone,
+                            error = %e,
+                            "Failed to write message to UDS"
+                        );
+                        break;
+                    }
                 }
             }
             debug!(agent_id = %agent_id_clone, "UDS writer task ended");
@@ -1013,10 +1032,6 @@ impl AgentClientV2Uds {
         bytes_received: Option<usize>,
         bytes_sent: Option<usize>,
     ) -> Result<AgentResponse, AgentProtocolError> {
-        // Register the call. Dropping `call` removes the registration, whether
-        // the call returns early, times out or is dropped by its caller.
-        let call = self.pending.register(correlation_id);
-
         // Get the current encoding
         let encoding = *self.encoding.read().await;
 
@@ -1066,6 +1081,22 @@ impl AgentClientV2Uds {
             }
         };
 
+        // A chunk over the size limit fails this call, here, before anything
+        // is registered or queued; see `check_payload_size`.
+        check_payload_size(&payload_bytes)?;
+
+        // Register the call. Dropping `call` removes the registration, whether
+        // the call returns early, times out or is dropped by its caller.
+        let call = self.pending.register(correlation_id);
+
+        // The reader marks the connection closed before it ends the waiting
+        // calls, so a call that registers after that has nobody to answer it:
+        // fail it now rather than at its timeout. Serializing took time since
+        // the connection was last seen to be open.
+        if !*self.connected.read().await {
+            return Err(AgentProtocolError::ConnectionClosed);
+        }
+
         // Send message
         {
             let outbound = self.outbound_tx.lock().await;
@@ -1111,10 +1142,6 @@ impl AgentClientV2Uds {
             return Err(AgentProtocolError::ConnectionClosed);
         }
 
-        // Register the call. Dropping `call` removes the registration, whether
-        // the call returns early, times out or is dropped by its caller.
-        let call = self.pending.register(correlation_id);
-
         // Get the current encoding
         let encoding = *self.encoding.read().await;
 
@@ -1148,6 +1175,22 @@ impl AgentClientV2Uds {
                 encoding.serialize(event)?
             }
         };
+
+        // An event over the size limit fails this call, here, before anything
+        // is registered or queued; see `check_payload_size`.
+        check_payload_size(&payload_bytes)?;
+
+        // Register the call. Dropping `call` removes the registration, whether
+        // the call returns early, times out or is dropped by its caller.
+        let call = self.pending.register(correlation_id);
+
+        // The reader marks the connection closed before it ends the waiting
+        // calls, so a call that registers after that has nobody to answer it:
+        // fail it now rather than at its timeout. Serializing took time since
+        // the connection was last seen to be open.
+        if !*self.connected.read().await {
+            return Err(AgentProtocolError::ConnectionClosed);
+        }
 
         // Send message
         {
@@ -1339,18 +1382,47 @@ fn wait_error(error: WaitError, timeout: Duration) -> AgentProtocolError {
     }
 }
 
+/// Check that a payload is small enough to be sent as one message.
+///
+/// The message is the payload and its type byte, which is what [`read_message`]
+/// holds to [`MAX_UDS_MESSAGE_SIZE`], so the payload must be one byte smaller.
+///
+/// [`write_message`] makes this check, and so does every call that sends an
+/// event, before it queues the event for a writer task. A payload that is
+/// refused only at the writer has no way to tell its call, which waits for a
+/// response that cannot come; refused where the call is made, it fails that
+/// call and nothing else.
+///
+/// # Errors
+///
+/// Returns [`AgentProtocolError::MessageTooLarge`] if the message would be
+/// larger than [`MAX_UDS_MESSAGE_SIZE`]. Its `size` is that of the message,
+/// the payload plus the type byte, as [`read_message`] reports it.
+pub(crate) fn check_payload_size(payload: &[u8]) -> Result<(), AgentProtocolError> {
+    let message_len = payload.len() + 1;
+    if message_len > MAX_UDS_MESSAGE_SIZE {
+        return Err(AgentProtocolError::MessageTooLarge {
+            size: message_len,
+            max: MAX_UDS_MESSAGE_SIZE,
+        });
+    }
+    Ok(())
+}
+
 /// Write a message to the stream.
+///
+/// # Errors
+///
+/// Returns [`AgentProtocolError::MessageTooLarge`], before anything is
+/// written, if the message (the payload and its type byte) is larger than
+/// [`MAX_UDS_MESSAGE_SIZE`]; the largest payload is one byte less. Returns
+/// [`AgentProtocolError::Io`] if the stream cannot be written to or flushed.
 pub async fn write_message<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     msg_type: MessageType,
     payload: &[u8],
 ) -> Result<(), AgentProtocolError> {
-    if payload.len() > MAX_UDS_MESSAGE_SIZE {
-        return Err(AgentProtocolError::MessageTooLarge {
-            size: payload.len(),
-            max: MAX_UDS_MESSAGE_SIZE,
-        });
-    }
+    check_payload_size(payload)?;
 
     // Write length (4 bytes, big-endian) - includes type byte
     let total_len = (payload.len() + 1) as u32;
@@ -1966,5 +2038,307 @@ mod agent_reported_state {
         );
         assert_eq!(apply_flow_action(Paused, 99), Paused);
         assert_eq!(apply_flow_action(Draining, FLOW_ACTION_RESUME), Draining);
+    }
+}
+
+/// A message over the size limit fails the call that carries it, and nothing
+/// else: the connection stays open for the calls that follow.
+///
+/// Before, such a message was queued like any other. The writer task refused
+/// it, ended, and closed its half of the socket, so the call waited for a
+/// connection that was going away and every other call on the connection
+/// failed with it.
+#[cfg(test)]
+mod oversized_messages {
+    use super::test_agent::ControlAgent;
+    use super::*;
+    use crate::{AgentProtocolError, RequestHeadersEvent, RequestMetadata};
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::task::Poll;
+
+    async fn connected_client(agent: &ControlAgent) -> AgentClientV2Uds {
+        connected_client_with_timeout(agent, Duration::from_secs(5)).await
+    }
+
+    async fn connected_client_with_timeout(
+        agent: &ControlAgent,
+        timeout: Duration,
+    ) -> AgentClientV2Uds {
+        let client = AgentClientV2Uds::new("control-agent", agent.socket_path.clone(), timeout)
+            .await
+            .unwrap();
+        client.connect().await.unwrap();
+        client
+    }
+
+    fn request_headers(
+        correlation_id: &str,
+        headers: HashMap<String, Vec<String>>,
+    ) -> RequestHeadersEvent {
+        RequestHeadersEvent {
+            metadata: RequestMetadata {
+                correlation_id: correlation_id.to_string(),
+                request_id: "req-1".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                client_port: 40000,
+                server_name: Some("a.example".to_string()),
+                protocol: "HTTP/1.1".to_string(),
+                tls_version: None,
+                tls_cipher: None,
+                route_id: None,
+                upstream_id: None,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                traceparent: None,
+            },
+            method: "GET".to_string(),
+            uri: "/".to_string(),
+            headers,
+        }
+    }
+
+    /// An event whose JSON is just over `MAX_UDS_MESSAGE_SIZE`.
+    fn oversized_request_headers(correlation_id: &str) -> RequestHeadersEvent {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "x-large".to_string(),
+            vec!["a".repeat(MAX_UDS_MESSAGE_SIZE)],
+        );
+        request_headers(correlation_id, headers)
+    }
+
+    fn assert_too_large(result: Result<AgentResponse, AgentProtocolError>) {
+        match result {
+            Err(AgentProtocolError::MessageTooLarge { size, max }) => {
+                assert_eq!(max, MAX_UDS_MESSAGE_SIZE);
+                assert!(size > max, "size {size} is not over the limit {max}");
+            }
+            other => panic!("expected MessageTooLarge, got {other:?}"),
+        }
+    }
+
+    /// The type byte counts toward the limit, as `read_message` counts it:
+    /// a payload of `MAX_UDS_MESSAGE_SIZE` bytes makes a message that the
+    /// reading side refuses, so the writing side must too.
+    #[test]
+    fn the_size_check_counts_the_type_byte() {
+        let payload = vec![0u8; MAX_UDS_MESSAGE_SIZE];
+
+        assert!(check_payload_size(&payload[..MAX_UDS_MESSAGE_SIZE - 1]).is_ok());
+        match check_payload_size(&payload) {
+            Err(AgentProtocolError::MessageTooLarge { size, max }) => {
+                assert_eq!(size, MAX_UDS_MESSAGE_SIZE + 1);
+                assert_eq!(max, MAX_UDS_MESSAGE_SIZE);
+            }
+            other => panic!("expected MessageTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_largest_payload_that_is_written_is_read() {
+        let payload = vec![7u8; MAX_UDS_MESSAGE_SIZE - 1];
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+
+        let (written, read) = tokio::join!(
+            write_message(&mut writer, MessageType::Ping, &payload),
+            read_message(&mut reader),
+        );
+
+        written.expect("the largest payload is written");
+        let (msg_type, received) = read.expect("and read");
+        assert_eq!(msg_type, MessageType::Ping);
+        assert_eq!(received.len(), payload.len());
+
+        // One byte more is refused, and nothing of it is written.
+        let too_large = vec![7u8; MAX_UDS_MESSAGE_SIZE];
+        assert!(matches!(
+            write_message(&mut writer, MessageType::Ping, &too_large).await,
+            Err(AgentProtocolError::MessageTooLarge { .. })
+        ));
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "{} bytes of a refused message", rest.len());
+    }
+
+    #[tokio::test]
+    async fn an_event_over_the_limit_fails_with_the_size_error() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        let result = client
+            .send_request_headers("cid-big", &oversized_request_headers("cid-big"))
+            .await;
+
+        assert_too_large(result);
+    }
+
+    #[tokio::test]
+    async fn a_normal_event_after_an_oversized_one_still_gets_its_answer() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        let refused = client
+            .send_request_headers("cid-big", &oversized_request_headers("cid-big"))
+            .await;
+        assert_too_large(refused);
+
+        let answer = client
+            .send_request_headers("cid-small", &request_headers("cid-small", HashMap::new()))
+            .await
+            .expect("the connection is still usable");
+        assert!(matches!(answer.decision, crate::Decision::Allow));
+        assert!(client.is_connected().await);
+    }
+
+    /// A refused call registers nothing, so it cannot replace the call that
+    /// waits under the same correlation id (a registration replaces the one
+    /// before it, and ends that call's wait).
+    #[tokio::test]
+    async fn a_refused_call_leaves_a_live_call_with_the_same_id_alone() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+        let live = client.pending.register("cid-same");
+
+        let refused = client
+            .send_request_headers("cid-same", &oversized_request_headers("cid-same"))
+            .await;
+        assert_too_large(refused);
+
+        assert!(
+            client
+                .pending
+                .complete("cid-same", AgentResponse::default_allow()),
+            "the live call lost its registration"
+        );
+        live.wait(Duration::from_secs(1))
+            .await
+            .expect("the live call is answered");
+    }
+
+    /// A body chunk of `size` bytes of data.
+    fn body_chunk(correlation_id: &str, size: usize) -> crate::BinaryRequestBodyChunkEvent {
+        crate::BinaryRequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: bytes::Bytes::from(vec![0u8; size]),
+            is_last: false,
+            total_size: None,
+            chunk_index: 0,
+            bytes_received: 0,
+        }
+    }
+
+    /// The agent negotiated JSON, so a chunk is sent base64-encoded, which is
+    /// a third larger than the data: 12 MiB of data is over the limit once
+    /// encoded.
+    const OVERSIZED_CHUNK: usize = 12 * 1024 * 1024;
+
+    /// The same for the chunk path, which has its own registration.
+    #[tokio::test]
+    async fn a_refused_body_chunk_leaves_a_live_call_with_the_same_id_alone() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+        let live = client.pending.register("cid-chunk");
+
+        let refused = client
+            .send_request_body_chunk_binary(&body_chunk("cid-chunk", OVERSIZED_CHUNK))
+            .await;
+        assert_too_large(refused);
+
+        assert!(
+            client
+                .pending
+                .complete("cid-chunk", AgentResponse::default_allow()),
+            "the live call lost its registration"
+        );
+        live.wait(Duration::from_secs(1))
+            .await
+            .expect("the live call is answered");
+    }
+
+    /// The reader marks the connection closed and then ends the waiting
+    /// calls. A call that registers after that has nobody to answer it, so it
+    /// checks once more after it registers and fails at once.
+    ///
+    /// The test plays the reader's part itself, and holds the encoding so
+    /// that the call is between its first check and its registration.
+    #[tokio::test]
+    async fn an_event_that_registers_after_the_reader_closed_the_connection_fails_at_once() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+        let encoding = client.encoding.write().await;
+        let event = request_headers("cid-1", HashMap::new());
+        let call = client.send_request_headers("cid-1", &event);
+        tokio::pin!(call);
+        let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the call is waiting for the encoding");
+
+        *client.connected.write().await = false;
+        client.pending.clear();
+        drop(encoding);
+
+        assert!(matches!(
+            call.await,
+            Err(AgentProtocolError::ConnectionClosed)
+        ));
+    }
+
+    /// A body chunk checks `connected` only once it has registered.
+    #[tokio::test]
+    async fn a_body_chunk_on_a_connection_the_reader_closed_fails_at_once() {
+        let agent = ControlAgent::start().await;
+        // The agent ignores body chunks: without the check the call would
+        // end at this timeout.
+        let client = connected_client_with_timeout(&agent, Duration::from_millis(300)).await;
+        *client.connected.write().await = false;
+
+        let result = client
+            .send_request_body_chunk_binary(&body_chunk("cid-chunk", 16))
+            .await;
+
+        assert!(
+            matches!(result, Err(AgentProtocolError::ConnectionClosed)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_chunk_over_the_limit_fails_with_the_size_error() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        let event = body_chunk("cid-body", OVERSIZED_CHUNK);
+        assert_too_large(client.send_request_body_chunk_binary(&event).await);
+
+        let answer = client
+            .send_request_headers("cid-small", &request_headers("cid-small", HashMap::new()))
+            .await
+            .expect("the connection is still usable");
+        assert!(matches!(answer.decision, crate::Decision::Allow));
+    }
+
+    /// The check before queueing is the first line. This is the second: a
+    /// message that reaches the writer anyway is dropped with an error in
+    /// the log, and the writer carries on with the next message.
+    #[tokio::test]
+    async fn the_writer_goes_on_after_a_message_it_refuses() {
+        let agent = ControlAgent::start().await;
+        let client = connected_client(&agent).await;
+
+        {
+            let outbound = client.outbound_tx.lock().await;
+            outbound
+                .as_ref()
+                .unwrap()
+                .send((MessageType::Ping, vec![0u8; MAX_UDS_MESSAGE_SIZE + 1]))
+                .await
+                .unwrap();
+        }
+
+        let answer = client
+            .send_request_headers("cid-small", &request_headers("cid-small", HashMap::new()))
+            .await
+            .expect("the writer is still running");
+        assert!(matches!(answer.decision, crate::Decision::Allow));
     }
 }

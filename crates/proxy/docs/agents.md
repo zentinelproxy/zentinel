@@ -402,6 +402,15 @@ Each agent has an independent circuit breaker:
 └────────────────────────────────────────────────────────┘
 ```
 
+Failed calls and timeouts count toward `failure_threshold`, and a success
+resets the count. Two kinds of call do not count, because the agent was never
+asked: a call that found no free call slot (see below), and a call whose
+message is over the 16 MiB limit of a Unix socket or reverse connection, which
+is refused before it is sent. The second fails like any failed call and
+follows the filter's `failure-mode`; it is counted in the agent's failed
+calls. Over gRPC, an event that is too large for the agent is an ordinary
+failed call and counts toward the breaker.
+
 ### Timeout Handling
 
 ```kdl
