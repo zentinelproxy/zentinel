@@ -456,6 +456,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Validating agents");
     validate_agents(config, &mut errors);
 
+    // Validate which agents may subscribe to WebSocket frames
+    trace!("Validating WebSocket frame subscriptions");
+    validate_websocket_frame_transports(config, &mut errors);
+
     // Validate duplicates
     trace!("Checking for duplicates");
     validate_duplicates(config, &mut errors);
@@ -686,6 +690,34 @@ fn scoped_routes(config: &Config) -> Vec<(Scope, &RouteConfig)> {
         }
     }
     routes
+}
+
+/// Every agent of the configuration with the scope it belongs to.
+///
+/// In a configuration as written, the agents of namespaces and services are
+/// found in the namespaces and services. In a lowered one (see
+/// [`Config::lower_scopes`]) they are found at the top level under their
+/// qualified ids, such as `api:users:scan`, and the namespaces and services no
+/// longer hold them: the scope is then the top level, and the qualified id is
+/// what names the agent. Either way, an agent is listed once.
+fn scoped_agents(config: &Config) -> Vec<(Scope, &crate::AgentConfig)> {
+    let mut agents: Vec<(Scope, &crate::AgentConfig)> = config
+        .agents
+        .iter()
+        .map(|agent| (Scope::Global, agent))
+        .collect();
+    for ns in &config.namespaces {
+        let scope = Scope::Namespace(ns.id.clone());
+        agents.extend(ns.agents.iter().map(|agent| (scope.clone(), agent)));
+        for svc in &ns.services {
+            let scope = Scope::Service {
+                namespace: ns.id.clone(),
+                service: svc.id.clone(),
+            };
+            agents.extend(svc.agents.iter().map(|agent| (scope.clone(), agent)));
+        }
+    }
+    agents
 }
 
 /// Check the virtual `keys` of every inference route, in every scope
@@ -1486,6 +1518,73 @@ fn validate_agents(config: &Config, errors: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// Refuse a gRPC agent that subscribes to `websocket-frame`, in every scope.
+///
+/// The proxy does not send WebSocket frames to a gRPC agent: the gRPC
+/// `AgentResponse` message has no WebSocket decision, so an agent's answer to
+/// a frame could not be carried back, and the agent pool fails every frame
+/// call to it (`V2Transport::send_websocket_frame` in
+/// `crates/agent-protocol/src/v2/pool.rs`, which refuses gRPC; relax both
+/// together). Left alone, every frame of an inspected route is a failed call:
+/// the agent filter's `failure-mode "closed"` closes the connection at the
+/// first frame, and `"open"` forwards every frame without the agent seeing
+/// it. Nothing is logged when the configuration loads, so the agent looks
+/// attached.
+///
+/// A `grpc` address that the pool uses as a Unix socket is not refused: the
+/// pool connects such an agent over a Unix socket and sends it frames (see
+/// [`grpc_address_is_a_unix_socket`]). That spelling is not documented, and
+/// `zentinel validate` rejects it as an invalid gRPC address, which expects
+/// `http://` or `https://`; with a `tls` block, the pool refuses to register
+/// the agent at all. Operators should use a `unix-socket` agent.
+///
+/// The subscription alone is refused, wherever the agent is used. An agent
+/// that no route inspecting frames uses does not fail today, but setting
+/// `websocket-inspection` on a route that uses it would start the failure
+/// above, again with nothing logged when the configuration loads.
+fn validate_websocket_frame_transports(config: &Config, errors: &mut Vec<String>) {
+    for (scope, agent) in scoped_agents(config) {
+        if !agent.events.contains(&crate::AgentEvent::WebSocketFrame) {
+            continue;
+        }
+        // One arm for each transport, so a new one has to be considered.
+        let refused = match &agent.transport {
+            crate::AgentTransport::Grpc { address, .. } => !grpc_address_is_a_unix_socket(address),
+            // A `unix-socket` agent is sent frames.
+            crate::AgentTransport::UnixSocket { .. } => false,
+            // An `http` agent never connects (`AgentV2::get_endpoint` in
+            // `crates/proxy/src/agents/agent_v2.rs` fails for it), so it
+            // fails every event, not only this one. That is a separate matter.
+            crate::AgentTransport::Http { .. } => false,
+        };
+        if !refused {
+            continue;
+        }
+        errors.push(format!(
+            "Agent '{}'{} subscribes to websocket-frame, but the proxy does not send \
+             WebSocket frames over a grpc transport (an agent's answer to a frame could \
+             not be carried back): every frame would be a failed call to the agent (the \
+             connection closes under the agent filter's failure-mode \"closed\", and the \
+             frame goes through unseen under \"open\"). Remove websocket-frame from its \
+             events, or serve the agent over a unix-socket.",
+            agent.id,
+            location(&scope)
+        ));
+    }
+}
+
+/// Whether the agent pool uses a `grpc` agent's `address` as a Unix socket,
+/// and not as a gRPC endpoint: it starts with `unix:` or `/`, or ends with
+/// `.sock`.
+///
+/// This is the rule of `is_uds_endpoint` in
+/// `crates/agent-protocol/src/v2/pool.rs`, repeated because this crate does
+/// not depend on the agent protocol; change both together. The proxy passes
+/// the address of a `grpc` agent to the pool as it is written.
+fn grpc_address_is_a_unix_socket(address: &str) -> bool {
+    address.starts_with("unix:") || address.starts_with('/') || address.ends_with(".sock")
 }
 
 fn validate_duplicates(config: &Config, errors: &mut Vec<String>) {
@@ -3305,6 +3404,261 @@ mod tests {
             let kdl = config_with_tls(&format!("{CERTS}\n      ca-file \"/tmp/ca.crt\""));
             let config = Config::from_kdl(&kdl).expect("should parse");
             assert!(config.validate().is_ok());
+        }
+    }
+
+    /// A `grpc` agent that subscribes to `websocket-frame` is sent no frames,
+    /// which made every frame a failed call: the agent filter's `failure-mode
+    /// "closed"` closed the connection at the first frame, `"open"` forwarded
+    /// every frame without the agent seeing it, and nothing said so at load.
+    mod websocket_frames_need_a_transport_that_carries_them {
+        use super::*;
+
+        fn config_with_agent(agent_body: &str) -> String {
+            format!(
+                "system {{\n  workers 2\n}}\n\
+                 listeners {{\n  listener \"http\" {{\n    address \"127.0.0.1:8080\"\n  }}\n}}\n\
+                 upstreams {{\n  upstream \"b\" {{\n    target \"127.0.0.1:9000\"\n  }}\n}}\n\
+                 routes {{\n  route \"r\" {{\n    matches {{\n      path-prefix \"/\"\n    }}\n\
+                 \x20   upstream \"b\"\n  }}\n}}\n\
+                 agents {{\n  agent \"ws-filter\" {{\n    type \"custom\"\n{agent_body}\n  }}\n}}\n"
+            )
+        }
+
+        const GRPC: &str = "    grpc address=\"http://127.0.0.1:50051\"";
+        const UNIX: &str = "    unix-socket \"/tmp/ws-filter.sock\"";
+
+        fn rejection(transport: &str, events: &str) -> String {
+            let kdl = config_with_agent(&format!("{transport}\n    events {events}"));
+            let config = Config::from_kdl(&kdl).expect("should parse");
+            config
+                .validate()
+                .expect_err("an agent that cannot receive frames must not validate")
+                .to_string()
+        }
+
+        fn accepted(transport: &str, events: &str) {
+            let kdl = config_with_agent(&format!("{transport}\n    events {events}"));
+            let config = Config::from_kdl(&kdl).expect("should parse");
+            assert!(config.validate().is_ok(), "{:?}", config.validate());
+        }
+
+        #[test]
+        fn a_grpc_agent_subscribed_to_websocket_frames_is_rejected() {
+            let message = rejection(GRPC, "\"request-headers\" \"websocket-frame\"");
+            for expected in [
+                "Agent 'ws-filter'",
+                "grpc",
+                "does not send WebSocket frames over",
+                "websocket-frame",
+                "unix-socket",
+            ] {
+                assert!(
+                    message.contains(expected),
+                    "error should contain {expected:?}, got: {message}"
+                );
+            }
+        }
+
+        /// The event has four spellings; all of them are the same event.
+        #[test]
+        fn every_spelling_of_the_event_is_rejected() {
+            for spelling in [
+                "websocket-frame",
+                "websocket_frame",
+                "web-socket-frame",
+                "web_socket_frame",
+            ] {
+                let message = rejection(GRPC, &format!("\"{spelling}\""));
+                assert!(
+                    message.contains("Agent 'ws-filter'"),
+                    "{spelling}: {message}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_grpc_agent_without_the_event_is_accepted() {
+            accepted(
+                GRPC,
+                "\"request-headers\" \"request-body\" \"response-headers\" \"log\"",
+            );
+        }
+
+        /// The default events are `request-headers` only.
+        #[test]
+        fn a_grpc_agent_with_the_default_events_is_accepted() {
+            let kdl = config_with_agent(GRPC);
+            let config = Config::from_kdl(&kdl).expect("should parse");
+            assert!(config.validate().is_ok(), "{:?}", config.validate());
+        }
+
+        #[test]
+        fn a_unix_socket_agent_subscribed_to_websocket_frames_is_accepted() {
+            accepted(UNIX, "\"request-headers\" \"websocket-frame\"");
+        }
+
+        /// An `http` agent never connects, so it fails every event, not only
+        /// this one. That is a separate fix, and this check leaves it alone.
+        #[test]
+        fn an_http_agent_is_not_refused_by_this_check() {
+            accepted(
+                "    http url=\"http://127.0.0.1:8080\"",
+                "\"request-headers\" \"websocket-frame\"",
+            );
+        }
+
+        /// The document of `config_with_agent(UNIX)` with the agent `agent` in a
+        /// namespace `api` and in its service `users`.
+        fn with_scoped_agent(agent: &str) -> String {
+            format!(
+                "{}namespace \"api\" {{\n  agents {{\n{agent}\n  }}\n  \
+                 service \"users\" {{\n    agents {{\n{agent}\n    }}\n  }}\n}}\n",
+                config_with_agent(UNIX)
+            )
+        }
+
+        const SCOPED_GRPC_AGENT: &str = "agent \"scoped-ws\" {\n type \"custom\"\n \
+             grpc address=\"http://127.0.0.1:50051\"\n events \"websocket-frame\"\n }";
+        const SCOPED_UNIX_AGENT: &str = "agent \"scoped-ws\" {\n type \"custom\"\n \
+             unix-socket \"/tmp/scoped-ws.sock\"\n events \"websocket-frame\"\n }";
+
+        /// Namespace and service agents are agents too.
+        #[test]
+        fn namespace_and_service_agents_are_checked() {
+            let config =
+                Config::from_kdl(&with_scoped_agent(SCOPED_GRPC_AGENT)).expect("should parse");
+            let message = config
+                .validate()
+                .expect_err("scoped agents are checked too")
+                .to_string();
+            assert!(
+                message.contains("Agent 'scoped-ws' in namespace 'api'"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Agent 'scoped-ws' in service 'api:users'"),
+                "{message}"
+            );
+
+            let config =
+                Config::from_kdl(&with_scoped_agent(SCOPED_UNIX_AGENT)).expect("should parse");
+            assert!(config.validate().is_ok(), "{:?}", config.validate());
+        }
+
+        /// `ConfigManager` validates the lowered configuration, where the
+        /// agents of namespaces and services are at the top level under their
+        /// qualified ids and no longer in the namespaces. Each is reported
+        /// once, by that id.
+        #[test]
+        fn a_lowered_configuration_reports_each_scoped_agent_once() {
+            let lowered = Config::from_kdl(&with_scoped_agent(SCOPED_GRPC_AGENT))
+                .expect("should parse")
+                .lower_scopes();
+            let message = lowered
+                .validate()
+                .expect_err("the lowered configuration is checked too")
+                .to_string();
+            assert_eq!(
+                message.matches("subscribes to websocket-frame").count(),
+                2,
+                "one error for each of the two agents: {message}"
+            );
+            for id in ["Agent 'api:scoped-ws'", "Agent 'api:users:scoped-ws'"] {
+                assert_eq!(message.matches(id).count(), 1, "{id}: {message}");
+            }
+
+            let lowered = Config::from_kdl(&with_scoped_agent(SCOPED_UNIX_AGENT))
+                .expect("should parse")
+                .lower_scopes();
+            assert!(lowered.validate().is_ok(), "{:?}", lowered.validate());
+        }
+
+        /// The agent pool uses a `grpc` address as a Unix socket when it starts
+        /// with `unix:` or `/`, or ends with `.sock`, and the agent is then
+        /// sent frames. Each form alone is enough.
+        #[test]
+        fn a_grpc_agent_whose_address_is_used_as_a_unix_socket_is_accepted() {
+            for address in [
+                "unix:/run/ws-filter.sock",
+                "unix:ws-filter",
+                "/run/ws-filter",
+                "ws-filter.sock",
+            ] {
+                accepted(
+                    &format!("    grpc address=\"{address}\""),
+                    "\"websocket-frame\"",
+                );
+            }
+        }
+
+        #[test]
+        fn a_grpc_agent_with_a_network_address_is_rejected() {
+            for address in [
+                "http://127.0.0.1:50051",
+                "https://agent.internal:50051",
+                "127.0.0.1:50051",
+                "localhost:50051",
+                "unix",
+                // `.sock` and `unix:` inside the address, not at its ends.
+                "http://127.0.0.1:50051/x.sock/y",
+                "http://127.0.0.1:50051/unix:x",
+            ] {
+                let message = rejection(
+                    &format!("    grpc address=\"{address}\""),
+                    "\"websocket-frame\"",
+                );
+                assert!(
+                    message.contains("Agent 'ws-filter'"),
+                    "{address}: {message}"
+                );
+            }
+        }
+
+        /// A configuration read from JSON gets the same check.
+        #[test]
+        fn a_json_config_gets_the_same_check() {
+            let kdl = config_with_agent(&format!("{UNIX}\n    events \"websocket-frame\""));
+            let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+            Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect("a unix-socket agent may subscribe");
+
+            value["agents"][0]["transport"] =
+                serde_json::json!({ "grpc": { "address": "http://127.0.0.1:50051", "tls": null } });
+            let error = Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a gRPC agent may not")
+                .to_string();
+            assert!(
+                error.contains("does not send WebSocket frames over"),
+                "{error}"
+            );
+        }
+
+        /// So does one read from TOML.
+        #[test]
+        fn a_toml_config_gets_the_same_check() {
+            let load = |transport: &str| {
+                let kdl =
+                    config_with_agent(&format!("{transport}\n    events \"websocket-frame\""));
+                let toml = toml::to_string(&Config::from_kdl(&kdl).expect("parses"))
+                    .expect("serializes to toml");
+                Config::from_toml(&toml).expect("toml loads")
+            };
+            load(UNIX)
+                .validate()
+                .expect("a unix-socket agent may subscribe");
+            let error = load(GRPC)
+                .validate()
+                .expect_err("a gRPC agent may not")
+                .to_string();
+            assert!(
+                error.contains("does not send WebSocket frames over"),
+                "{error}"
+            );
         }
     }
 

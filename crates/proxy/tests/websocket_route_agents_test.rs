@@ -502,3 +502,83 @@ async fn a_route_whose_agent_reads_response_bodies_still_upgrades() {
         "the frame agent on \"/inspected\" must still see \"hello\" and its echo"
     );
 }
+
+/// A configuration with one agent on `transport` that subscribes to frames,
+/// used by a route that inspects them.
+fn frame_agent_config(transport: &str) -> String {
+    format!(
+        r#"
+system {{ worker-threads 1 }}
+listeners {{ listener "http" {{ address "127.0.0.1:1"; protocol "http"; }} }}
+upstreams {{ upstream "chat-backend" {{ target "127.0.0.1:2"; }} }}
+agents {{
+    agent "ws-filter" {{
+        type "custom"
+        {transport}
+        events "websocket-frame"
+        timeout-ms 100
+    }}
+}}
+filters {{
+    filter "ws-filter" {{
+        type "agent"
+        agent "ws-filter"
+        failure-mode "closed"
+    }}
+}}
+routes {{
+    route "chat" {{
+        matches {{ path-prefix "/chat"; }}
+        upstream "chat-backend"
+        websocket #true
+        websocket-inspection #true
+        filters "ws-filter"
+    }}
+}}
+"#
+    )
+}
+
+/// What `zentinel test` makes of `config`: whether it passed, and its output.
+fn zentinel_test(config: &str) -> (bool, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zentinel.kdl");
+    std::fs::write(&path, config).unwrap();
+    let output = support::output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_zentinel")).args([
+            "test",
+            "-c",
+            path.to_str().unwrap(),
+        ]),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// The proxy sends no frames to a gRPC agent: every frame of the route would
+/// be a failed call to the agent. The configuration is refused where it is
+/// checked, instead of loading and failing at the first frame.
+#[test]
+fn test_rejects_a_grpc_agent_subscribed_to_websocket_frames() {
+    let (passed, text) = zentinel_test(&frame_agent_config(
+        r#"grpc address="http://127.0.0.1:50051""#,
+    ));
+    assert!(!passed, "`zentinel test` passed: {text}");
+    assert!(text.contains("Agent 'ws-filter'"), "{text}");
+    assert!(
+        text.contains("does not send WebSocket frames over"),
+        "{text}"
+    );
+}
+
+#[test]
+fn test_accepts_a_unix_socket_agent_subscribed_to_websocket_frames() {
+    let (passed, text) = zentinel_test(&frame_agent_config(
+        r#"unix-socket "/tmp/ws-filter-config-check.sock""#,
+    ));
+    assert!(passed, "`zentinel test` failed: {text}");
+}

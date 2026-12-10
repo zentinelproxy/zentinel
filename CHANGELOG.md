@@ -120,6 +120,30 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **A configuration in which a `grpc` agent lists `websocket-frame` in its
+  `events` no longer loads.** It used to load, and every frame of a route with
+  `websocket-inspection` that used the agent failed the call to it: the agent
+  filter's `failure-mode "closed"` closed the connection at the first frame,
+  and `"open"` forwarded every frame without the agent having seen it.
+  `zentinel test`, startup and a reload now refuse it, with a message that
+  names the agent. Remove `websocket-frame` from its `events`, or serve the
+  agent over a `unix-socket` (the agent protocol carries frames there). A
+  `grpc` agent keeps the other events it lists.
+
+### Fixed
+- **A `grpc` agent that subscribes to `websocket-frame` is refused when the
+  configuration is loaded** (#994). The proxy does not send WebSocket frames to
+  a `grpc` agent: the gRPC `AgentResponse` message has no WebSocket decision,
+  so an answer to a frame could not come back, and the agent pool failed every
+  frame call to it. The configuration loaded all the same, and nothing reported
+  the agent when it did. The check covers the agents of namespaces and
+  services.
+- **`config/examples/websocket.kdl` has a frame inspector that sees frames**
+  (#994). `ws-inspector` was a `grpc` agent that did not list
+  `websocket-frame`, so the routes with `websocket-inspection` never sent it a
+  frame. It is now a `unix-socket` agent with `events "websocket_frame"`.
+
 ## [26.12_13] - 2026-12-10
 
 **Crate version:** 0.6.80

@@ -1587,7 +1587,7 @@ http {
 | `response-headers` | Response headers received |
 | `response-body` | Response body chunks |
 | `log` | Request complete (logging) |
-| `websocket-frame` | WebSocket frame received |
+| `websocket-frame` | WebSocket frame received. Frames are sent to `unix-socket` agents only: a `grpc` agent that lists it is refused when the configuration is loaded |
 
 ---
 

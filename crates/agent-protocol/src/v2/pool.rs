@@ -412,8 +412,11 @@ impl V2Transport {
 
     /// Send a WebSocket frame event.
     ///
-    /// Not over gRPC: its `AgentResponse` has no WebSocket decision, so an
-    /// agent's answer to a frame could not be carried back.
+    /// Not over gRPC: the gRPC `AgentResponse` message has no WebSocket
+    /// decision, so an agent's answer to a frame could not be carried back.
+    /// The zentinel-config crate refuses a configuration in which such an
+    /// agent subscribes to frames (`validate_websocket_frame_transports` in
+    /// `crates/config/src/validation.rs`); relax both together.
     pub async fn send_websocket_frame(
         &self,
         correlation_id: &str,
@@ -2541,6 +2544,11 @@ impl std::fmt::Debug for AgentPool {
 /// - Start with "unix:" prefix
 /// - Are absolute paths (start with "/")
 /// - Have ".sock" extension
+///
+/// The zentinel-config crate repeats this rule in
+/// `grpc_address_is_a_unix_socket` (`crates/config/src/validation.rs`) to
+/// tell which `grpc` agents it refuses when they subscribe to WebSocket
+/// frames; change both together.
 fn is_uds_endpoint(endpoint: &str) -> bool {
     endpoint.starts_with("unix:") || endpoint.starts_with('/') || endpoint.ends_with(".sock")
 }
@@ -2608,10 +2616,12 @@ mod tests {
         // Unix prefix
         assert!(is_uds_endpoint("unix:/var/run/agent.sock"));
         assert!(is_uds_endpoint("unix:agent.sock"));
+        assert!(is_uds_endpoint("unix:x"));
 
         // Absolute path
         assert!(is_uds_endpoint("/var/run/agent.sock"));
         assert!(is_uds_endpoint("/tmp/test.sock"));
+        assert!(is_uds_endpoint("/x"));
 
         // .sock extension
         assert!(is_uds_endpoint("agent.sock"));
@@ -2620,6 +2630,10 @@ mod tests {
         assert!(!is_uds_endpoint("http://localhost:8080"));
         assert!(!is_uds_endpoint("localhost:50051"));
         assert!(!is_uds_endpoint("127.0.0.1:8080"));
+        assert!(!is_uds_endpoint("unix"));
+        // `.sock` and `unix:` inside the endpoint, not at its ends.
+        assert!(!is_uds_endpoint("http://localhost:8080/x.sock/y"));
+        assert!(!is_uds_endpoint("http://localhost:8080/unix:x"));
     }
 
     async fn test_conn() -> Arc<PooledConnection> {
