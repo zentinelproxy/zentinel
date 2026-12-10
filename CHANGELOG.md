@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_15](#261215---2026-12-10) | 0.6.82 | 2026-12-10 | **Agents are told which client certificate a `client-auth` listener verified** (`RequestMetadata::client_cert_chain`), so an identity agent no longer has to trust a client-set header. See the upgrade notes |
 | [26.12_14](#261214---2026-12-10) | 0.6.81 | 2026-12-10 | **The response cache honours `s-maxage`** and reads every `Cache-Control` line; an agent message over the Unix socket limit fails only its own call; a `grpc` agent subscribed to `websocket-frame` is refused at load. See the upgrade notes |
 | [26.12_13](#261213---2026-12-10) | 0.6.80 | 2026-12-10 | **Reloads drop the purges of removed namespaces and services**; a namespace or service a reload adds starts with nothing cached from before. The bundle pins ZentinelSec 0.10.0 (JSON bodies that fail to parse are still inspected). See the upgrade notes |
 | [26.12_12](#261212---2026-12-09) | 0.6.79 | 2026-12-09 | **Wildcard purges are matched without a regex**: no per-thread search cache (up to about 110 MiB per scope and thread before), about a fifth of the memory for the globs; globs with many wildcards are recorded instead of refused |
@@ -120,6 +121,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_15] - 2026-12-10
+
+**Crate version:** 0.6.82
 
 ### Upgrade notes
 - **For code that uses the crates:** `RequestMetadata` has a new field,
