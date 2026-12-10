@@ -138,7 +138,7 @@ loaded; only startup refuses.
 | `max-response-body-bytes` | `> 0` when set (omit for the 1 MiB default) |
 | `unix-socket` | Parent directory must exist |
 | `grpc` `address`, `http` `url` | With a `tls` block, must start with `https://`, and its `ca-cert`, `client-cert` and `client-key` must be readable files |
-| `events` | At least one event |
+| `events` | At least one event. A `grpc` agent that lists `websocket-frame` is an error, whether or not a route inspects frames: frames are sent to `unix-socket` agents only (see [WebSocket inspection](../../proxy/docs/websocket.md#agent-transports)) |
 
 ### WAF
 

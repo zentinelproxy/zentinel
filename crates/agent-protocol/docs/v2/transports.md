@@ -13,6 +13,8 @@ This document covers the three transport mechanisms available in Agent Protocol 
 | **NAT Traversal** | No | No | Yes |
 | **Max Message** | 10 MB | 16 MB | 16 MB |
 | **Flow Control** | HTTP/2 | Manual | Manual |
+| **`WebSocketFrame` events** | No | Yes | Yes |
+| **`GuardrailInspect` events** | No | Yes | No |
 
 ---
 
@@ -25,6 +27,11 @@ gRPC over HTTP/2 is the best choice for:
 - Agents requiring TLS encryption
 - Language-agnostic implementations
 - Complex streaming scenarios
+
+A gRPC agent is not sent `WebSocketFrame` events: the gRPC `AgentResponse`
+message has no WebSocket decision, so an answer to a frame could not be
+carried back, and the pool fails the call. The proxy's configuration refuses a
+`grpc` agent that subscribes to `websocket-frame`.
 
 ### Client Setup
 

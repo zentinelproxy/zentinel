@@ -382,7 +382,8 @@ pub enum AgentEvent {
     ResponseHeaders,
     ResponseBody,
     Log,
-    /// WebSocket frame inspection (after upgrade)
+    /// WebSocket frame inspection (after upgrade). Frames are sent over a Unix
+    /// socket only; validation refuses a gRPC agent that subscribes.
     WebSocketFrame,
     /// Guardrail inspection (prompt injection, PII detection)
     Guardrail,

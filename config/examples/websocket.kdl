@@ -1,7 +1,7 @@
 // Example: WebSocket Proxy Configuration
 //
 // WebSocket proxying with:
-// - Frame inspection for security (via a websocket-inspector agent)
+// - Frame inspection (via a websocket-inspector agent on a Unix socket)
 // - Token authentication
 //
 // Note: per-route keepalive, message-size and per-IP connection limits are
@@ -34,11 +34,14 @@ listeners {
 // Agents for WebSocket inspection
 // =============================================================================
 agents {
-    // WebSocket frame inspector for security
+    // WebSocket frame inspector. The routes below with
+    // `websocket-inspection #true` send it every frame. Only an agent on a
+    // Unix socket is sent frames: a `grpc` agent that lists `websocket_frame`
+    // is refused when the configuration is loaded.
     agent "ws-inspector" {
         type "websocket"
-        grpc address="http://localhost:50051"
-        events "request_headers" "request_body"
+        unix-socket path="/var/run/ws-inspector.sock"
+        events "websocket_frame"
         timeout-ms 50
     }
 

@@ -72,6 +72,19 @@ not read. `zentinel lint` warns about a route that sets
 `websocket-max-frame-size` without `websocket-inspection`, since the limit
 is not used there.
 
+## Agent transports
+
+Frames go only to an agent on a `unix-socket`. The proxy does not send frames
+to a `grpc` agent: the gRPC `AgentResponse` message has no WebSocket decision,
+so an agent's answer to a frame could not be carried back.
+
+A `grpc` agent that lists `websocket-frame` (or `websocket_frame`) in its
+`events` makes the configuration invalid. It is refused at startup and on a
+reload, and `zentinel test` reports it, with a message that names the agent.
+This holds whether or not a route that inspects frames uses the agent. Remove
+the event from the agent, or serve it over a Unix socket. A `grpc` agent is
+still used for the other events it lists.
+
 ## Extensions
 
 The proxy decodes frames itself and implements no WebSocket extension. An
@@ -152,10 +165,10 @@ legitimately.
 ### Frames too large for an agent
 
 `websocket-max-frame-size` bounds what the proxy decodes. What an agent can be
-sent is bounded by its transport: one message over a Unix socket is at most
-16MiB, and gRPC's default is 4MiB. A frame is sent to the agent base64-encoded,
-which makes it about 1.33 times as large, so a frame of about 12MiB over a Unix
-socket, or about 3MiB over gRPC, is already too large.
+sent is bounded by its transport (see [Agent transports](#agent-transports)):
+one message over a Unix socket is at most 16MiB. A frame is sent to the agent
+base64-encoded, which makes it about 1.33 times as large, so a frame of about
+12MiB is already too large.
 
 A frame that is within `websocket-max-frame-size` and too large for the agent's
 transport is a failed call to the agent, and follows the agent filter's
