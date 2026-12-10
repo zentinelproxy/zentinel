@@ -94,7 +94,7 @@ Port binding configuration.
 | `min-version` | `string` | `"tls1.2"` | Lowest TLS version to accept: `1.2` or `1.3` (see below) |
 | `max-version` | `string` | - | Highest TLS version to accept, written like `min-version`; TLS 1.3 when not set |
 | `cipher-suite` | `string` (repeatable) | `[]` | Cipher suite, one node per suite (empty = defaults) |
-| `client-auth` | `bool` | `false` | Require client certificates (mTLS) |
+| `client-auth` | `bool` | `false` | Require client certificates (mTLS); agents receive the verified chain in `RequestMetadata::client_cert_chain` |
 | `ocsp-stapling` | `bool` | `true` | Staple OCSP responses fetched from each certificate's AIA responder; `cert-file` must include the issuer |
 | `session-resumption` | `bool` | `true` | Let clients resume earlier sessions; `#false` makes every connection a full handshake (see below) |
 | `sni` | `SniCertificate` (repeatable) | `[]` | Additional certs for SNI, one block per cert |

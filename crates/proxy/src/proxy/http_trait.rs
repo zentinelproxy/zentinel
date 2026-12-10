@@ -717,6 +717,10 @@ impl ProxyHttp for ZentinelProxy {
         // X-Forwarded-* and the client IP, before anything reads either: route
         // matching on headers, rate limiting, geo filters and agents (#515).
         self.apply_forwarded(session, ctx);
+        // The client certificate this connection's handshake verified, if
+        // its listener has `client-auth`: what agents are told, never a
+        // request header.
+        ctx.client_cert_chain = crate::tls::verified_client_cert_chain(session.digest());
 
         // Extract request info for routing
         let req_header = session.req_header();
@@ -2967,6 +2971,7 @@ impl ProxyHttp for ZentinelProxy {
                     upstream_id: ctx.upstream.clone(),
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     traceparent: ctx.traceparent(),
+                    client_cert_chain: ctx.client_cert_chain.as_deref().cloned(),
                 },
                 route_id: ctx.route_id.clone(),
                 upstream_id: ctx.upstream.clone(),
@@ -3706,6 +3711,7 @@ impl ProxyHttp for ZentinelProxy {
                 let route_id = ctx.route_id.clone();
                 let upstream_id = ctx.upstream.clone();
                 let traceparent = ctx.traceparent();
+                let client_cert_chain = ctx.client_cert_chain.as_deref().cloned();
                 let agent_mgr = self.agent_manager.clone();
 
                 // This filter is synchronous; see `sync_filter` for how the
@@ -3728,6 +3734,7 @@ impl ProxyHttp for ZentinelProxy {
                             upstream_id: upstream_id.clone(),
                             timestamp: chrono::Utc::now().to_rfc3339(),
                             traceparent,
+                            client_cert_chain,
                         },
                         route_id,
                         upstream_id,
@@ -8296,6 +8303,7 @@ impl ZentinelProxy {
                 upstream_id: ctx.upstream.clone(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 traceparent: ctx.traceparent(),
+                client_cert_chain: ctx.client_cert_chain.as_deref().cloned(),
             },
             route_id: ctx.route_id.clone(),
             upstream_id: ctx.upstream.clone(),
@@ -8519,6 +8527,7 @@ impl ZentinelProxy {
                 upstream_id: ctx.upstream.clone(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 traceparent: ctx.traceparent(),
+                client_cert_chain: ctx.client_cert_chain.as_deref().cloned(),
             },
             route_id: ctx.route_id.clone(),
             upstream_id: ctx.upstream.clone(),
@@ -10259,6 +10268,7 @@ impl ZentinelProxy {
                 upstream_id: ctx.upstream.clone(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 traceparent: ctx.traceparent(),
+                client_cert_chain: ctx.client_cert_chain.as_deref().cloned(),
             },
             route_id: ctx.route_id.clone(),
             upstream_id: ctx.upstream.clone(),

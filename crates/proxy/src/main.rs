@@ -990,6 +990,11 @@ fn build_tls_listener(listener: &zentinel_config::ListenerConfig) -> Result<TlsL
     let mut settings = pingora::listeners::tls::TlsSettings::with_server_config(server_config)
         .with_context(|| format!("{}: failed to create TLS settings", describe()))?;
     settings.enable_h2();
+    // With client authentication, keep the chain the handshake verified so
+    // agents can be told which certificate the client presented.
+    if tls_config.client_auth {
+        settings.set_callbacks(Box::new(crate::tls::ClientCertCapture));
+    }
 
     Ok(TlsListener {
         tls_config,

@@ -215,6 +215,7 @@ async fn an_undecodable_request_complete_is_logged_once_and_the_connection_is_ke
             upstream_id: None,
             timestamp: "0".to_string(),
             traceparent: None,
+            client_cert_chain: None,
         },
         method: "GET".to_string(),
         uri: "/".to_string(),

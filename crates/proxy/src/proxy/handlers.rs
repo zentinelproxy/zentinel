@@ -661,6 +661,7 @@ impl ZentinelProxy {
                 upstream_id: ctx.upstream.clone(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 traceparent: ctx.traceparent(),
+                client_cert_chain: ctx.client_cert_chain.as_deref().cloned(),
             },
             route_id: Some(route_id.clone()),
             upstream_id: ctx.upstream.clone(),

@@ -1186,6 +1186,7 @@ fn convert_request_headers_to_grpc(
         upstream_id: event.metadata.upstream_id.clone(),
         timestamp_ms: now_ms(),
         traceparent: event.metadata.traceparent.clone(),
+        client_cert_chain: event.metadata.client_cert_chain.clone().unwrap_or_default(),
     });
 
     // Use iter_flat helper for cleaner iteration over flattened headers
@@ -1527,6 +1528,41 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    fn headers_with_chain(client_cert_chain: Option<Vec<String>>) -> crate::RequestHeadersEvent {
+        crate::RequestHeadersEvent {
+            metadata: crate::RequestMetadata {
+                correlation_id: "cid".to_string(),
+                request_id: "req".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                client_port: 40000,
+                server_name: None,
+                protocol: "HTTP/1.1".to_string(),
+                tls_version: None,
+                tls_cipher: None,
+                route_id: None,
+                upstream_id: None,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                traceparent: None,
+                client_cert_chain,
+            },
+            method: "GET".to_string(),
+            uri: "/".to_string(),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The verified client certificate chain reaches a gRPC agent in order,
+    /// and no chain is an empty list.
+    #[test]
+    fn client_cert_chain_is_carried_over_grpc() {
+        let chain = vec!["bGVhZg==".to_string(), "aW50ZXJtZWRpYXRl".to_string()];
+        let grpc = convert_request_headers_to_grpc(&headers_with_chain(Some(chain.clone())));
+        assert_eq!(grpc.metadata.unwrap().client_cert_chain, chain);
+
+        let grpc = convert_request_headers_to_grpc(&headers_with_chain(None));
+        assert!(grpc.metadata.unwrap().client_cert_chain.is_empty());
+    }
+
     #[test]
     fn test_event_type_conversion() {
         assert_eq!(i32_to_event_type(1), Some(EventType::RequestHeaders));
@@ -1598,6 +1634,7 @@ mod tests {
                     upstream_id: None,
                     timestamp: "2026-01-01T00:00:00Z".to_string(),
                     traceparent: None,
+                    client_cert_chain: None,
                 },
                 method: "GET".to_string(),
                 uri: "/".to_string(),

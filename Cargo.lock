@@ -7978,9 +7978,9 @@ dependencies = [
 
 [[package]]
 name = "zentinel-pingora-core"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e74d03e1f4fa9ddb1f144d87e780d3b6699b80290d901433e59ebe2be2921325"
+checksum = "6dd3c3e2f778a9ec5ca68ab92107d554abb27518a05702e29752ddbd8540ebb1"
 dependencies = [
  "ahash 0.8.12",
  "async-trait",

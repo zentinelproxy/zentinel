@@ -2562,6 +2562,7 @@ mod tests {
                 upstream_id: None,
                 timestamp: String::new(),
                 traceparent: None,
+                client_cert_chain: None,
             },
             route_id: None,
             upstream_id: None,

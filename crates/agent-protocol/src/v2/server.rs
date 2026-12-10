@@ -809,6 +809,8 @@ fn convert_request_headers_from_grpc(e: grpc_v2::RequestHeadersEvent) -> Request
             upstream_id: m.upstream_id,
             timestamp: format!("{}", m.timestamp_ms),
             traceparent: m.traceparent,
+            // An empty list is how gRPC carries `None`: no verified chain.
+            client_cert_chain: (!m.client_cert_chain.is_empty()).then_some(m.client_cert_chain),
         },
         None => RequestMetadata {
             correlation_id: String::new(),
@@ -823,6 +825,7 @@ fn convert_request_headers_from_grpc(e: grpc_v2::RequestHeadersEvent) -> Request
             upstream_id: None,
             timestamp: String::new(),
             traceparent: None,
+            client_cert_chain: None,
         },
     };
 
@@ -1030,6 +1033,85 @@ mod tests {
         }
     }
 
+    fn grpc_headers(client_cert_chain: Vec<String>) -> grpc_v2::RequestHeadersEvent {
+        grpc_v2::RequestHeadersEvent {
+            metadata: Some(grpc_v2::RequestMetadata {
+                correlation_id: "cid".to_string(),
+                request_id: "req".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                client_port: 40000,
+                server_name: None,
+                protocol: "HTTP/1.1".to_string(),
+                tls_version: None,
+                route_id: None,
+                upstream_id: None,
+                timestamp_ms: 0,
+                traceparent: None,
+                client_cert_chain,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A gRPC agent reads the chain in order; an empty list is no chain.
+    #[test]
+    fn client_cert_chain_is_read_from_grpc() {
+        let chain = vec!["bGVhZg==".to_string(), "aW50ZXJtZWRpYXRl".to_string()];
+        let event = convert_request_headers_from_grpc(grpc_headers(chain.clone()));
+        assert_eq!(event.metadata.client_cert_chain, Some(chain));
+
+        let event = convert_request_headers_from_grpc(grpc_headers(Vec::new()));
+        assert_eq!(event.metadata.client_cert_chain, None);
+    }
+
+    /// Over JSON (Unix sockets, reverse connections) the field is left out
+    /// when there is no chain, and a message without it, from a proxy that
+    /// predates it, reads as no chain.
+    #[test]
+    fn client_cert_chain_json_is_optional() {
+        let client_cert_chain = None;
+        let without = serde_json::to_value(RequestMetadata {
+            correlation_id: "cid".to_string(),
+            request_id: "req".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            client_port: 40000,
+            server_name: None,
+            protocol: "HTTP/1.1".to_string(),
+            tls_version: None,
+            tls_cipher: None,
+            route_id: None,
+            upstream_id: None,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            traceparent: None,
+            client_cert_chain,
+        })
+        .unwrap();
+        assert!(without.get("client_cert_chain").is_none(), "{without}");
+        let read: RequestMetadata = serde_json::from_value(without).unwrap();
+        assert_eq!(read.client_cert_chain, None);
+
+        let client_cert_chain = Some(vec!["bGVhZg==".to_string()]);
+        let with = serde_json::to_value(RequestMetadata {
+            correlation_id: "cid".to_string(),
+            request_id: "req".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            client_port: 40000,
+            server_name: None,
+            protocol: "HTTP/1.1".to_string(),
+            tls_version: None,
+            tls_cipher: None,
+            route_id: None,
+            upstream_id: None,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            traceparent: None,
+            client_cert_chain,
+        })
+        .unwrap();
+        assert_eq!(with["client_cert_chain"], serde_json::json!(["bGVhZg=="]));
+        let read: RequestMetadata = serde_json::from_value(with).unwrap();
+        assert_eq!(read.client_cert_chain, Some(vec!["bGVhZg==".to_string()]));
+    }
+
     #[test]
     fn test_create_server() {
         let server = GrpcAgentServerV2::new("test", Box::new(TestHandlerV2));
@@ -1110,6 +1192,7 @@ mod tests {
                             upstream_id: None,
                             timestamp: "0".to_string(),
                             traceparent: None,
+                            client_cert_chain: None,
                         },
                         method: "GET".to_string(),
                         uri: "/".to_string(),

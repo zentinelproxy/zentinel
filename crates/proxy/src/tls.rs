@@ -1736,6 +1736,50 @@ pub fn build_server_config(
     })
 }
 
+/// The client certificate chain a listener with `client-auth` verified during
+/// the TLS handshake: leaf first, each certificate base64-encoded DER.
+///
+/// Stored in the connection's `SslDigest::extension` by
+/// [`ClientCertCapture`] and read per request with
+/// [`verified_client_cert_chain`]. It describes the connection, not any
+/// request header, so a client cannot supply or change it.
+#[derive(Debug)]
+pub struct VerifiedClientCertChain(pub Arc<Vec<String>>);
+
+/// Post-handshake callback of a listener with `client-auth`: keeps the chain
+/// the client presented, which the handshake only completes with if the
+/// listener's client certificate verifier accepted it.
+pub struct ClientCertCapture;
+
+#[async_trait::async_trait]
+impl pingora_core::listeners::TlsAccept for ClientCertCapture {
+    async fn handshake_complete_callback(
+        &self,
+        tls: &pingora_core::protocols::tls::TlsRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let chain = tls.peer_cert_chain_der()?;
+        if chain.is_empty() {
+            return None;
+        }
+        let encoded = chain.iter().map(|cert| STANDARD.encode(cert)).collect();
+        Some(Arc::new(VerifiedClientCertChain(Arc::new(encoded))))
+    }
+}
+
+/// The verified client certificate chain of a connection's TLS session, if
+/// its listener has `client-auth` (see [`VerifiedClientCertChain`]).
+pub fn verified_client_cert_chain(
+    digest: Option<&pingora_core::protocols::Digest>,
+) -> Option<Arc<Vec<String>>> {
+    digest?
+        .ssl_digest
+        .as_ref()?
+        .extension
+        .get::<VerifiedClientCertChain>()
+        .map(|chain| Arc::clone(&chain.0))
+}
+
 /// Build a TLS ServerConfig around a caller-supplied certificate resolver.
 ///
 /// Everything except certificate selection still comes from `config`:
