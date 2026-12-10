@@ -4372,23 +4372,24 @@ impl ProxyHttp for ZentinelProxy {
             return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
         }
 
+        // Every `Cache-Control` line, read as one list.
+        let cache_control = crate::cache_policy::cache_control_value(&resp.headers);
+
         // Check Cache-Control header for no-store, no-cache, private
-        if let Some(cache_control) = resp.headers.get("cache-control") {
-            if let Ok(cc_str) = cache_control.to_str() {
-                if crate::cache::CacheManager::is_no_cache(cc_str) {
-                    trace!(
-                        correlation_id = %ctx.trace_id,
-                        route_id = %route_id,
-                        cache_control = %cc_str,
-                        "Response has no-cache directive"
-                    );
-                    return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
-                }
+        if let Some(cc_str) = cache_control.as_deref() {
+            if crate::cache::CacheManager::is_no_cache(cc_str) {
+                trace!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = %route_id,
+                    cache_control = %cc_str,
+                    "Response has no-cache directive"
+                );
+                return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
             }
         }
 
-        // The check above reads the first `Cache-Control` line, by substring.
-        // This one reads every line, by directive name.
+        // The check above looks for those words anywhere in the value.
+        // This one reads directive names.
         if crate::cache_policy::cache_control_forbids_storing(&resp.headers) {
             trace!(
                 correlation_id = %ctx.trace_id,
@@ -4420,11 +4421,9 @@ impl ProxyHttp for ZentinelProxy {
         }
 
         // Calculate TTL from Cache-Control or use default
-        let cache_control = resp
-            .headers
-            .get("cache-control")
-            .and_then(|v| v.to_str().ok());
-        let ttl = self.cache_manager.calculate_ttl(route_id, cache_control);
+        let ttl = self
+            .cache_manager
+            .calculate_ttl(route_id, cache_control.as_deref());
 
         if ttl.is_zero() {
             trace!(

@@ -21,6 +21,7 @@
 //! not a shared-cache rule: [`record_too_large`] counts a response longer than
 //! its route's `max-size-bytes`.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use http::header::{HeaderMap, HeaderName, AUTHORIZATION, CACHE_CONTROL, SET_COOKIE, VARY};
@@ -217,21 +218,52 @@ fn vary_fields(response: &HeaderMap) -> Result<Vec<HeaderName>, NotStorable> {
     Ok(names)
 }
 
-/// Whether any `Cache-Control` field line has one of the directives `wanted`.
-fn cache_control_has_any(headers: &HeaderMap, wanted: &[&str]) -> bool {
-    headers
+/// Every `Cache-Control` field line of `headers` as one comma-separated list
+/// (RFC 9110 section 5.3), or `None` when there is no such line.
+///
+/// A byte that is not UTF-8 (a byte from 0x80 to 0xFF is accepted in a field
+/// value) is read as U+FFFD, so the line is not left out, and the directive
+/// names on it, which are ASCII, are kept.
+#[must_use]
+pub fn cache_control_value(headers: &HeaderMap) -> Option<Cow<'_, str>> {
+    let mut lines = headers
         .get_all(CACHE_CONTROL)
         .iter()
-        .filter_map(|line| line.to_str().ok())
-        .flat_map(directive_names)
-        .any(|name| wanted.iter().any(|w| name.eq_ignore_ascii_case(w)))
+        .map(|line| String::from_utf8_lossy(line.as_bytes()));
+    let first = lines.next()?;
+    let Some(second) = lines.next() else {
+        return Some(first);
+    };
+    let mut joined = format!("{first}, {second}");
+    for line in lines {
+        joined.push_str(", ");
+        joined.push_str(&line);
+    }
+    Some(Cow::Owned(joined))
 }
 
-/// The directive names in one `Cache-Control` field line: the part of each
-/// comma-separated member before any `=`. A comma inside a quoted argument
-/// (`no-cache="a, b"`) does not end a member.
-fn directive_names(line: &str) -> impl Iterator<Item = &str> {
-    let mut rest = Some(line);
+/// Whether any `Cache-Control` field line has one of the directives `wanted`,
+/// read by name on every line, whatever bytes the line has.
+fn cache_control_has_any(headers: &HeaderMap, wanted: &[&str]) -> bool {
+    for line in headers.get_all(CACHE_CONTROL) {
+        let line = String::from_utf8_lossy(line.as_bytes());
+        for (name, _) in directives(&line) {
+            if wanted.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The directives in a `Cache-Control` list, as `(name, value)`: the parts of
+/// a comma-separated member before and after its first `=`, each without
+/// surrounding whitespace. `value` is `None` for a member without `=` and
+/// keeps any quotes (`Some("\"60\"")`). A comma inside a quoted argument
+/// (`no-cache="a, b"`) does not end a member, and a quote that is never closed
+/// runs to the end of the list. An empty member is `("", None)`.
+pub(crate) fn directives(list: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut rest = Some(list);
     std::iter::from_fn(move || {
         let current = rest?;
         let mut in_quotes = false;
@@ -259,7 +291,10 @@ fn directive_names(line: &str) -> impl Iterator<Item = &str> {
                 current
             }
         };
-        Some(member.split('=').next().unwrap_or_default().trim())
+        Some(match member.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (member.trim(), None),
+        })
     })
 }
 
@@ -275,6 +310,18 @@ mod tests {
                 HeaderName::from_bytes(name.as_bytes()).unwrap(),
                 HeaderValue::from_str(value).unwrap(),
             );
+        }
+        map
+    }
+
+    /// A response with one `Cache-Control` field line per element of `lines`,
+    /// each made of raw bytes, as an upstream can send them: a byte from
+    /// 0x80 to 0xFF is accepted in a field value (obs-text, RFC 9110
+    /// section 5.5).
+    fn cache_control_lines(lines: &[&[u8]]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for line in lines {
+            map.append(CACHE_CONTROL, HeaderValue::from_bytes(line).unwrap());
         }
         map
     }
@@ -323,6 +370,36 @@ mod tests {
             check_storable(RequestAuthorization::Present, &response),
             Ok(())
         );
+    }
+
+    #[test]
+    fn authorization_allowance_is_found_on_a_line_with_bytes_outside_visible_ascii() {
+        let cases: [&[&[u8]]; 4] = [
+            &[b"public, community=\"caf\xe9\""],
+            &[b"community=\"caf\xe9\", s-maxage=60"],
+            &[b"community=\"caf\xe9\"", b"must-revalidate"],
+            &[b"max-age=60", b"public, community=\"caf\xe9\""],
+        ];
+        for lines in cases {
+            assert_eq!(
+                check_storable(RequestAuthorization::Present, &cache_control_lines(lines)),
+                Ok(()),
+                "{lines:?}"
+            );
+        }
+        // Such a line is read, and it has no directive that allows it.
+        let cases: [&[&[u8]]; 3] = [
+            &[b"max-age=60, community=\"caf\xe9\""],
+            &[b"community=\"public caf\xe9\""],
+            &[b"community=\"caf\xe9\", ext=\"a, public\""],
+        ];
+        for lines in cases {
+            assert_eq!(
+                check_storable(RequestAuthorization::Present, &cache_control_lines(lines)),
+                Err(NotStorable::Authorization),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -453,6 +530,163 @@ mod tests {
                 "{fields:?}"
             );
         }
+    }
+
+    #[test]
+    fn cache_control_forbids_storing_on_a_line_with_bytes_outside_visible_ascii() {
+        let forbids: [&[&[u8]]; 6] = [
+            &[b"private, community=\"caf\xe9\""],
+            &[b"no-store, ext=\"\xe9\""],
+            &[b"community=\"caf\xe9\", no-cache"],
+            &[b"\xe9=1, private"],
+            &[b"max-age=60", b"private, ext=\"\xe9\""],
+            &[b"public, community=\"caf\xe9\"", b"no-store"],
+        ];
+        for lines in forbids {
+            assert!(
+                cache_control_forbids_storing(&cache_control_lines(lines)),
+                "{lines:?}"
+            );
+        }
+        let allows: [&[&[u8]]; 3] = [
+            &[b"public, community=\"caf\xe9\""],
+            &[b"ext=\"private\xe9\""],
+            &[b"max-age=60, ext=\"no-store, \xe9\""],
+        ];
+        for lines in allows {
+            assert!(
+                !cache_control_forbids_storing(&cache_control_lines(lines)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cache-Control lines read as one list
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn cache_control_value_is_none_without_a_cache_control_line() {
+        assert_eq!(cache_control_value(&headers(&[])), None);
+        assert_eq!(cache_control_value(&headers(&[("vary", "accept")])), None);
+    }
+
+    #[test]
+    fn cache_control_value_is_a_single_line_as_it_is() {
+        let map = headers(&[("cache-control", "public, max-age=60")]);
+        let value = cache_control_value(&map);
+        assert_eq!(value.as_deref(), Some("public, max-age=60"));
+        assert!(matches!(value, Some(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn cache_control_value_joins_the_lines_with_commas() {
+        let map = headers(&[
+            ("cache-control", "max-age=60"),
+            ("cache-control", "public"),
+            ("cache-control", "s-maxage=3600"),
+        ]);
+        assert_eq!(
+            cache_control_value(&map).as_deref(),
+            Some("max-age=60, public, s-maxage=3600")
+        );
+    }
+
+    #[test]
+    fn cache_control_value_reads_a_line_with_bytes_outside_visible_ascii() {
+        // A byte that is not UTF-8 is read as U+FFFD; the ASCII around it,
+        // which has the directive names, is kept.
+        let map = cache_control_lines(&[b"max-age=60", b"ext=\"caf\xe9\"", b"public"]);
+        assert_eq!(
+            cache_control_value(&map).as_deref(),
+            Some("max-age=60, ext=\"caf\u{fffd}\", public")
+        );
+        // The only line, and the first line.
+        let map = cache_control_lines(&[b"private, community=\"caf\xe9\""]);
+        assert_eq!(
+            cache_control_value(&map).as_deref(),
+            Some("private, community=\"caf\u{fffd}\"")
+        );
+        let map = cache_control_lines(&[b"community=\"caf\xe9\"", b"max-age=60"]);
+        assert_eq!(
+            cache_control_value(&map).as_deref(),
+            Some("community=\"caf\u{fffd}\", max-age=60")
+        );
+        // UTF-8 is kept as it is, without a copy.
+        let map = cache_control_lines(&["max-age=60, ext=\"caf\u{e9}\"".as_bytes()]);
+        let value = cache_control_value(&map);
+        assert_eq!(value.as_deref(), Some("max-age=60, ext=\"caf\u{e9}\""));
+        assert!(matches!(value, Some(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn the_joined_value_has_the_words_of_every_line_anywhere_in_it() {
+        // `response_cache_filter` looks for `no-store`, `no-cache` and
+        // `private` in the joined value, so a later line counts as the first.
+        let has_a_word = |fields: &[(&str, &str)]| {
+            cache_control_value(&headers(fields))
+                .is_some_and(|value| crate::cache::CacheManager::is_no_cache(&value))
+        };
+        for second in [
+            "community=\"private\"",
+            "x-private-region=eu",
+            "ext=\"no-cache-hint\"",
+            "ext=\"no-store\"",
+        ] {
+            let fields = [("cache-control", "max-age=60"), ("cache-control", second)];
+            assert!(has_a_word(&fields), "{second}");
+        }
+        assert!(!has_a_word(&[("cache-control", "max-age=60")]));
+        assert!(!has_a_word(&[
+            ("cache-control", "max-age=60"),
+            ("cache-control", "public, community=\"eu\""),
+        ]));
+        assert!(!has_a_word(&[]));
+    }
+
+    #[test]
+    fn a_lifetime_on_a_later_cache_control_line_is_read() {
+        let lifetime = |fields: &[(&str, &str)]| {
+            let map = headers(fields);
+            cache_control_value(&map)
+                .and_then(|value| crate::cache::CacheManager::parse_max_age(&value))
+        };
+        assert_eq!(
+            lifetime(&[("cache-control", "public"), ("cache-control", "max-age=60")]),
+            Some(60)
+        );
+        assert_eq!(
+            lifetime(&[
+                ("cache-control", "max-age=60"),
+                ("cache-control", "s-maxage=3600"),
+            ]),
+            Some(3600)
+        );
+        assert_eq!(lifetime(&[("cache-control", "public")]), None);
+    }
+
+    #[test]
+    fn a_lifetime_on_a_line_with_bytes_outside_visible_ascii_is_read() {
+        let lifetime = |lines: &[&[u8]]| {
+            let map = cache_control_lines(lines);
+            cache_control_value(&map)
+                .and_then(|value| crate::cache::CacheManager::parse_max_age(&value))
+        };
+        assert_eq!(lifetime(&[b"max-age=60, community=\"caf\xe9\""]), Some(60));
+        assert_eq!(
+            lifetime(&[b"s-maxage=0, community=\"caf\xe9\"", b"max-age=60"]),
+            Some(0)
+        );
+        assert_eq!(
+            lifetime(&[b"public", b"community=\"caf\xe9\", s-maxage=30"]),
+            Some(30)
+        );
+        // A line without a lifetime does not hide the one on the next line.
+        assert_eq!(
+            lifetime(&[b"community=\"caf\xe9\"", b"max-age=60"]),
+            Some(60)
+        );
+        assert_eq!(lifetime(&[b"community=\"caf\xe9\""]), None);
     }
 
     // ------------------------------------------------------------------
@@ -662,8 +896,44 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn directive_names_split_on_commas_outside_quotes() {
-        let names: Vec<&str> = directive_names("max-age=60 , no-cache=\"a, b\", ,Public").collect();
-        assert_eq!(names, ["max-age", "no-cache", "", "Public"]);
+    fn directives_split_on_commas_outside_quotes() {
+        let all: Vec<(&str, Option<&str>)> =
+            directives("max-age=60 , no-cache=\"a, b\", ,Public").collect();
+        assert_eq!(
+            all,
+            [
+                ("max-age", Some("60")),
+                ("no-cache", Some("\"a, b\"")),
+                ("", None),
+                ("Public", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn directives_split_a_member_at_its_first_equals_sign() {
+        let all: Vec<(&str, Option<&str>)> = directives("a=b=c, ext = \"x=y\" , d=, e").collect();
+        assert_eq!(
+            all,
+            [
+                ("a", Some("b=c")),
+                ("ext", Some("\"x=y\"")),
+                ("d", Some("")),
+                ("e", None),
+            ]
+        );
+        assert_eq!(directives("").collect::<Vec<_>>(), [("", None)]);
+    }
+
+    #[test]
+    fn directives_do_not_end_a_quote_at_an_escaped_quote() {
+        let all: Vec<(&str, Option<&str>)> = directives("ext=\"a\\\", b\", max-age=1").collect();
+        assert_eq!(all, [("ext", Some("\"a\\\", b\"")), ("max-age", Some("1"))]);
+    }
+
+    #[test]
+    fn directives_run_a_quote_that_is_never_closed_to_the_end() {
+        let all: Vec<(&str, Option<&str>)> = directives("max-age=1, ext=\"a, private").collect();
+        assert_eq!(all, [("max-age", Some("1")), ("ext", Some("\"a, private"))]);
     }
 }
