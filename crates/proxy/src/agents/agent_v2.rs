@@ -14,8 +14,9 @@ use zentinel_agent_protocol::v2::{
     MetricsCollector,
 };
 use zentinel_agent_protocol::{
-    AgentResponse, EventType, GuardrailInspectEvent, RequestBodyChunkEvent, RequestCompleteEvent,
-    RequestHeadersEvent, ResponseBodyChunkEvent, ResponseHeadersEvent, WebSocketFrameEvent,
+    AgentProtocolError, AgentResponse, EventType, GuardrailInspectEvent, RequestBodyChunkEvent,
+    RequestCompleteEvent, RequestHeadersEvent, ResponseBodyChunkEvent, ResponseHeadersEvent,
+    WebSocketFrameEvent,
 };
 use zentinel_common::{
     errors::{ZentinelError, ZentinelResult},
@@ -346,12 +347,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent request headers call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "request_headers".to_string(),
-                    source: None,
-                }
+                self.call_failed("request_headers", e)
             })
     }
 
@@ -383,12 +379,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent request body chunk call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "request_body_chunk".to_string(),
-                    source: None,
-                }
+                self.call_failed("request_body_chunk", e)
             })
     }
 
@@ -419,12 +410,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent response headers call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "response_headers".to_string(),
-                    source: None,
-                }
+                self.call_failed("response_headers", e)
             })
     }
 
@@ -452,12 +438,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent request complete call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "request_complete".to_string(),
-                    source: None,
-                }
+                self.call_failed("request_complete", e)
             })
     }
 
@@ -489,12 +470,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent response body chunk call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "response_body_chunk".to_string(),
-                    source: None,
-                }
+                self.call_failed("response_body_chunk", e)
             })
     }
 
@@ -523,12 +499,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent WebSocket frame call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "websocket_frame".to_string(),
-                    source: None,
-                }
+                self.call_failed("websocket_frame", e)
             })
     }
 
@@ -559,12 +530,7 @@ impl AgentV2 {
                     error = %e,
                     "V2 agent guardrail inspect call failed"
                 );
-                ZentinelError::Agent {
-                    agent: self.config.id.clone(),
-                    message: e.to_string(),
-                    event: "guardrail_inspect".to_string(),
-                    source: None,
-                }
+                self.call_failed("guardrail_inspect", e)
             })
     }
 
@@ -741,6 +707,41 @@ impl AgentV2 {
         }
         let current_ns = self.base_instant.elapsed().as_nanos() as u64;
         Some(Duration::from_nanos(current_ns.saturating_sub(last_ns)))
+    }
+
+    /// The error of a call that the pool could not complete.
+    ///
+    /// The protocol's error stays as the cause (`source`), which is how
+    /// [`refused_for_size`] tells a call that was never sent from one that
+    /// failed. `Display` shows `message` only, so the text appears once.
+    fn call_failed(&self, event: &str, error: AgentProtocolError) -> ZentinelError {
+        ZentinelError::Agent {
+            agent: self.config.id.clone(),
+            message: error.to_string(),
+            event: event.to_string(),
+            source: Some(Box::new(error)),
+        }
+    }
+
+    /// Record a failed call, given the error it ended with.
+    ///
+    /// A call refused for the size of its message was never sent: the agent
+    /// did nothing wrong. The circuit breaker is not told, and the run of
+    /// consecutive failures is neither extended nor ended, as for a call that
+    /// found no free slot ([`Self::record_slot_timeout`]). The call still
+    /// counts in `calls_failed`. Any other failed call is recorded by
+    /// [`Self::record_failure`].
+    pub(crate) fn record_call_error(&self, error: &ZentinelError) {
+        if !refused_for_size(error) {
+            self.record_failure();
+            return;
+        }
+        let fail_count = self.metrics.calls_failed.fetch_add(1, Ordering::Relaxed) + 1;
+        debug!(
+            agent_id = %self.config.id,
+            total_failures = fail_count,
+            "Recorded v2 agent call refused for the size of its message; circuit breaker not told"
+        );
     }
 
     /// Record failed call.
@@ -1022,6 +1023,26 @@ impl Drop for AgentV2 {
     }
 }
 
+/// Whether a failed call ended because its message was over the size limit
+/// of the transport. The message was refused before it was sent, so the call
+/// says nothing about the agent.
+///
+/// The calls of [`AgentV2`] keep the protocol's error as the cause of the
+/// error they return.
+fn refused_for_size(error: &ZentinelError) -> bool {
+    let ZentinelError::Agent {
+        source: Some(source),
+        ..
+    } = error
+    else {
+        return false;
+    };
+    matches!(
+        source.downcast_ref::<AgentProtocolError>(),
+        Some(AgentProtocolError::MessageTooLarge { .. })
+    )
+}
+
 /// Convert config load balance strategy to protocol load balance strategy.
 fn convert_lb_strategy(strategy: LoadBalanceStrategy) -> ProtocolLBStrategy {
     match strategy {
@@ -1054,5 +1075,55 @@ mod tests {
             convert_lb_strategy(LoadBalanceStrategy::Random),
             ProtocolLBStrategy::Random
         );
+    }
+
+    fn agent() -> AgentV2 {
+        let kdl = r#"
+            system { worker-threads 1 }
+            listeners { listener "l" { address "127.0.0.1:8080" } }
+            upstreams { upstream "u" { target "127.0.0.1:9000" } }
+            routes { route "r" { matches { path-prefix "/" }
+                                 upstream "u" } }
+            agents {
+                agent "echo" type="custom" {
+                    unix-socket "/tmp/echo.sock"
+                    events "request_headers"
+                }
+            }
+            "#;
+        let config = zentinel_config::Config::from_kdl(kdl).expect("parses");
+        let config = config.agents.into_iter().next().expect("one agent");
+        let breaker = Arc::new(CircuitBreaker::new(
+            config.circuit_breaker.unwrap_or_default(),
+        ));
+        AgentV2::new(config, breaker)
+    }
+
+    /// The error of a failed call keeps the protocol's error as its cause, which
+    /// is how a call that was never sent is told from one that failed, and
+    /// shows the text of that error once.
+    #[tokio::test]
+    async fn a_failed_call_keeps_the_protocol_error_as_its_cause() {
+        let agent = agent();
+
+        let refused = agent.call_failed(
+            "request_headers",
+            AgentProtocolError::MessageTooLarge {
+                size: 16 * 1024 * 1024 + 1,
+                max: 16 * 1024 * 1024,
+            },
+        );
+        assert!(refused_for_size(&refused));
+        let shown = refused.to_string();
+        assert_eq!(shown.matches("Message too large").count(), 1, "{shown}");
+
+        for other in [
+            AgentProtocolError::ConnectionClosed,
+            AgentProtocolError::Unavailable,
+        ] {
+            assert!(!refused_for_size(
+                &agent.call_failed("request_headers", other)
+            ));
+        }
     }
 }

@@ -1028,7 +1028,7 @@ impl AgentManager {
                     }
                 }
                 Ok(Err(e)) => {
-                    agent.record_failure();
+                    agent.record_call_error(&e);
                     self.record_call_latency(
                         agent.id(),
                         EventType::WebSocketFrame,
@@ -1297,7 +1297,7 @@ impl AgentManager {
                     }
                 }
                 Ok(Err(e)) => {
-                    agent.record_failure();
+                    agent.record_call_error(&e);
                     self.record_call_latency(agent.id(), event_type, start.elapsed());
                     error!(
                         agent_id = %agent.id(),
@@ -1514,7 +1514,7 @@ impl AgentManager {
                             Ok((agent.id().to_string(), response))
                         }
                         Ok(Err(e)) => {
-                            agent.record_failure();
+                            agent.record_call_error(&e);
                             self.record_call_latency(agent.id(), event_type, start.elapsed());
                             error!(
                                 agent_id = %agent.id(),
@@ -1833,7 +1833,7 @@ impl AgentManager {
                 Ok(response)
             }
             Ok(Err(e)) => {
-                agent.record_failure();
+                agent.record_call_error(&e);
                 self.record_call_latency(agent.id(), EventType::GuardrailInspect, start.elapsed());
                 Err(e)
             }
@@ -2337,6 +2337,71 @@ mod tests {
         assert!(agent.circuit_breaker().is_closed());
         agent.record_failure();
         assert!(!agent.circuit_breaker().is_closed());
+    }
+
+    /// The error `AgentV2` returns for a failed call: the protocol's error is
+    /// the cause, or there is none.
+    fn failed_call(cause: Option<zentinel_agent_protocol::AgentProtocolError>) -> ZentinelError {
+        ZentinelError::Agent {
+            agent: "echo".to_string(),
+            message: "call failed".to_string(),
+            event: "websocket_frame".to_string(),
+            source: cause.map(|c| Box::new(c) as Box<dyn std::error::Error + Send + Sync>),
+        }
+    }
+
+    fn refused_for_size() -> ZentinelError {
+        failed_call(Some(
+            zentinel_agent_protocol::AgentProtocolError::MessageTooLarge {
+                size: 16 * 1024 * 1024 + 1,
+                max: 16 * 1024 * 1024,
+            },
+        ))
+    }
+
+    /// A call refused for the size of its message was never sent. It counts
+    /// as a failed call in the agent's metrics, but not toward the breaker, and
+    /// it neither adds to a run of failures nor ends it.
+    #[tokio::test]
+    async fn calls_refused_for_their_size_do_not_count_toward_the_agent_breaker() {
+        let config = agent_from_kdl("");
+        let agent = AgentV2::new(config.clone(), Arc::new(agent_circuit_breaker(&config)));
+
+        for _ in 0..20 {
+            agent.record_call_error(&refused_for_size());
+        }
+        assert!(agent.circuit_breaker().is_closed());
+        assert_eq!(agent.metrics().calls_failed.load(Ordering::Relaxed), 20);
+
+        // Four ordinary failures, any number of refused calls, and the fifth
+        // ordinary failure opens the breaker.
+        for _ in 0..4 {
+            agent.record_call_error(&failed_call(None));
+        }
+        for _ in 0..10 {
+            agent.record_call_error(&refused_for_size());
+        }
+        assert!(agent.circuit_breaker().is_closed());
+        agent.record_call_error(&failed_call(None));
+        assert!(!agent.circuit_breaker().is_closed(), "5th failure opens");
+    }
+
+    /// Every other failed call is recorded as before, whatever its cause.
+    #[tokio::test]
+    async fn other_failed_calls_still_open_the_agent_breaker() {
+        let config = agent_from_kdl("");
+        let agent = AgentV2::new(config.clone(), Arc::new(agent_circuit_breaker(&config)));
+
+        for call in 1..=5 {
+            let cause = match call % 2 {
+                0 => None,
+                _ => Some(zentinel_agent_protocol::AgentProtocolError::ConnectionClosed),
+            };
+            assert!(agent.circuit_breaker().is_closed(), "before call {call}");
+            agent.record_call_error(&failed_call(cause));
+        }
+        assert!(!agent.circuit_breaker().is_closed());
+        assert_eq!(agent.metrics().calls_failed.load(Ordering::Relaxed), 5);
     }
 
     fn half_open_breaker() -> CircuitBreaker {
@@ -3519,6 +3584,110 @@ mod tests {
             .expect("decided");
         assert!(is_ws_allow(&response), "{response:?}");
         assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    /// A call refused for the size of its message was never sent, so it does
+    /// not count toward the agent's circuit breaker, on every path that
+    /// records a failed call: parallel dispatch (request headers), sequential
+    /// dispatch (response headers, request body), WebSocket frames and
+    /// guardrail calls. The breaker here opens on the second failure, and each
+    /// path is refused more often than that. Each refused call still counts
+    /// as a failed call of the agent, and the agent answers the calls that
+    /// follow.
+    #[tokio::test]
+    async fn calls_refused_for_their_size_leave_the_breaker_closed_on_every_path() {
+        const REFUSED: u64 = 3;
+        let large = zentinel_agent_protocol::v2::MAX_UDS_MESSAGE_SIZE;
+        let (manager, _dir) = manager_with_slow_agent_settings(
+            Duration::ZERO,
+            10_000,
+            r#""request_headers" "request_body" "response_headers" "websocket_frame""#,
+            "max-request-body-bytes 33554432\ncircuit-breaker { failure-threshold 2 }",
+        )
+        .await;
+        let agent = Arc::clone(&manager.agents.read().await["slow"]);
+        let ctx = call_context();
+        let filters = [filter("slow", FailureMode::Closed)];
+        let bodies = [BodyAgent::from(&filters[0])];
+
+        let mut refused_calls = 0;
+        macro_rules! refused {
+            ($path:expr, $call:expr) => {{
+                for _ in 0..REFUSED {
+                    let _ = $call.await;
+                }
+                refused_calls += REFUSED;
+                assert!(
+                    agent.circuit_breaker().is_closed(),
+                    "{}: the breaker opened for calls that never reached the agent",
+                    $path
+                );
+                assert_eq!(
+                    agent.metrics().calls_failed.load(Ordering::Relaxed),
+                    refused_calls,
+                    "{}: a refused call still counts as a failed call",
+                    $path
+                );
+            }};
+        }
+
+        let mut headers = headers_for("/");
+        headers.insert("x-large".to_string(), vec!["a".repeat(large)]);
+        refused!(
+            "request headers",
+            manager.process_request_headers(&ctx, headers.clone(), &filters)
+        );
+        refused!(
+            "response headers",
+            manager.process_response_headers(&ctx, 200, &headers, &filters)
+        );
+        // 13 MiB of body is more than 16 MiB base64-encoded.
+        let body = vec![0u8; 13 * 1024 * 1024];
+        refused!(
+            "request body",
+            manager.process_request_body(&ctx, &body, true, &bodies)
+        );
+        let mut frame = frame_event();
+        frame.data = "a".repeat(large);
+        refused!(
+            "websocket frame",
+            manager.process_websocket_frame("r", frame.clone(), &filters)
+        );
+        let guardrail = zentinel_agent_protocol::GuardrailInspectEvent {
+            correlation_id: "t".to_string(),
+            inspection_type: zentinel_agent_protocol::GuardrailInspectionType::PiiDetection,
+            content: "a".repeat(large),
+            model: None,
+            categories: Vec::new(),
+            route_id: None,
+            metadata: HashMap::new(),
+        };
+        refused!(
+            "guardrail",
+            manager.call_guardrail_agent("slow", guardrail.clone())
+        );
+
+        // The agent still answers.
+        let answered = manager
+            .process_request_headers(&ctx, headers_for("/"), &filters)
+            .await
+            .expect("decided");
+        assert_eq!(status_of(&answered), None, "request headers");
+        let answered = manager
+            .process_response_headers(&ctx, 200, &HashMap::new(), &filters)
+            .await
+            .expect("decided");
+        assert_eq!(status_of(&answered), None, "response headers");
+        let answered = manager
+            .process_request_body(&ctx, b"body", true, &bodies)
+            .await
+            .expect("decided");
+        assert_eq!(status_of(&answered), None, "request body");
+        let answered = manager
+            .process_websocket_frame("r", frame_event(), &filters)
+            .await
+            .expect("decided");
+        assert!(is_ws_allow(&answered), "websocket frame: {answered:?}");
     }
 
     fn headers_for(path: &str) -> HashMap<String, Vec<String>> {
