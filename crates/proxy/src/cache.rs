@@ -1282,28 +1282,43 @@ impl CacheManager {
             .unwrap_or(false)
     }
 
-    /// Parse max-age from Cache-Control header value
+    /// Parse the freshness lifetime from a Cache-Control header value
     ///
-    /// A number too large for `u64` is read as `u64::MAX`. A value that is
-    /// not made of digits only (`-1`, `1.5`, `5s`) is ignored.
+    /// The response cache is shared by every client of a route, so `s-maxage`
+    /// is used when there is one, and `max-age` otherwise (RFC 9111
+    /// section 5.2.2.10). Directive names are compared without regard to case,
+    /// and a value may be a quoted string, as in `s-maxage="0"` (section 5.2:
+    /// recipients ought to accept both forms), in which a backslash stands for
+    /// the character after it (RFC 9110 section 5.6.4). A comma inside a
+    /// quoted string does not end a directive, so nothing in a quoted string
+    /// is read as one. A repeated directive is read at its first occurrence
+    /// that is a number (RFC 9111 section 4.2.1 allows the first occurrence,
+    /// or treating the response as stale).
+    ///
+    /// A number too large for `u64` is read as `u64::MAX`. A value that is not
+    /// made of digits only (`-1`, `1.5`, `5s`), that is missing (`s-maxage`,
+    /// `s-maxage=`) or that opens a quote it does not close is ignored, as if
+    /// the occurrence were not there. So an `s-maxage` that cannot be read
+    /// leaves the lifetime to `max-age`, and `None` is returned when neither
+    /// can be read.
     pub fn parse_max_age(header_value: &str) -> Option<u64> {
-        // Simple parsing of max-age directive
-        for directive in header_value.split(',') {
-            let directive = directive.trim();
-            if let Some(secs) = directive
-                .strip_prefix("max-age=")
-                .and_then(parse_delta_seconds)
-            {
-                return Some(secs);
-            }
-            if let Some(secs) = directive
-                .strip_prefix("s-maxage=")
-                .and_then(parse_delta_seconds)
-            {
-                return Some(secs);
+        let mut max_age = None;
+        let mut s_maxage = None;
+        for (name, value) in crate::cache_policy::directives(header_value) {
+            let slot = if name.eq_ignore_ascii_case("s-maxage") {
+                &mut s_maxage
+            } else if name.eq_ignore_ascii_case("max-age") {
+                &mut max_age
+            } else {
+                continue;
+            };
+            if slot.is_none() {
+                *slot = value
+                    .and_then(unquote)
+                    .and_then(|number| parse_delta_seconds(&number));
             }
         }
-        None
+        s_maxage.or(max_age)
     }
 
     /// Check if Cache-Control indicates no caching
@@ -1325,7 +1340,7 @@ impl CacheManager {
                 return Duration::ZERO;
             }
 
-            // Use max-age if present
+            // Use s-maxage, or else max-age, if present
             if let Some(max_age) = Self::parse_max_age(cc) {
                 return Duration::from_secs(max_age.min(MAX_FRESHNESS_LIFETIME_SECS));
             }
@@ -1763,6 +1778,29 @@ impl Default for CacheManager {
     }
 }
 
+/// `value` without one pair of surrounding double quotes, if it has them, with
+/// each quoted-pair (`\x`) replaced by the character after the backslash (RFC
+/// 9110 section 5.6.4). `None` if it opens a quote that it does not close, which
+/// includes a closing quote that is escaped.
+fn unquote(value: &str) -> Option<Cow<'_, str>> {
+    let Some(rest) = value.strip_prefix('"') else {
+        return Some(Cow::Borrowed(value));
+    };
+    if !rest.contains('\\') {
+        return rest.strip_suffix('"').map(Cow::Borrowed);
+    }
+    let mut unescaped = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    loop {
+        match chars.next()? {
+            // The closing quote ends the value, so nothing follows it.
+            '"' => return chars.as_str().is_empty().then_some(Cow::Owned(unescaped)),
+            '\\' => unescaped.push(chars.next()?),
+            c => unescaped.push(c),
+        }
+    }
+}
+
 /// Parse a delta-seconds value: digits only. A number too large for `u64` is
 /// `u64::MAX`; anything else is `None`.
 fn parse_delta_seconds(value: &str) -> Option<u64> {
@@ -2089,6 +2127,204 @@ mod tests {
     }
 
     #[test]
+    fn parse_max_age_prefers_s_maxage_over_max_age_in_either_order() {
+        for value in [
+            "max-age=60, s-maxage=3600",
+            "s-maxage=3600, max-age=60",
+            "public, max-age=60, must-revalidate, s-maxage=3600",
+        ] {
+            assert_eq!(CacheManager::parse_max_age(value), Some(3600), "{value}");
+        }
+        // A shorter `s-maxage` wins too, down to zero.
+        assert_eq!(
+            CacheManager::parse_max_age("max-age=3600, s-maxage=60"),
+            Some(60)
+        );
+        assert_eq!(
+            CacheManager::parse_max_age("max-age=3600, s-maxage=0"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parse_max_age_reads_either_directive_alone() {
+        assert_eq!(CacheManager::parse_max_age("s-maxage=3600"), Some(3600));
+        assert_eq!(CacheManager::parse_max_age("max-age=60"), Some(60));
+        assert_eq!(CacheManager::parse_max_age("public, s-maxage=30"), Some(30));
+    }
+
+    #[test]
+    fn parse_max_age_compares_directive_names_without_regard_to_case() {
+        assert_eq!(CacheManager::parse_max_age("Max-Age=60"), Some(60));
+        assert_eq!(CacheManager::parse_max_age("MAX-AGE=60"), Some(60));
+        assert_eq!(CacheManager::parse_max_age("S-MAXAGE=10"), Some(10));
+        assert_eq!(
+            CacheManager::parse_max_age("Public, Max-Age=60, S-MaxAge=10"),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn parse_max_age_uses_the_first_of_a_repeated_directive() {
+        assert_eq!(
+            CacheManager::parse_max_age("max-age=60, max-age=120"),
+            Some(60)
+        );
+        assert_eq!(
+            CacheManager::parse_max_age("s-maxage=10, s-maxage=20, max-age=5"),
+            Some(10)
+        );
+        assert_eq!(
+            CacheManager::parse_max_age("max-age=5, s-maxage=10, s-maxage=20"),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn parse_max_age_ignores_a_directive_that_is_not_a_number() {
+        assert_eq!(
+            CacheManager::parse_max_age("s-maxage=soon, max-age=60"),
+            Some(60)
+        );
+        assert_eq!(
+            CacheManager::parse_max_age("max-age=soon, s-maxage=10"),
+            Some(10)
+        );
+        assert_eq!(
+            CacheManager::parse_max_age("s-maxage=soon, max-age=soon"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_max_age_leaves_out_every_value_that_is_not_a_number() {
+        // A directive with such a value is read as if it were not there: the
+        // other one is used, and with neither readable there is no lifetime.
+        for suffix in ["=-1", "=1.5", "=5s", "=soon", "=", "", "=\"soon\""] {
+            let s_maxage = format!("s-maxage{suffix}");
+            let max_age = format!("max-age{suffix}");
+            for list in [
+                format!("{s_maxage}, max-age=60"),
+                format!("max-age=60, {s_maxage}"),
+            ] {
+                assert_eq!(CacheManager::parse_max_age(&list), Some(60), "{list}");
+            }
+            for list in [
+                format!("{max_age}, s-maxage=10"),
+                format!("s-maxage=10, {max_age}"),
+            ] {
+                assert_eq!(CacheManager::parse_max_age(&list), Some(10), "{list}");
+            }
+            assert_eq!(CacheManager::parse_max_age(&s_maxage), None, "{s_maxage}");
+            assert_eq!(CacheManager::parse_max_age(&max_age), None, "{max_age}");
+            let both = format!("{s_maxage}, {max_age}");
+            assert_eq!(CacheManager::parse_max_age(&both), None, "{both}");
+        }
+    }
+
+    #[test]
+    fn parse_max_age_reads_the_first_occurrence_that_is_a_number() {
+        for (value, expected) in [
+            ("max-age=soon, max-age=60", 60),
+            ("max-age=, max-age=60, max-age=120", 60),
+            ("s-maxage=soon, s-maxage=30, max-age=5", 30),
+            ("max-age=5, s-maxage=soon, s-maxage=30", 30),
+            ("s-maxage=\"soon\", s-maxage=\"30\", max-age=5", 30),
+        ] {
+            assert_eq!(
+                CacheManager::parse_max_age(value),
+                Some(expected),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_max_age_skips_list_members_that_are_empty() {
+        for value in ["max-age=60,, public", ", ,max-age=60,", "max-age=60,"] {
+            assert_eq!(CacheManager::parse_max_age(value), Some(60), "{value}");
+        }
+        for value in ["", ",", " , ,"] {
+            assert_eq!(CacheManager::parse_max_age(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn parse_max_age_reads_a_quoted_value() {
+        // RFC 9111 section 5.2: a recipient accepts both forms.
+        for (value, expected) in [
+            ("max-age=\"60\"", 60),
+            ("s-maxage=\"60\"", 60),
+            ("s-maxage=\"0\", max-age=3600", 0),
+            ("max-age=3600, S-MaxAge=\"60\"", 60),
+            ("max-age=\"3600\", s-maxage=\"60\"", 60),
+            ("max-age=\"18446744073709551615\"", u64::MAX),
+        ] {
+            assert_eq!(
+                CacheManager::parse_max_age(value),
+                Some(expected),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_max_age_undoes_a_quoted_pair() {
+        // RFC 9110 section 5.6.4: `\x` in a quoted string stands for `x`.
+        for (value, expected) in [
+            ("s-maxage=\"\\0\", max-age=3600", Some(0)),
+            ("max-age=\"\\6\\0\"", Some(60)),
+            ("max-age=\"6\\0\"", Some(60)),
+            // The closing quote is escaped, so the string is not closed; a
+            // backslash at the end has nothing to stand for.
+            ("max-age=\"60\\\"", None),
+            ("max-age=\"60\\", None),
+            // The quote that is escaped is the value, and not a number.
+            ("max-age=\"\\\"\"", None),
+            ("max-age=\"\\a\"", None),
+        ] {
+            assert_eq!(CacheManager::parse_max_age(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_max_age_ignores_a_quoted_value_that_is_not_a_number() {
+        // An opening quote that is not closed is not a number, and neither
+        // are a closing quote alone, an empty string, or text in the quotes.
+        for value in [
+            "max-age=\"60",
+            "max-age=60\"",
+            "max-age=\"",
+            "max-age=\"\"",
+            "max-age=\"6\"0\"",
+            "max-age=\"-1\"",
+            "max-age=\"5s\"",
+        ] {
+            assert_eq!(CacheManager::parse_max_age(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_max_age_does_not_read_a_directive_inside_a_quoted_string() {
+        for (value, expected) in [
+            ("max-age=3600, ext=\"a, s-maxage=0, b\"", Some(3600)),
+            ("ext=\"a, max-age=1\", s-maxage=7", Some(7)),
+            ("ext=\"a, max-age=1\"", None),
+            ("max-age=3600, ext=\"a\\\", s-maxage=0\"", Some(3600)),
+            ("ext=\"s-maxage=0\", max-age=3600", Some(3600)),
+        ] {
+            assert_eq!(CacheManager::parse_max_age(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_max_age_allows_spaces_around_the_equals_sign() {
+        for value in ["max-age = 60", "max-age= 60", "max-age =60", " max-age=60 "] {
+            assert_eq!(CacheManager::parse_max_age(value), Some(60), "{value}");
+        }
+    }
+
+    #[test]
     fn test_is_no_cache() {
         assert!(CacheManager::is_no_cache("no-store"));
         assert!(CacheManager::is_no_cache("no-cache"));
@@ -2133,6 +2369,79 @@ mod tests {
         // No-store returns zero
         let ttl = manager.calculate_ttl("api", Some("no-store"));
         assert_eq!(ttl.as_secs(), 0);
+    }
+
+    #[test]
+    fn calculate_ttl_uses_s_maxage_when_both_are_present() {
+        let manager = manager_with_default_ttl(600);
+        for (cache_control, secs) in [
+            ("max-age=60, s-maxage=3600", 3600),
+            ("s-maxage=3600, max-age=60", 3600),
+            ("max-age=3600, s-maxage=60", 60),
+            ("Max-Age=3600, S-MaxAge=60", 60),
+        ] {
+            assert_eq!(
+                manager.calculate_ttl("api", Some(cache_control)),
+                Duration::from_secs(secs),
+                "{cache_control}"
+            );
+        }
+        // `s-maxage=0` ends freshness at once, whatever `max-age` says.
+        assert_eq!(
+            manager.calculate_ttl("api", Some("max-age=3600, s-maxage=0")),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn calculate_ttl_reads_directive_names_without_regard_to_case() {
+        let manager = manager_with_default_ttl(600);
+        for (cache_control, secs) in [
+            ("Max-Age=60", 60),
+            ("MAX-AGE=0", 0),
+            ("S-MAXAGE=10", 10),
+            ("Public, MAX-AGE=60", 60),
+        ] {
+            assert_eq!(
+                manager.calculate_ttl("api", Some(cache_control)),
+                Duration::from_secs(secs),
+                "{cache_control}"
+            );
+        }
+    }
+
+    #[test]
+    fn calculate_ttl_reads_a_quoted_lifetime() {
+        let manager = manager_with_default_ttl(600);
+        for (cache_control, secs) in [
+            ("max-age=\"60\"", 60),
+            ("max-age=3600, s-maxage=\"0\"", 0),
+            ("s-maxage=\"30\", max-age=3600", 30),
+        ] {
+            assert_eq!(
+                manager.calculate_ttl("api", Some(cache_control)),
+                Duration::from_secs(secs),
+                "{cache_control}"
+            );
+        }
+    }
+
+    #[test]
+    fn calculate_ttl_uses_max_age_when_s_maxage_is_not_a_number_and_the_default_for_neither() {
+        let manager = manager_with_default_ttl(600);
+        for (cache_control, secs) in [
+            ("s-maxage=soon, max-age=60", 60),
+            ("max-age=60, s-maxage", 60),
+            ("s-maxage=soon, max-age=soon", 600),
+            ("s-maxage, max-age=", 600),
+            ("public", 600),
+        ] {
+            assert_eq!(
+                manager.calculate_ttl("api", Some(cache_control)),
+                Duration::from_secs(secs),
+                "{cache_control}"
+            );
+        }
     }
 
     /// 2^31 seconds, written out so the tests do not depend on the constant.

@@ -289,7 +289,7 @@ impl CacheManager {
 **Features:**
 - Per-route cache configuration
 - Cache-Control header parsing
-- TTL calculation with defaults. A lifetime from `max-age`, `s-maxage` or `default-ttl-secs` is at most `MAX_FRESHNESS_LIFETIME_SECS` (2^31 seconds, the value RFC 9111 section 1.2.2 allows for a delta-seconds value a cache cannot represent); a longer one, or a `max-age` that is a number too large for `u64`, is applied as that. `calculate_ttl` returns the capped value, so `response_cache_filter` can add it to the current time
+- TTL calculation with defaults. The lifetime is the `s-maxage` of the response's `Cache-Control` if it has one, and otherwise its `max-age` (RFC 9111 section 5.2.2.10): `max-age=60, s-maxage=3600` is 3600 seconds, in either order. Directive names are compared without regard to case, and a value may be a quoted string (`s-maxage="0"`). A directive whose value is not a number is ignored as if it were not there, so an `s-maxage` that cannot be read leaves the lifetime to `max-age`, and a repeated directive is read at its first occurrence that is a number. All `Cache-Control` lines of the response are read as one comma-separated list, a line with a byte outside visible ASCII included, and a comma inside a quoted string does not end a directive. A lifetime from `max-age`, `s-maxage` or `default-ttl-secs` is at most `MAX_FRESHNESS_LIFETIME_SECS` (2^31 seconds, the value RFC 9111 section 1.2.2 allows for a delta-seconds value a cache cannot represent); a longer one, or a `max-age` that is a number too large for `u64`, is applied as that. `calculate_ttl` returns the capped value, so `response_cache_filter` can add it to the current time
 - Stale-while-revalidate support
 - Stale-if-error support
 - Cache entries are keyed by route, method, host, path and query. Two routes that match the same host, path and query keep separate entries. The host is normalized the same way as for route matching (port and trailing dot removed, lowercased), so requests for different hosts never share an entry. `HEAD` shares the entry of `GET`; any other cacheable method has its own. The key components are length-prefixed, so no two different requests encode to the same key.
@@ -323,6 +323,7 @@ Shared-cache rules for the response cache (RFC 9111). The rules work on header m
 ```rust
 pub fn check_storable(authorization: RequestAuthorization, response: &HeaderMap) -> Result<(), NotStorable>;
 pub fn cache_control_forbids_storing(response: &HeaderMap) -> bool;
+pub fn cache_control_value(headers: &HeaderMap) -> Option<Cow<'_, str>>;
 pub fn variance(response: &HeaderMap, request: &HeaderMap) -> Option<HashBinary>;
 pub fn record_not_stored(route_id: &str, reason: NotStorable);
 pub fn record_too_large(route_id: &str);
@@ -331,7 +332,8 @@ pub fn record_too_large(route_id: &str);
 - `check_storable` is called from `response_cache_filter`. A response to a request with `Authorization` is stored only if its `Cache-Control` has `public`, `s-maxage` or `must-revalidate`; a response with `Set-Cookie` or `Vary: *` is not stored. `Authorization` is judged as the client sent it: `request_filter` notes it in `ctx.client_authorization` before agents can change the headers, and the request's headers at response time are also checked.
 - A refusal is counted with `record_not_stored` (`zentinel_cache_not_stored_total{route, reason}`), logged at `debug` as `reason`, and returned to Pingora as `NoCacheReason::Custom`. The reason is one of `authorization`, `set_cookie`, `vary_any`, `vary_invalid`.
 - `record_too_large` counts a response left out for being longer than the route's `max-size-bytes`, under a fifth reason, `too_large` (`cache_policy::TOO_LARGE`). It is not a rule of `check_storable`, which sees header maps only; `response_cache_filter` makes the check and returns `NoCacheReason::ResponseTooLarge`, or the `Custom` reason of a refusal that is not remembered (see `cache_predictor`). A request that skips the cache for a remembered key is not counted again: it goes to `zentinel_cache_too_large_predicted_total`.
-- `cache_control_forbids_storing` finds `no-store`, `no-cache` and `private` by directive name on every `Cache-Control` line.
+- `cache_control_forbids_storing` finds `no-store`, `no-cache` and `private` by directive name on every `Cache-Control` line. `check_storable` finds `public`, `s-maxage` and `must-revalidate` the same way. A line with a byte outside visible ASCII is read like any other.
+- `cache_control_value` joins every `Cache-Control` line with `, ` (RFC 9110 section 5.3); a byte that is not UTF-8 is read as U+FFFD, so no line is left out. `response_cache_filter` passes the result to `CacheManager::is_no_cache`, which looks for `no-store`, `no-cache` and `private` anywhere in it, and to `CacheManager::calculate_ttl`.
 - `variance` is called from `cache_vary_filter`. It hashes the values of the request headers that the response's `Vary` names, so a response is kept once per combination of values. `None` means the response has no `Vary`.
 
 ### `cache_predictor`

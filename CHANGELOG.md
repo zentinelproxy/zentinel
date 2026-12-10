@@ -128,6 +128,11 @@ for details.
   errors that the calls of `AgentV2` return (`ZentinelError::Agent`) now carry
   the protocol error as their `source`; their text is unchanged, so code that
   prints the chain of causes shows it twice.
+- **For code that uses the crates:** `CacheManager::parse_max_age`, and so
+  `calculate_ttl`, returns the `s-maxage` when the value has one that is a
+  number, and the `max-age` otherwise; it returned whichever came first. It
+  also compares directive names without regard to case and reads a quoted value
+  (`s-maxage="0"`), which it did not.
 - **A configuration in which a `grpc` agent lists `websocket-frame` in its
   `events` no longer loads.** It used to load, and every frame of a route with
   `websocket-inspection` that used the agent failed the call to it: the agent
@@ -154,6 +159,20 @@ for details.
   Reverse connections had the same fault and have the same fix. The limit
   counts the type byte, as the reading side does, so a payload of exactly
   16 MiB is refused too.
+- **The response cache treats a response as fresh for its `s-maxage`, wherever
+  it is written** (#992). It used whichever of `max-age` and `s-maxage` came
+  first in `Cache-Control`, so `max-age=3600, s-maxage=60` was fresh for an
+  hour, not for the 60 seconds RFC 9111 gives a shared cache. In the other
+  direction, `max-age=0, s-maxage=3600` was not stored, and is now fresh for an
+  hour. Directive names are now read without regard to case (`Max-Age=60` was
+  ignored, and the route's `default-ttl-secs` applied), and a quoted value is
+  read (`s-maxage="0"`). Every `Cache-Control` line of the response is read,
+  not only the first: a lifetime on a later line was ignored too. A line with a
+  byte outside visible ASCII is read like any other; `private` or `no-store` on
+  it was not seen, and `public` on it did not let a response to a request with
+  `Authorization` be stored. A later line that has `no-store`, `no-cache` or
+  `private` anywhere in it now keeps the response out of the cache, as the
+  first line already did.
 - **A `grpc` agent that subscribes to `websocket-frame` is refused when the
   configuration is loaded** (#994). The proxy does not send WebSocket frames to
   a `grpc` agent: the gRPC `AgentResponse` message has no WebSocket decision,
