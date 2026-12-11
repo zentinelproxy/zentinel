@@ -122,6 +122,14 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins SPIFFE 0.5.0**, which authenticates clients from the
+  certificate chain Zentinel verified on a `client-auth` listener
+  (`RequestMetadata::client_cert_chain`, 26.12_15, #1001) and never from a
+  request header. It needs Zentinel 26.12_15 or later and a listener with
+  `client-auth`; without one, requests carry no identity (or get 401 under
+  `require-mtls`).
+
 ## [26.12_15] - 2026-12-10
 
 **Crate version:** 0.6.82
