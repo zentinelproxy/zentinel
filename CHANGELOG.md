@@ -123,6 +123,11 @@ for details.
 ## [Unreleased]
 
 ### Changed
+- **The bundle pins Auth 0.3.2**, which accepts a SAML response only from
+  the browser that started the login (a signed, short-lived request cookie),
+  so a captured response cannot log someone else's browser in, and
+  unauthenticated requests no longer push out real users' pending logins.
+  No configuration changes.
 - **The bundle pins SPIFFE 0.5.0**, which authenticates clients from the
   certificate chain Zentinel verified on a `client-auth` listener
   (`RequestMetadata::client_cert_chain`, 26.12_15, #1001) and never from a
