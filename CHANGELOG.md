@@ -123,6 +123,10 @@ for details.
 ## [Unreleased]
 
 ### Changed
+- **The bundle pins ZentinelSec 0.11.0**, built on zentinel-modsec 0.19.0:
+  `@within` finds the value anywhere in the list and matches an empty value,
+  as ModSecurity v3 does. Stock CRS is unchanged; rules of your own that use
+  `@within` or `!@within` can match differently.
 - **The bundle pins Auth 0.3.2**, which accepts a SAML response only from
   the browser that started the login (a signed, short-lived request cookie),
   so a captured response cannot log someone else's browser in, and
