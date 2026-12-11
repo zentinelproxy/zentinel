@@ -65,7 +65,7 @@ image-optimization = "0.3.1"
 
 # Identity agents
 spiffe = "0.5.0"
-auth = "0.3.1"
+auth = "0.3.2"
 
 # Not in the bundle, because no release asset exists under the URL above:
 #   policy        no release
