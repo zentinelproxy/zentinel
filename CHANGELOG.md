@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_16](#261216---2026-12-11) | 0.6.83 | 2026-12-11 | **Bundle pins agent security fixes:** SPIFFE 0.5.0 authenticates from the certificate the listener verified, never a header; Auth 0.3.2 binds SAML logins to the browser that started them; ZentinelSec 0.11.0 is built on zentinel-modsec 0.19.0 (`@within` as in ModSecurity v3) |
 | [26.12_15](#261215---2026-12-10) | 0.6.82 | 2026-12-10 | **Agents are told which client certificate a `client-auth` listener verified** (`RequestMetadata::client_cert_chain`), so an identity agent no longer has to trust a client-set header. See the upgrade notes |
 | [26.12_14](#261214---2026-12-10) | 0.6.81 | 2026-12-10 | **The response cache honours `s-maxage`** and reads every `Cache-Control` line; an agent message over the Unix socket limit fails only its own call; a `grpc` agent subscribed to `websocket-frame` is refused at load. See the upgrade notes |
 | [26.12_13](#261213---2026-12-10) | 0.6.80 | 2026-12-10 | **Reloads drop the purges of removed namespaces and services**; a namespace or service a reload adds starts with nothing cached from before. The bundle pins ZentinelSec 0.10.0 (JSON bodies that fail to parse are still inspected). See the upgrade notes |
@@ -121,6 +122,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_16] - 2026-12-11
+
+**Crate version:** 0.6.83
 
 ### Changed
 - **The bundle pins ZentinelSec 0.11.0**, built on zentinel-modsec 0.19.0:
