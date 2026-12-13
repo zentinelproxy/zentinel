@@ -123,6 +123,24 @@ for details.
 
 ## [Unreleased]
 
+### Upgrade notes
+- **A configuration with an agent served over `http` no longer loads.** It used
+  to load, but the agent protocol has no HTTP transport, so the proxy never
+  connected to the agent: it logged `Failed to initialize agent` once, at
+  startup or at a reload that added or changed the agent, and every call to the
+  agent then failed and followed the agent filter's `failure-mode` (`"closed"`
+  refused every request of the routes that used it with 503, and `"open"` sent
+  them on without the agent). `zentinel test`, startup and a reload now refuse
+  it, with a message that names the agent, whether or not a filter uses it.
+  Serve the agent over a `unix-socket` or `grpc`.
+
+### Fixed
+- **An agent served over `http` is refused when the configuration is loaded**
+  (#1011). Nothing reported such an agent when the configuration loaded, so
+  it looked attached while every call to it failed. The check covers the
+  agents of namespaces and services, and the schema reference no longer shows
+  an `http` transport.
+
 ## [26.12_16] - 2026-12-11
 
 **Crate version:** 0.6.83
