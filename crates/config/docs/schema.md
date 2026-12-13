@@ -533,7 +533,7 @@ body is read before an upstream is chosen, up to the route's body-size limit
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `#false` | Run the check |
-| `agent` | `string` | **required** | Guardrail agent to ask (over a Unix socket) |
+| `agent` | `string` | **required** | Guardrail agent to ask. It must be an agent served over a `unix-socket`: when `enabled`, a `grpc` agent here is refused at load, because guardrail events are not carried by gRPC (see [Guardrail agents](../../proxy/docs/inference.md#guardrail-agents)) |
 | `action` | `string` | `"log"` | When the agent flags the content: `block`, `warn` or `log` |
 | `block-status` | `int` | `400` | Status of the refusal when `action "block"` and the agent flags the content (also of a refusal for a body with no text to check, under `failure-mode "closed"`) |
 | `block-message` | `string` | - | Message of the refusal when `action "block"` and the agent flags the content |
@@ -560,7 +560,7 @@ logged and counted. See
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `enabled` | `bool` | `#false` | Run the check |
-| `agent` | `string` | **required** | Guardrail agent to ask (over a Unix socket) |
+| `agent` | `string` | **required** | Guardrail agent to ask. It must be an agent served over a `unix-socket`: when `enabled`, a `grpc` agent here is refused at load, because guardrail events are not carried by gRPC (see [Guardrail agents](../../proxy/docs/inference.md#guardrail-agents)) |
 | `action` | `string` | `"log"` | `block`: check the request and refuse one with PII in it. `log`: do not check the request; only log and count detections in streamed responses. `redact` is refused at load (not implemented) |
 | `block-status` | `int` | `400` | Status of the refusal when `action "block"` and PII is detected (also of a refusal for a body with no text to check, under `failure-mode "closed"`) |
 | `block-message` | `string` | - | Message of the refusal when `action "block"` and PII is detected |

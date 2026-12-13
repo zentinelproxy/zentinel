@@ -95,6 +95,7 @@ loaded; only startup refuses.
 | `builtin-handler` | Required when `service-type` is `builtin` |
 | `purge-scope` | `"namespace"` or `"all"`, and only with `builtin-handler "cache-purge"` |
 | `websocket-max-frame-size` | A byte count or size (`"4MB"`), from 1 byte to 16MB |
+| `inference.guardrails.prompt-injection.agent`, `inference.guardrails.pii-detection.agent` | Must reference an existing agent. When the guardrail is `enabled`, an agent served over `grpc` is an error, in every scope: guardrail events are sent to `unix-socket` agents only, so every call to a `grpc` agent would fail: the requests the guardrail checks would follow its `failure-mode`, and a `pii-detection` with `action "log"` would check no streamed response (see [Guardrail agents](../../proxy/docs/inference.md#guardrail-agents)). A guardrail that is not enabled is not checked, and an agent that only a filter uses may be `grpc` |
 | `static-files.root` | Required when `service-type` is `static` |
 
 ### Upstreams

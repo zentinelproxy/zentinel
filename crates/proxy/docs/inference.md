@@ -540,6 +540,35 @@ route "/v1/chat/completions" {
 }
 ```
 
+### Guardrail agents
+
+The `agent` of a guardrail must be served over a `unix-socket`. The proxy does
+not send guardrail events to a `grpc` agent: the gRPC `AgentResponse` message
+has no field for the guardrail's answer, so an agent's answer could not be
+carried back, and every call would fail.
+
+A configuration in which an enabled `prompt-injection` or `pii-detection` names
+a `grpc` agent is refused when it loads, at startup, on a reload and by
+`zentinel test`, at the top level and in a namespace or a service. The message
+names the route, the guardrail and the agent. Such a configuration used to
+load: each check then failed, with an error in the log, and followed the
+guardrail's `failure-mode`, so `closed` refused every request the guardrail
+checks with `503` and `open` forwarded it without the check (a `pii-detection`
+with `action "log"` checked no streamed response, and its `failure-mode` does
+not apply), and nothing said so when the configuration was loaded. To fix it,
+serve the agent over a `unix-socket`:
+
+```kdl
+agent "guardrail-agent" {
+    type "guardrail"
+    unix-socket "/var/run/guardrail.sock"
+}
+```
+
+A guardrail that is not enabled is not checked, and an agent that only an
+agent filter uses may stay on `grpc`. The agent protocol documents the
+transports: [Transport Options](../../agent-protocol/docs/v2/transports.md).
+
 ### Prompt check
 
 The `prompt-injection` check is made on the request body. On a route that
@@ -562,10 +591,10 @@ check is made on the body as the client sent it:
   the `content` of `messages` (a string, or the `text` of the parts of an
   array; other parts are left out), else `prompt`, else the first of `input`
   (a string, or an array of strings), `text`, `query` and `question` that is
-  a string. Over a Unix socket only: guardrail events are not carried by
-  gRPC agents. A Unix socket message is at most 16 MiB, so a body whose text
-  is larger than that cannot be sent to the agent, and the check does not
-  complete (`failure-mode` applies).
+  a string. Over a Unix socket only (see
+  [Guardrail agents](#guardrail-agents)). A Unix socket message is at most
+  16 MiB, so a body whose text is larger than that cannot be sent to the
+  agent, and the check does not complete (`failure-mode` applies).
 - A request without a body is forwarded and not checked. Nor is a proxied
   MCP tool call. A WebSocket upgrade request that carries a body is checked
   like any other.

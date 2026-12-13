@@ -33,6 +33,14 @@ message has no WebSocket decision, so an answer to a frame could not be
 carried back, and the pool fails the call. The proxy's configuration refuses a
 `grpc` agent that subscribes to `websocket-frame`.
 
+Nor is a gRPC agent sent `GuardrailInspect` events: the gRPC `AgentResponse`
+message has no field for the guardrail's answer (a Unix socket agent returns it
+in `routing_metadata["guardrail_response"]`), and the pool fails the call. A
+reverse connection is refused too, and no configuration uses one for a
+guardrail. The proxy's configuration refuses a route whose enabled guardrail
+(`prompt-injection` or `pii-detection`) names a `grpc` agent; serve the agent
+over a Unix socket. An agent that only a filter uses may stay on gRPC.
+
 ### Client Setup
 
 ```rust

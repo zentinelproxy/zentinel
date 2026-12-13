@@ -464,6 +464,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Validating WebSocket frame subscriptions");
     validate_websocket_frame_transports(config, &mut errors);
 
+    // Validate which agents may serve a guardrail
+    trace!("Validating guardrail agent transports");
+    validate_guardrail_agent_transports(config, &mut errors);
+
     // Validate duplicates
     trace!("Checking for duplicates");
     validate_duplicates(config, &mut errors);
@@ -1610,6 +1614,80 @@ fn validate_websocket_frame_transports(config: &Config, errors: &mut Vec<String>
     }
 }
 
+/// Refuse an enabled guardrail whose agent is served over `grpc`, in every
+/// scope.
+///
+/// The proxy does not send guardrail inspections to a gRPC agent: the gRPC
+/// `AgentResponse` message has no field for the guardrail's answer, and the
+/// agent pool fails every inspection sent to one
+/// (`V2Transport::send_guardrail_inspect` in
+/// `crates/agent-protocol/src/v2/pool.rs`, which refuses gRPC; relax both
+/// together). Left alone, every call is a failed call, and the guardrail's
+/// `failure-mode` decides each request the guardrail checks: `"closed"`
+/// refuses it with `503` and `"open"` forwards it without the check. Nothing is reported when the
+/// configuration loads, only the failed call of each request, so the
+/// guardrail looks attached.
+///
+/// The agent is found as the proxy finds it: from the route's scope, as
+/// lowering resolves a name (see [`crate::scopes::resolve_agent`]), or, in a
+/// lowered configuration, at the top level under its qualified id. A name
+/// that resolves to no agent is reported by [`validate_route_references`].
+///
+/// Each reference is reported, so the message can say which guardrail of which
+/// route fails and what happens to its requests, which depends on that
+/// guardrail's setting. An agent that several guardrails name is reported once
+/// for each; one change of its transport clears them all.
+///
+/// A `grpc` address that the pool uses as a Unix socket is not refused, as for
+/// [`validate_websocket_frame_transports`] (see [`grpc_address_is_a_unix_socket`]),
+/// and neither is an agent that only a filter uses: a filter's events can be
+/// sent over gRPC. A guardrail that is not enabled never calls its agent, so it
+/// is not checked.
+fn validate_guardrail_agent_transports(config: &Config, errors: &mut Vec<String>) {
+    for (scope, route) in scoped_routes(config) {
+        for guardrail in route_guardrail_agents(route) {
+            let agent = crate::scopes::resolve_agent(config, guardrail.agent, &scope)
+                // A lowered configuration has the agents of namespaces and
+                // services at the top level, under the qualified ids its
+                // routes name them by.
+                .or_else(|| config.agents.iter().find(|a| a.id == guardrail.agent));
+            let Some(agent) = agent else {
+                continue;
+            };
+            // One arm for each transport, so a new one has to be considered.
+            let refused = match &agent.transport {
+                crate::AgentTransport::Grpc { address, .. } => {
+                    !grpc_address_is_a_unix_socket(address)
+                }
+                // A `unix-socket` agent is sent guardrail inspections.
+                crate::AgentTransport::UnixSocket { .. } => false,
+                // An `http` agent is refused for its transport alone
+                // (`validate_agent_transports`).
+                crate::AgentTransport::Http { .. } => false,
+            };
+            if !refused {
+                continue;
+            }
+            let effect = if guardrail.failure_mode_applies {
+                "each request the guardrail checks would follow its failure-mode (refused \
+                 with 503 under \"closed\", sent on unchecked under \"open\")"
+            } else {
+                "no streamed response of the route would be checked (a failed check is \
+                 only logged, and the guardrail's failure-mode does not apply to it)"
+            };
+            errors.push(format!(
+                "{} enables the `{}` guardrail with agent '{}', which is served over a grpc \
+                 transport: the proxy does not send guardrail inspections over grpc (the \
+                 answer could not be carried back), so every call to the agent would fail and \
+                 {effect}. Serve the agent over a unix-socket.",
+                route_place(&scope, route),
+                guardrail.name,
+                guardrail.agent,
+            ));
+        }
+    }
+}
+
 /// Whether the agent pool uses a `grpc` agent's `address` as a Unix socket,
 /// and not as a gRPC endpoint: it starts with `unix:` or `/`, or ends with
 /// `.sock`.
@@ -2017,10 +2095,23 @@ fn route_upstream_references(route: &RouteConfig) -> Vec<(&'static str, &str)> {
     references
 }
 
-/// The agents a route names, each with what it is for: the guardrails that are
-/// enabled. A guardrail that is not enabled never calls its agent.
-fn route_agent_references(route: &RouteConfig) -> Vec<(&'static str, &str)> {
-    let mut references = Vec::new();
+/// An enabled guardrail of a route and the agent it names.
+struct GuardrailAgent<'a> {
+    /// The guardrail, as the configuration names it.
+    name: &'static str,
+    /// The agent, as the route names it.
+    agent: &'a str,
+    /// Whether a failed call to the agent is decided by the guardrail's
+    /// `failure-mode`. It is not for a `pii-detection` that only logs: that
+    /// one checks streamed responses after they were sent, and logs a failed
+    /// check.
+    failure_mode_applies: bool,
+}
+
+/// The enabled guardrails of a route, each with its agent. A guardrail that is
+/// not enabled never calls its agent.
+fn route_guardrail_agents(route: &RouteConfig) -> Vec<GuardrailAgent<'_>> {
+    let mut guardrail_agents = Vec::new();
     if let Some(guardrails) = route
         .inference
         .as_ref()
@@ -2028,16 +2119,33 @@ fn route_agent_references(route: &RouteConfig) -> Vec<(&'static str, &str)> {
     {
         if let Some(prompt_injection) = guardrails.prompt_injection.as_ref() {
             if prompt_injection.enabled {
-                references.push(("guardrails agent", prompt_injection.agent.as_str()));
+                guardrail_agents.push(GuardrailAgent {
+                    name: "prompt-injection",
+                    agent: prompt_injection.agent.as_str(),
+                    failure_mode_applies: true,
+                });
             }
         }
         if let Some(pii_detection) = guardrails.pii_detection.as_ref() {
             if pii_detection.enabled {
-                references.push(("guardrails agent", pii_detection.agent.as_str()));
+                guardrail_agents.push(GuardrailAgent {
+                    name: "pii-detection",
+                    agent: pii_detection.agent.as_str(),
+                    failure_mode_applies: pii_detection.action == crate::PiiAction::Block,
+                });
             }
         }
     }
-    references
+    guardrail_agents
+}
+
+/// The agents a route names, each with what it is for: the guardrails that are
+/// enabled. A guardrail that is not enabled never calls its agent.
+fn route_agent_references(route: &RouteConfig) -> Vec<(&'static str, &str)> {
+    route_guardrail_agents(route)
+        .into_iter()
+        .map(|guardrail| ("guardrails agent", guardrail.agent))
+        .collect()
 }
 
 /// The upstreams and agents a route names besides its `upstream` and
@@ -3864,6 +3972,448 @@ mod tests {
         }
     }
 
+    /// The proxy sends no guardrail inspection to a gRPC agent, so a guardrail
+    /// that names one made every call a failed call: the guardrail's
+    /// `failure-mode "closed"` refused every request with `503`, `"open"`
+    /// forwarded every request unchecked, and nothing said so when the
+    /// configuration loaded.
+    mod a_guardrail_needs_an_agent_over_a_transport_that_carries_it {
+        use super::*;
+
+        const GRPC: &str = "grpc address=\"http://127.0.0.1:50051\"";
+        const UNIX: &str = "unix-socket \"/tmp/guard.sock\"";
+
+        /// An agent block.
+        fn agent(id: &str, transport: &str) -> String {
+            format!("    agent \"{id}\" {{\n      type \"guardrail\"\n      {transport}\n    }}\n")
+        }
+
+        /// An inference route whose `guardrails` block is `guardrails`.
+        fn route(id: &str, guardrails: &str) -> String {
+            format!(
+                "    route \"{id}\" {{\n      matches {{ path-prefix \"/{id}\" }}\n      \
+                 upstream \"b\"\n      service-type \"inference\"\n      inference {{\n        \
+                 provider \"generic\"\n        guardrails {{\n          {guardrails}\n        \
+                 }}\n      }}\n    }}\n"
+            )
+        }
+
+        fn prompt(agent: &str) -> String {
+            format!("prompt-injection {{ enabled #true; agent \"{agent}\" }}")
+        }
+
+        fn pii(agent: &str, action: &str) -> String {
+            format!("pii-detection {{ enabled #true; agent \"{agent}\"; action \"{action}\" }}")
+        }
+
+        /// A document with the given top-level routes and agents, and `rest`
+        /// after them: filters, namespaces.
+        fn document(routes: &str, agents: &str, rest: &str) -> String {
+            format!(
+                "system {{\n  workers 2\n}}\n\
+                 listeners {{\n  listener \"http\" {{\n    address \"127.0.0.1:8080\"\n  }}\n}}\n\
+                 upstreams {{\n  upstream \"b\" {{\n    target \"127.0.0.1:9000\"\n  }}\n}}\n\
+                 routes {{\n{routes}}}\nagents {{\n{agents}}}\n{rest}"
+            )
+        }
+
+        /// The document with one route `chat` and one agent `guard`.
+        fn simple(guardrails: &str, transport: &str) -> String {
+            document(&route("chat", guardrails), &agent("guard", transport), "")
+        }
+
+        fn rejection(kdl: &str) -> String {
+            Config::from_kdl(kdl)
+                .expect("should parse")
+                .validate()
+                .expect_err("a guardrail whose agent cannot be sent inspections must not validate")
+                .to_string()
+        }
+
+        /// The document validates as written and as lowered.
+        fn accepted(kdl: &str) {
+            let config = Config::from_kdl(kdl).expect("should parse");
+            assert!(config.validate().is_ok(), "{:?}", config.validate());
+            let lowered = config.lower_scopes();
+            assert!(lowered.validate().is_ok(), "{:?}", lowered.validate());
+        }
+
+        fn reports(message: &str) -> usize {
+            message.matches("guardrail with agent").count()
+        }
+
+        #[test]
+        fn a_grpc_agent_of_the_prompt_guardrail_is_refused() {
+            let message = rejection(&simple(&prompt("guard"), GRPC));
+            for expected in [
+                "Route 'chat'",
+                "`prompt-injection` guardrail",
+                "agent 'guard'",
+                "grpc",
+                "does not send guardrail inspections over grpc",
+                "failure-mode",
+                "503",
+                "unchecked",
+                "unix-socket",
+            ] {
+                assert!(
+                    message.contains(expected),
+                    "error should contain {expected:?}, got: {message}"
+                );
+            }
+            assert_eq!(reports(&message), 1, "{message}");
+        }
+
+        #[test]
+        fn a_grpc_agent_of_the_pii_guardrail_is_refused() {
+            let message = rejection(&simple(&pii("guard", "block"), GRPC));
+            for expected in [
+                "Route 'chat'",
+                "`pii-detection` guardrail",
+                "agent 'guard'",
+                "failure-mode",
+                "503",
+                "unix-socket",
+            ] {
+                assert!(
+                    message.contains(expected),
+                    "error should contain {expected:?}, got: {message}"
+                );
+            }
+            assert_eq!(reports(&message), 1, "{message}");
+        }
+
+        /// A `pii-detection` that only logs checks streamed responses after
+        /// they were sent; a failed check is logged, and `failure-mode` does
+        /// not apply to it.
+        #[test]
+        fn a_pii_guardrail_that_only_logs_says_what_it_would_not_check() {
+            let message = rejection(&simple(&pii("guard", "log"), GRPC));
+            assert!(
+                message.contains("no streamed response of the route would be checked"),
+                "{message}"
+            );
+            assert!(message.contains("does not apply"), "{message}");
+            assert!(!message.contains("503"), "{message}");
+        }
+
+        #[test]
+        fn a_guardrail_that_is_not_enabled_is_accepted() {
+            accepted(&simple(
+                "prompt-injection { enabled #false; agent \"guard\" }\n          \
+                 pii-detection { enabled #false; agent \"guard\"; action \"block\" }",
+                GRPC,
+            ));
+        }
+
+        /// Only an enabled guardrail is looked at: of two guardrails that name
+        /// a gRPC agent, the one that is not enabled adds nothing.
+        #[test]
+        fn only_the_enabled_guardrail_is_reported() {
+            let message = rejection(&simple(
+                "prompt-injection { enabled #false; agent \"guard\" }\n          \
+                 pii-detection { enabled #true; agent \"guard\"; action \"block\" }",
+                GRPC,
+            ));
+            assert_eq!(reports(&message), 1, "{message}");
+            assert!(message.contains("`pii-detection` guardrail"), "{message}");
+        }
+
+        /// An agent that only a filter uses may be served over gRPC, whatever
+        /// other guardrails the route has.
+        #[test]
+        fn a_grpc_agent_that_only_a_filter_uses_is_accepted() {
+            let route = "    route \"chat\" {\n      matches { path-prefix \"/\" }\n      \
+                         upstream \"b\"\n      filters \"moderate\"\n      \
+                         service-type \"inference\"\n      inference {\n        \
+                         provider \"generic\"\n        guardrails {\n          \
+                         prompt-injection { enabled #true; agent \"guard\" }\n        }\n      }\n    }\n";
+            let kdl = document(
+                route,
+                &(agent("guard", UNIX) + &agent("moderator", GRPC)),
+                "filters {\n  filter \"moderate\" {\n    type \"agent\"\n    \
+                 agent \"moderator\"\n    failure-mode \"closed\"\n  }\n}\n",
+            );
+            accepted(&kdl);
+        }
+
+        #[test]
+        fn a_unix_socket_agent_is_accepted() {
+            accepted(&simple(
+                &format!("{}\n          {}", prompt("guard"), pii("guard", "block")),
+                UNIX,
+            ));
+        }
+
+        /// The agent pool uses a `grpc` address as a Unix socket when it starts
+        /// with `unix:` or `/`, or ends with `.sock`, and the agent is then sent
+        /// guardrail inspections.
+        #[test]
+        fn a_grpc_agent_whose_address_is_used_as_a_unix_socket_is_accepted() {
+            for address in [
+                "unix:/run/guard.sock",
+                "unix:guard",
+                "/run/guard",
+                "guard.sock",
+            ] {
+                accepted(&simple(
+                    &format!("{}\n          {}", prompt("guard"), pii("guard", "block")),
+                    &format!("grpc address=\"{address}\""),
+                ));
+            }
+        }
+
+        #[test]
+        fn a_grpc_agent_with_a_network_address_is_refused() {
+            for address in [
+                "http://127.0.0.1:50051",
+                "https://agent.internal:50051",
+                "127.0.0.1:50051",
+                "localhost:50051",
+                // `.sock` and `unix:` inside the address, not at its ends.
+                "http://127.0.0.1:50051/x.sock/y",
+                "http://127.0.0.1:50051/unix:x",
+            ] {
+                let message = rejection(&simple(
+                    &prompt("guard"),
+                    &format!("grpc address=\"{address}\""),
+                ));
+                assert_eq!(reports(&message), 1, "{address}: {message}");
+            }
+        }
+
+        /// An `http` agent is refused for its transport alone
+        /// (`the_http_transport_is_refused`); this check adds nothing to it.
+        #[test]
+        fn an_http_agent_gets_the_transport_error_only() {
+            let message = rejection(&simple(
+                &prompt("guard"),
+                "http url=\"http://127.0.0.1:8080/agent\"",
+            ));
+            assert!(message.contains("uses the http transport"), "{message}");
+            assert_eq!(reports(&message), 0, "{message}");
+        }
+
+        /// A name that resolves to no agent is the reference error's to report.
+        #[test]
+        fn a_name_that_resolves_to_no_agent_gets_the_reference_error_only() {
+            let message = rejection(&simple(&prompt("missing"), GRPC));
+            assert!(message.contains("agent 'missing'"), "{message}");
+            assert!(message.contains("doesn't exist"), "{message}");
+            assert_eq!(reports(&message), 0, "{message}");
+        }
+
+        /// Each guardrail of each route that names the agent is reported, with
+        /// its route: what happens to a request is that guardrail's setting,
+        /// and the route is where the operator looks. Changing the agent's
+        /// transport clears them all.
+        #[test]
+        fn each_enabled_guardrail_that_names_the_agent_is_reported_with_its_route() {
+            let routes = route(
+                "chat",
+                &format!("{}\n          {}", prompt("guard"), pii("guard", "block")),
+            ) + &route("embed", &prompt("guard"));
+            let message = rejection(&document(&routes, &agent("guard", GRPC), ""));
+            assert_eq!(reports(&message), 3, "{message}");
+            assert_eq!(message.matches("Route 'chat'").count(), 2, "{message}");
+            assert_eq!(message.matches("Route 'embed'").count(), 1, "{message}");
+        }
+
+        /// The document of `simple` with a namespace `api` and its service
+        /// `users`, each with a route and an agent of its own.
+        fn scoped(ns_transport: &str, svc_transport: &str) -> String {
+            let namespaces = format!(
+                "namespace \"api\" {{\n  agents {{\n{}  }}\n  routes {{\n{}  }}\n  \
+                 service \"users\" {{\n    agents {{\n{}    }}\n    routes {{\n{}    }}\n  }}\n}}\n",
+                agent("ns-guard", ns_transport),
+                route("chat", &prompt("ns-guard")),
+                agent("svc-guard", svc_transport),
+                route("chat", &pii("svc-guard", "block")),
+            );
+            document(
+                &route("chat", &prompt("guard")),
+                &agent("guard", UNIX),
+                &namespaces,
+            )
+        }
+
+        /// Namespace and service routes are routes too.
+        #[test]
+        fn namespace_and_service_routes_are_checked() {
+            let message = rejection(&scoped(GRPC, GRPC));
+            assert_eq!(reports(&message), 2, "{message}");
+            for place in [
+                "Route 'chat' in namespace 'api' enables the `prompt-injection` guardrail \
+                 with agent 'ns-guard'",
+                "Route 'chat' in service 'api:users' enables the `pii-detection` guardrail \
+                 with agent 'svc-guard'",
+            ] {
+                assert!(message.contains(place), "{place}: {message}");
+            }
+
+            accepted(&scoped(UNIX, UNIX));
+            // Each one alone.
+            assert_eq!(reports(&rejection(&scoped(GRPC, UNIX))), 1);
+            assert_eq!(reports(&rejection(&scoped(UNIX, GRPC))), 1);
+        }
+
+        /// `ConfigManager` validates the lowered configuration, where the
+        /// agents of namespaces and services are at the top level under their
+        /// qualified ids, and the routes name them by those ids. Each
+        /// reference is reported once, with the id it names.
+        #[test]
+        fn a_lowered_configuration_reports_each_reference_once() {
+            let lowered = Config::from_kdl(&scoped(GRPC, GRPC))
+                .expect("should parse")
+                .lower_scopes();
+            let message = lowered
+                .validate()
+                .expect_err("the lowered configuration is checked too")
+                .to_string();
+            assert_eq!(reports(&message), 2, "{message}");
+            for id in ["agent 'api:ns-guard'", "agent 'api:users:svc-guard'"] {
+                assert_eq!(message.matches(id).count(), 1, "{id}: {message}");
+            }
+
+            let lowered = Config::from_kdl(&scoped(UNIX, UNIX))
+                .expect("should parse")
+                .lower_scopes();
+            assert!(lowered.validate().is_ok(), "{:?}", lowered.validate());
+        }
+
+        /// A document with a top-level route `top` that names `top_ref`, and a
+        /// route `chat` in the namespace `api` that names `api_ref`. The agent
+        /// `guard` is defined at the top level, in `api`, and in `shared`, a
+        /// namespace that exports it, each with its transport; `None` leaves
+        /// it out.
+        fn resolution_document(
+            (top_agent, api_agent, shared_agent): (Option<&str>, Option<&str>, Option<&str>),
+            (top_ref, api_ref): (&str, &str),
+        ) -> String {
+            let agents = |transport: Option<&str>| {
+                transport.map_or(String::new(), |t| {
+                    format!("  agents {{\n{}  }}\n", agent("guard", t))
+                })
+            };
+            let exports = shared_agent.map_or("", |_| "  exports {\n    agents \"guard\"\n  }\n");
+            let rest = format!(
+                "namespace \"api\" {{\n{}  routes {{\n{}  }}\n}}\n\
+                 namespace \"shared\" {{\n{}{exports}}}\n",
+                agents(api_agent),
+                route("chat", &prompt(api_ref)),
+                agents(shared_agent),
+            );
+            document(
+                &route("top", &prompt(top_ref)),
+                &top_agent.map_or(String::new(), |t| agent("guard", t)),
+                &rest,
+            )
+        }
+
+        /// A route finds its agent as lowering does: its own scope's first,
+        /// then what namespaces export, then the top level's, and a qualified
+        /// id names exactly one. The configuration is refused, or accepted, the
+        /// same way after it is lowered.
+        #[test]
+        fn a_name_finds_the_agent_lowering_resolves_it_to() {
+            // (top-level, `api` and `shared` agents), (the two routes' names),
+            // how many of the two routes are refused, and why.
+            let cases = [
+                (
+                    (Some(GRPC), Some(UNIX), None),
+                    ("guard", "guard"),
+                    1,
+                    "a namespace route is given the namespace's agent, not the top level's",
+                ),
+                (
+                    (Some(UNIX), Some(GRPC), None),
+                    ("guard", "guard"),
+                    1,
+                    "a top-level route is not given the namespace's agent",
+                ),
+                (
+                    (Some(GRPC), None, None),
+                    ("guard", "guard"),
+                    2,
+                    "a namespace route is given the top level's agent when it has none",
+                ),
+                (
+                    (None, None, Some(GRPC)),
+                    ("shared:guard", "guard"),
+                    2,
+                    "an exported agent, by its qualified id and by its name",
+                ),
+                (
+                    (Some(UNIX), None, Some(GRPC)),
+                    ("guard", "guard"),
+                    1,
+                    "an exported agent comes before the top level's, in a namespace",
+                ),
+                (
+                    (Some(GRPC), None, Some(UNIX)),
+                    ("guard", "guard"),
+                    1,
+                    "the top level's agent is not the exported one, at the top level",
+                ),
+                (
+                    (Some(UNIX), Some(GRPC), None),
+                    ("api:guard", "guard"),
+                    2,
+                    "a qualified id names the namespace's agent",
+                ),
+                (
+                    (Some(GRPC), Some(UNIX), None),
+                    ("api:guard", "guard"),
+                    0,
+                    "a qualified id does not name the top level's agent",
+                ),
+            ];
+            let reported = |config: &Config| {
+                config
+                    .validate()
+                    .err()
+                    .map_or(0, |error| reports(&error.to_string()))
+            };
+            for (agents, references, expected, what) in cases {
+                let config = Config::from_kdl(&resolution_document(agents, references))
+                    .expect("should parse");
+                assert_eq!(reported(&config), expected, "as written: {what}");
+                assert_eq!(
+                    reported(&config.lower_scopes()),
+                    expected,
+                    "lowered: {what}"
+                );
+                if expected == 0 {
+                    assert!(config.validate().is_ok(), "as written: {what}");
+                    assert!(config.lower_scopes().validate().is_ok(), "lowered: {what}");
+                }
+            }
+        }
+
+        /// A configuration read from JSON gets the same check.
+        #[test]
+        fn a_json_config_gets_the_same_check() {
+            let kdl = simple(&prompt("guard"), UNIX);
+            let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+            Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect("a unix-socket agent may serve a guardrail");
+
+            value["agents"][0]["transport"] =
+                serde_json::json!({ "grpc": { "address": "http://127.0.0.1:50051", "tls": null } });
+            let error = Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("a gRPC agent may not")
+                .to_string();
+            assert!(
+                error.contains("does not send guardrail inspections over grpc"),
+                "{error}"
+            );
+        }
+    }
+
     /// `min-version` above `max-version` leaves no protocol to serve. The
     /// proxy used to log a warning and enable both TLS 1.2 and 1.3.
     mod tls_version_range {
@@ -4449,12 +4999,12 @@ mod tests {
             agents {{
                 agent "guard" {{
                     type "auth"
-                    grpc address="http://127.0.0.1:50051"
+                    unix-socket path="/tmp/guard.sock"
                     events "request_headers"
                 }}
                 agent "legacy:guard" {{
                     type "auth"
-                    grpc address="http://127.0.0.1:50055"
+                    unix-socket path="/tmp/legacy-guard.sock"
                     events "request_headers"
                 }}
             }}
@@ -4465,7 +5015,7 @@ mod tests {
                 agents {{
                     agent "scanner" {{
                         type "auth"
-                        grpc address="http://127.0.0.1:50053"
+                        unix-socket path="/tmp/scanner.sock"
                         events "request_headers"
                     }}
                 }}
@@ -4481,7 +5031,7 @@ mod tests {
                 agents {{
                     agent "auth" {{
                         type "auth"
-                        grpc address="http://127.0.0.1:50052"
+                        unix-socket path="/tmp/auth.sock"
                         events "request_headers"
                     }}
                 }}
@@ -4503,7 +5053,7 @@ mod tests {
                     agents {{
                         agent "scan" {{
                             type "auth"
-                            grpc address="http://127.0.0.1:50054"
+                            unix-socket path="/tmp/scan.sock"
                             events "request_headers"
                         }}
                     }}

@@ -434,6 +434,15 @@ impl V2Transport {
     }
 
     /// Send a guardrail inspect event.
+    ///
+    /// Not over gRPC: the gRPC `AgentResponse` message has no field for the
+    /// guardrail's answer (`routing_metadata["guardrail_response"]` on the
+    /// Unix socket), so an agent's answer could not be carried back, and the
+    /// gRPC client has no call for the event. Nor over a reverse connection,
+    /// which no configuration uses for a guardrail. The zentinel-config crate
+    /// refuses a configuration in which an enabled guardrail names a gRPC
+    /// agent (`validate_guardrail_agent_transports` in
+    /// `crates/config/src/validation.rs`); relax both together.
     pub async fn send_guardrail_inspect(
         &self,
         correlation_id: &str,
@@ -2560,7 +2569,7 @@ impl std::fmt::Debug for AgentPool {
 /// The zentinel-config crate repeats this rule in
 /// `grpc_address_is_a_unix_socket` (`crates/config/src/validation.rs`) to
 /// tell which `grpc` agents it refuses when they subscribe to WebSocket
-/// frames; change both together.
+/// frames or serve a guardrail; change both together.
 fn is_uds_endpoint(endpoint: &str) -> bool {
     endpoint.starts_with("unix:") || endpoint.starts_with('/') || endpoint.ends_with(".sock")
 }

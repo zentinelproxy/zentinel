@@ -124,6 +124,18 @@ for details.
 ## [Unreleased]
 
 ### Upgrade notes
+- **A configuration whose guardrail names an agent served over `grpc` no longer
+  loads.** It used to load, but the proxy cannot send guardrail events over
+  gRPC (the gRPC `AgentResponse` message has no field for the guardrail's
+  answer), so every call to the agent failed, with an error in the log, and
+  followed the guardrail's `failure-mode`: `"closed"` refused every request the
+  guardrail checks with 503 and `"open"` sent it on without the check (a
+  `pii-detection` that only logs checked no streamed response). `zentinel
+  test`, startup and a reload now refuse an enabled `prompt-injection` or
+  `pii-detection` whose agent is served over `grpc`, with a message that names
+  the route, the guardrail and the agent. Serve the agent over a `unix-socket`.
+  A guardrail that is not enabled, and an agent that only an agent filter uses,
+  are not affected.
 - **A configuration with an agent served over `http` no longer loads.** It used
   to load, but the agent protocol has no HTTP transport, so the proxy never
   connected to the agent: it logged `Failed to initialize agent` once, at
@@ -135,6 +147,12 @@ for details.
   Serve the agent over a `unix-socket` or `grpc`.
 
 ### Fixed
+- **A guardrail whose agent is served over `grpc` is refused when the
+  configuration is loaded** (#1013). Guardrail events are not carried by
+  gRPC, so every check failed and followed the guardrail's `failure-mode`, and
+  nothing reported it when the configuration loaded. The check covers the
+  guardrails of namespaces and services, and `ai-guardrails.kdl` now serves its
+  guardrail agents over a `unix-socket`.
 - **An agent served over `http` is refused when the configuration is loaded**
   (#1011). Nothing reported such an agent when the configuration loaded, so
   it looked attached while every call to it failed. The check covers the
