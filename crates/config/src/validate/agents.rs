@@ -10,6 +10,9 @@ use crate::filters::Filter;
 use crate::Config;
 
 /// Validate agent connectivity
+///
+/// Run [`Config::validate`] first, as `zentinel validate` does. An agent served
+/// over the `http` transport, which it refuses, is not reported here.
 pub async fn validate_agents(config: &Config) -> ValidationResult {
     let mut result = ValidationResult::new();
 
@@ -58,9 +61,11 @@ pub async fn validate_agents(config: &Config) -> ValidationResult {
                 AgentTransport::Grpc { address, .. } => {
                     validate_grpc_address(&mut result, agent_id, address);
                 }
-                AgentTransport::Http { url, .. } => {
-                    validate_http_url(&mut result, agent_id, url);
-                }
+                // `Config::validate` refuses an `http` agent (`validate_agent_transports`
+                // in `crates/config/src/validation.rs`) and `zentinel validate` calls it
+                // before this function, so there is no URL to check. A caller that
+                // skips `Config::validate` gets no finding for such an agent here.
+                AgentTransport::Http { .. } => {}
             }
         }
     }
@@ -96,15 +101,8 @@ pub async fn validate_agents(config: &Config) -> ValidationResult {
                     )));
                 }
             }
-            AgentTransport::Http { url, .. } => {
-                // Validate URL format even for unreferenced agents
-                if !is_valid_http_url(url) {
-                    result.add_warning(ValidationWarning::new(format!(
-                        "Agent '{}' has invalid HTTP URL format: '{}'",
-                        agent_config.id, url
-                    )));
-                }
-            }
+            // Refused by `Config::validate`, as above.
+            AgentTransport::Http { .. } => {}
         }
     }
 
@@ -169,28 +167,6 @@ fn validate_grpc_address(result: &mut ValidationResult, agent_id: &str, address:
 fn is_valid_grpc_address(address: &str) -> bool {
     // gRPC addresses should be valid HTTP(S) URLs
     if let Ok(url) = url::Url::parse(address) {
-        matches!(url.scheme(), "http" | "https") && url.host().is_some()
-    } else {
-        false
-    }
-}
-
-/// Validate HTTP URL format
-fn validate_http_url(result: &mut ValidationResult, agent_id: &str, url_str: &str) {
-    if !is_valid_http_url(url_str) {
-        result.add_error(ValidationError::new(
-            ErrorCategory::Agent,
-            format!(
-                "Agent '{}' has invalid HTTP URL: '{}'. Expected format: 'http://host:port/path' or 'https://host:port/path'",
-                agent_id, url_str
-            ),
-        ));
-    }
-}
-
-/// Check if an HTTP URL is valid
-fn is_valid_http_url(url_str: &str) -> bool {
-    if let Ok(url) = url::Url::parse(url_str) {
         matches!(url.scheme(), "http" | "https") && url.host().is_some()
     } else {
         false
@@ -366,57 +342,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_validate_http_invalid_url() {
-        let mut config = Config::default_for_testing();
-        config.routes = vec![test_route_with_filter("http-filter")];
-        config.filters.insert(
-            "http-filter".to_string(),
-            FilterConfig::new("http-filter", Filter::Agent(AgentFilter::new("http-agent"))),
-        );
-        config.agents.push(test_agent_config(
-            "http-agent",
-            AgentTransport::Http {
-                url: "not-a-valid-url".to_string(),
-                tls: None,
-            },
-        ));
-
-        let result = validate_agents(&config).await;
-
-        assert!(!result.errors.is_empty());
-        assert!(result
-            .errors
-            .iter()
-            .any(|e| e.message.contains("invalid HTTP URL")));
-    }
-
-    #[tokio::test]
-    async fn test_validate_http_valid_url() {
-        let mut config = Config::default_for_testing();
-        config.routes = vec![test_route_with_filter("http-filter")];
-        config.filters.insert(
-            "http-filter".to_string(),
-            FilterConfig::new("http-filter", Filter::Agent(AgentFilter::new("http-agent"))),
-        );
-        config.agents.push(test_agent_config(
-            "http-agent",
-            AgentTransport::Http {
-                url: "http://localhost:8080/agent".to_string(),
-                tls: None,
-            },
-        ));
-
-        let result = validate_agents(&config).await;
-
-        // Should have no errors (URL format is valid)
-        assert!(
-            result.errors.is_empty(),
-            "Expected no errors but got: {:?}",
-            result.errors
-        );
-    }
-
     #[test]
     fn test_is_valid_grpc_address() {
         // Valid addresses
@@ -428,20 +353,5 @@ mod tests {
         assert!(!is_valid_grpc_address("localhost:50051")); // Missing scheme
         assert!(!is_valid_grpc_address("invalid"));
         assert!(!is_valid_grpc_address("ftp://localhost:21")); // Wrong scheme
-    }
-
-    #[test]
-    fn test_is_valid_http_url() {
-        // Valid URLs
-        assert!(is_valid_http_url("http://localhost:8080/agent"));
-        assert!(is_valid_http_url(
-            "https://agent.example.com/api/v1/process"
-        ));
-        assert!(is_valid_http_url("http://192.168.1.100:8080"));
-
-        // Invalid URLs
-        assert!(!is_valid_http_url("localhost:8080/agent")); // Missing scheme
-        assert!(!is_valid_http_url("not-a-url"));
-        assert!(!is_valid_http_url("ftp://files.example.com")); // Wrong scheme
     }
 }
