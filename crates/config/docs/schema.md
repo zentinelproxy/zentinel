@@ -1535,7 +1535,7 @@ External processing agent configuration.
 |----------|------|---------|-------------|
 | `id` | `string` | **required** | Unique agent identifier |
 | `type` | `string` | **required** | Agent type: `waf`, `auth`, `rate-limit`, `custom` |
-| `unix-socket`, `grpc`, `http` | `AgentTransport` | one is **required** | Transport, written directly in the agent block (see [AgentTransport](#agenttransport)) |
+| `unix-socket`, `grpc` | `AgentTransport` | one is **required** | Transport, written directly in the agent block (see [AgentTransport](#agenttransport)) |
 | `events` | `[string]` | **required** | Events to handle |
 | `timeout-ms` | `u64` | `1000` | Call timeout (must be > 0) |
 | `connect-timeout-ms` | `u64` | `5000` | Longest a new connection waits for the agent to accept it and answer the handshake (must be > 0). An agent that does not answer is not used and is reconnected in the background; its filters follow their `failure-mode` |
@@ -1557,6 +1557,10 @@ block around it is not read, and the agent is refused with `requires a
 transport`. `tls` takes `ca-cert`, `client-cert` and `client-key`, and only
 with an `https://` address.
 
+An `http { url "..." }` transport is refused when the configuration is
+loaded: the agent protocol has no HTTP transport, so the proxy could never
+connect to such an agent.
+
 ```kdl
 // Unix socket
 unix-socket "/var/run/agent.sock"
@@ -1564,14 +1568,6 @@ unix-socket "/var/run/agent.sock"
 // gRPC
 grpc {
     address "https://localhost:50051"
-    tls {
-        ca-cert "/etc/ssl/certs/ca.crt"
-    }
-}
-
-// HTTP
-http {
-    url "https://localhost:8080/agent"
     tls {
         ca-cert "/etc/ssl/certs/ca.crt"
     }

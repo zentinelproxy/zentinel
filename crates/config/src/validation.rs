@@ -456,6 +456,10 @@ pub fn validate_config_semantics(config: &Config) -> Result<(), validator::Valid
     trace!("Validating agents");
     validate_agents(config, &mut errors);
 
+    // Validate the transports agents are served over
+    trace!("Validating agent transports");
+    validate_agent_transports(config, &mut errors);
+
     // Validate which agents may subscribe to WebSocket frames
     trace!("Validating WebSocket frame subscriptions");
     validate_websocket_frame_transports(config, &mut errors);
@@ -1520,6 +1524,38 @@ fn validate_agents(config: &Config, errors: &mut Vec<String>) {
     }
 }
 
+/// Refuse an agent served over the `http` transport, in every scope.
+///
+/// Agent protocol v2 has no HTTP transport: the proxy reaches agents over a
+/// Unix socket or gRPC only, and it never connects to an `http` agent
+/// (`AgentV2::get_endpoint` in `crates/proxy/src/agents/agent_v2.rs` fails
+/// for it; change both together). Left alone, the configuration loads, the
+/// proxy logs `Failed to initialize agent` once, at startup or at a reload
+/// that adds or changes the agent, and every call to the agent then fails with
+/// `Agent <id> not found` and follows the agent filter's `failure-mode`:
+/// `"closed"` refuses every request of the routes that use it, and `"open"`
+/// passes them all on without the agent.
+///
+/// The transport alone is refused, wherever the agent is used. An agent that
+/// no filter uses does not fail any request today, but it can never be used.
+fn validate_agent_transports(config: &Config, errors: &mut Vec<String>) {
+    for (scope, agent) in scoped_agents(config) {
+        // One arm for each transport, so a new one has to be considered.
+        match &agent.transport {
+            crate::AgentTransport::UnixSocket { .. } | crate::AgentTransport::Grpc { .. } => {}
+            crate::AgentTransport::Http { .. } => errors.push(format!(
+                "Agent '{}'{} uses the http transport, which the agent protocol does not \
+                 provide: the proxy never connects to the agent, so every call to it would \
+                 fail and follow the agent filter's failure-mode (requests are refused under \
+                 \"closed\" and go on without the agent under \"open\"). Serve the agent over \
+                 a unix-socket or grpc transport.",
+                agent.id,
+                location(&scope)
+            )),
+        }
+    }
+}
+
 /// Refuse a gRPC agent that subscribes to `websocket-frame`, in every scope.
 ///
 /// The proxy does not send WebSocket frames to a gRPC agent: the gRPC
@@ -1554,9 +1590,8 @@ fn validate_websocket_frame_transports(config: &Config, errors: &mut Vec<String>
             crate::AgentTransport::Grpc { address, .. } => !grpc_address_is_a_unix_socket(address),
             // A `unix-socket` agent is sent frames.
             crate::AgentTransport::UnixSocket { .. } => false,
-            // An `http` agent never connects (`AgentV2::get_endpoint` in
-            // `crates/proxy/src/agents/agent_v2.rs` fails for it), so it
-            // fails every event, not only this one. That is a separate matter.
+            // An `http` agent is refused for its transport alone
+            // (`validate_agent_transports`).
             crate::AgentTransport::Http { .. } => false,
         };
         if !refused {
@@ -3498,13 +3533,18 @@ mod tests {
             accepted(UNIX, "\"request-headers\" \"websocket-frame\"");
         }
 
-        /// An `http` agent never connects, so it fails every event, not only
-        /// this one. That is a separate fix, and this check leaves it alone.
+        /// An `http` agent is refused for its transport, whatever its events
+        /// (`the_http_transport_is_refused`); this check adds nothing to it.
         #[test]
-        fn an_http_agent_is_not_refused_by_this_check() {
-            accepted(
+        fn an_http_agent_gets_the_transport_error_only() {
+            let message = rejection(
                 "    http url=\"http://127.0.0.1:8080\"",
                 "\"request-headers\" \"websocket-frame\"",
+            );
+            assert!(message.contains("uses the http transport"), "{message}");
+            assert!(
+                !message.contains("subscribes to websocket-frame"),
+                "{message}"
             );
         }
 
@@ -3659,6 +3699,168 @@ mod tests {
                 error.contains("does not send WebSocket frames over"),
                 "{error}"
             );
+        }
+    }
+
+    /// The proxy never connects to an agent served over `http`: the agent
+    /// protocol has no HTTP transport. The configuration loaded, startup
+    /// logged `Failed to initialize agent`, and every call to the agent then
+    /// failed and followed the agent filter's `failure-mode`.
+    mod the_http_transport_is_refused {
+        use super::*;
+
+        /// A document with the agent `remote` written with `agent_body`, and,
+        /// with `filter`, an agent filter on the route that uses it.
+        fn config_with_agent(agent_body: &str, filter: bool) -> String {
+            let (route_filter, filters) = if filter {
+                (
+                    "    filters \"remote-filter\"\n",
+                    "filters {\n  filter \"remote-filter\" {\n    type \"agent\"\n\
+                     \x20   agent \"remote\"\n    failure-mode \"closed\"\n  }\n}\n",
+                )
+            } else {
+                ("", "")
+            };
+            format!(
+                "system {{\n  workers 2\n}}\n\
+                 listeners {{\n  listener \"http\" {{\n    address \"127.0.0.1:8080\"\n  }}\n}}\n\
+                 upstreams {{\n  upstream \"b\" {{\n    target \"127.0.0.1:9000\"\n  }}\n}}\n\
+                 routes {{\n  route \"r\" {{\n    matches {{\n      path-prefix \"/\"\n    }}\n\
+                 \x20   upstream \"b\"\n{route_filter}  }}\n}}\n\
+                 {filters}\
+                 agents {{\n  agent \"remote\" {{\n    type \"custom\"\n{agent_body}\n  }}\n}}\n"
+            )
+        }
+
+        const HTTP: &str = "    http url=\"http://127.0.0.1:8080/agent\"";
+
+        fn rejection(kdl: &str) -> String {
+            let config = Config::from_kdl(kdl).expect("should parse");
+            config
+                .validate()
+                .expect_err("an http agent must not validate")
+                .to_string()
+        }
+
+        #[test]
+        fn an_http_agent_used_by_a_filter_is_rejected() {
+            let message = rejection(&config_with_agent(HTTP, true));
+            for expected in [
+                "Agent 'remote'",
+                "uses the http transport",
+                "never connects",
+                "failure-mode",
+                "unix-socket or grpc",
+            ] {
+                assert!(
+                    message.contains(expected),
+                    "error should contain {expected:?}, got: {message}"
+                );
+            }
+        }
+
+        /// An agent no filter uses can never be used either.
+        #[test]
+        fn an_http_agent_no_filter_uses_is_rejected() {
+            let message = rejection(&config_with_agent(HTTP, false));
+            assert!(message.contains("Agent 'remote'"), "{message}");
+            assert!(message.contains("uses the http transport"), "{message}");
+        }
+
+        /// The other ways of writing the transport are the same transport.
+        #[test]
+        fn every_form_of_the_http_transport_is_rejected() {
+            for transport in [
+                "    http \"http://127.0.0.1:8080/agent\"",
+                "    http {\n      url \"http://127.0.0.1:8080/agent\"\n    }",
+                "    http url=\"https://agent.internal:8443/agent\" {\n      tls {\n        \
+                 ca-cert \"/tmp/agent-ca.crt\"\n      }\n    }",
+            ] {
+                let message = rejection(&config_with_agent(transport, true));
+                assert!(
+                    message.contains("uses the http transport"),
+                    "{transport}: {message}"
+                );
+            }
+        }
+
+        #[test]
+        fn unix_socket_and_grpc_agents_are_accepted() {
+            for transport in [
+                "    unix-socket \"/tmp/remote.sock\"",
+                "    grpc address=\"http://127.0.0.1:50051\"",
+            ] {
+                let config =
+                    Config::from_kdl(&config_with_agent(transport, true)).expect("should parse");
+                assert!(
+                    config.validate().is_ok(),
+                    "{transport}: {:?}",
+                    config.validate()
+                );
+            }
+        }
+
+        /// The document of `config_with_agent` with a unix-socket agent, and
+        /// the agent `agent` in a namespace `api` and in its service `users`.
+        fn with_scoped_agent(agent: &str) -> String {
+            format!(
+                "{}namespace \"api\" {{\n  agents {{\n{agent}\n  }}\n  \
+                 service \"users\" {{\n    agents {{\n{agent}\n    }}\n  }}\n}}\n",
+                config_with_agent("    unix-socket \"/tmp/remote.sock\"", false)
+            )
+        }
+
+        const SCOPED_HTTP_AGENT: &str = "agent \"scoped\" {\n type \"custom\"\n \
+             http url=\"http://127.0.0.1:8080/agent\"\n }";
+
+        /// Namespace and service agents are agents too.
+        #[test]
+        fn namespace_and_service_agents_are_checked() {
+            let message = rejection(&with_scoped_agent(SCOPED_HTTP_AGENT));
+            for id in [
+                "Agent 'scoped' in namespace 'api'",
+                "Agent 'scoped' in service 'api:users'",
+            ] {
+                assert!(message.contains(id), "{id}: {message}");
+            }
+        }
+
+        /// `ConfigManager` validates the lowered configuration, where the
+        /// agents of namespaces and services are at the top level under their
+        /// qualified ids. Each is reported once, by that id.
+        #[test]
+        fn a_lowered_configuration_reports_each_scoped_agent_once() {
+            let lowered = Config::from_kdl(&with_scoped_agent(SCOPED_HTTP_AGENT))
+                .expect("should parse")
+                .lower_scopes();
+            let message = lowered
+                .validate()
+                .expect_err("the lowered configuration is checked too")
+                .to_string();
+            assert_eq!(
+                message.matches("uses the http transport").count(),
+                2,
+                "one error for each of the two agents: {message}"
+            );
+            for id in ["Agent 'api:scoped'", "Agent 'api:users:scoped'"] {
+                assert_eq!(message.matches(id).count(), 1, "{id}: {message}");
+            }
+        }
+
+        /// A configuration read from JSON gets the same check.
+        #[test]
+        fn a_json_config_gets_the_same_check() {
+            let kdl = config_with_agent("    unix-socket \"/tmp/remote.sock\"", true);
+            let mut value = serde_json::to_value(Config::from_kdl(&kdl).expect("parses")).unwrap();
+            value["agents"][0]["transport"] = serde_json::json!({
+                "http": { "url": "http://127.0.0.1:8080/agent", "tls": null }
+            });
+            let error = Config::from_json(&value.to_string())
+                .expect("loads")
+                .validate()
+                .expect_err("an http agent may not load")
+                .to_string();
+            assert!(error.contains("uses the http transport"), "{error}");
         }
     }
 

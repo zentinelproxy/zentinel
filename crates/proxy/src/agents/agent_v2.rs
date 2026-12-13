@@ -309,7 +309,9 @@ impl AgentV2 {
                 Ok(format!("unix:{}", path.display()))
             }
             AgentTransport::Http { .. } => {
-                // V2 doesn't support HTTP transport
+                // V2 doesn't support HTTP transport. The configuration refuses
+                // it (`validate_agent_transports` in
+                // `crates/config/src/validation.rs`); change both together.
                 Err(ZentinelError::Agent {
                     agent: self.config.id.clone(),
                     message: "HTTP transport not supported for v2 protocol".to_string(),

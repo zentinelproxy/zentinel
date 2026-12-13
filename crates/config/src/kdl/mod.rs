@@ -750,10 +750,7 @@ fn parse_single_agent(node: &kdl::KdlNode) -> Result<AgentConfig> {
     }
 
     let transport = transport.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Agent '{}' requires a transport (unix-socket, grpc, or http)",
-            id
-        )
+        anyhow::anyhow!("Agent '{}' requires a transport (unix-socket or grpc)", id)
     })?;
 
     // Default events if none specified
@@ -4336,7 +4333,7 @@ mod tests {
 
         assert_eq!(
             format!("{}", err_msg),
-            "Agent 'waf-agent' requires a transport (unix-socket, grpc, or http)"
+            "Agent 'waf-agent' requires a transport (unix-socket or grpc)"
         );
     }
 

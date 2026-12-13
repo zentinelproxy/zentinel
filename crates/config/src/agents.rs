@@ -300,7 +300,9 @@ pub enum AgentTransport {
         tls: Option<AgentTlsConfig>,
     },
 
-    /// HTTP REST API
+    /// HTTP. The agent protocol has no HTTP transport, so a configuration
+    /// with one is refused when it is loaded; the variant is kept so that
+    /// such a configuration still parses and gets that error.
     Http {
         url: String,
         tls: Option<AgentTlsConfig>,

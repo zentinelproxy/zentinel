@@ -137,7 +137,8 @@ loaded; only startup refuses.
 | `max-request-body-bytes` | `> 0` when set (omit for the 1 MiB default) |
 | `max-response-body-bytes` | `> 0` when set (omit for the 1 MiB default) |
 | `unix-socket` | Parent directory must exist |
-| `grpc` `address`, `http` `url` | With a `tls` block, must start with `https://`, and its `ca-cert`, `client-cert` and `client-key` must be readable files |
+| `grpc` `address` | With a `tls` block, must start with `https://`, and its `ca-cert`, `client-cert` and `client-key` must be readable files |
+| `http` | An error, in every scope and whether or not a filter uses the agent: the agent protocol has no HTTP transport, so the proxy could never connect to the agent. Use `unix-socket` or `grpc` |
 | `events` | At least one event. A `grpc` agent that lists `websocket-frame` is an error, whether or not a route inspects frames: frames are sent to `unix-socket` agents only (see [WebSocket inspection](../../proxy/docs/websocket.md#agent-transports)) |
 
 ### WAF
