@@ -973,7 +973,8 @@ impl Config {
 
             let tls = match &agent.transport {
                 AgentTransport::Grpc { address, tls } => tls.as_ref().map(|t| (address, t)),
-                AgentTransport::Http { url, tls } => tls.as_ref().map(|t| (url, t)),
+                // `validate_agent_transports` refuses an `http` agent before this runs.
+                AgentTransport::Http { .. } => None,
                 AgentTransport::UnixSocket { .. } => None,
             };
             if let Some((address, tls)) = tls {
