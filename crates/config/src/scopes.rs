@@ -492,6 +492,35 @@ fn resolve(src: &Config, kind: Kind, reference: &str, scope: &Scope) -> Option<S
     defines(src, kind, &Scope::Global, reference).then(|| reference.to_string())
 }
 
+/// The agent `reference` names from `scope`, resolved as lowering resolves it
+/// (see [`resolve`]), in the configuration as written.
+///
+/// A lowered configuration no longer holds the agents of namespaces and
+/// services in them, so nothing is found there for a qualified reference; its
+/// agents are at the top level under their qualified ids.
+pub(crate) fn resolve_agent<'a>(
+    src: &'a Config,
+    reference: &str,
+    scope: &Scope,
+) -> Option<&'a AgentConfig> {
+    let id = QualifiedId::parse(&resolve(src, Kind::Agent, reference, scope)?);
+    let agents: &[AgentConfig] = match &id.scope {
+        Scope::Global => &src.agents,
+        Scope::Namespace(ns_id) => src
+            .namespaces
+            .iter()
+            .find(|ns| &ns.id == ns_id)
+            .map_or(&[], |ns| &ns.agents),
+        Scope::Service { namespace, service } => src
+            .namespaces
+            .iter()
+            .find(|ns| &ns.id == namespace)
+            .and_then(|ns| ns.services.iter().find(|s| &s.id == service))
+            .map_or(&[], |svc| &svc.agents),
+    };
+    agents.iter().find(|agent| agent.id == id.name)
+}
+
 /// Whether `scope` of the configuration as written defines a `kind` called
 /// `name`.
 fn defines(src: &Config, kind: Kind, scope: &Scope, name: &str) -> bool {
@@ -543,7 +572,7 @@ mod tests {
         agents {
             agent "waf" {
                 type "waf"
-                grpc address="http://127.0.0.1:50051"
+                unix-socket path="/tmp/waf.sock"
                 events "request_headers"
             }
         }
@@ -554,7 +583,7 @@ mod tests {
             agents {
                 agent "auth" {
                     type "auth"
-                    grpc address="http://127.0.0.1:50052"
+                    unix-socket path="/tmp/auth.sock"
                     events "request_headers"
                 }
             }

@@ -308,6 +308,11 @@ id, or to an id a namespace exports; a top-level route's own `upstream` accepts
 only a literal top-level id. Scoped routes appear in logs and metrics under
 their qualified id (`api:main`, `api:users:list`).
 
+The agent an enabled guardrail resolves to must be served over a
+`unix-socket`: a `grpc` agent is rejected when the configuration is loaded,
+because guardrail events are not carried by gRPC (see
+[Guardrail agents](../../proxy/docs/inference.md#guardrail-agents)).
+
 #### Builtin routes and listeners
 
 A route is served on a listener according to the rules above, and a builtin

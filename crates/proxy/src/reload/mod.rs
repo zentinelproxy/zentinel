@@ -1763,7 +1763,7 @@ upstreams {{
 agents {{
     agent "guard" {{
         type "auth"
-        grpc address="http://127.0.0.1:50051"
+        unix-socket path="/tmp/guard.sock"
         events "request_headers"
     }}
 }}
@@ -1793,7 +1793,7 @@ namespace "shared" {{
     agents {{
         agent "scanner" {{
             type "auth"
-            grpc address="http://127.0.0.1:50053"
+            unix-socket path="/tmp/scanner.sock"
             events "request_headers"
         }}
     }}
@@ -1810,7 +1810,7 @@ namespace "api" {{
     agents {{
         agent "auth" {{
             type "auth"
-            grpc address="http://127.0.0.1:50052"
+            unix-socket path="/tmp/auth.sock"
             events "request_headers"
         }}
     }}

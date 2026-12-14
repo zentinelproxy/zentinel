@@ -43,11 +43,16 @@ upstreams {
 // =============================================================================
 // Agents for guardrail processing
 // =============================================================================
+//
+// An agent that a route's guardrail names must be served over a unix-socket:
+// guardrail events are not carried by gRPC, and a configuration whose
+// guardrail names a gRPC agent is refused when it loads. An agent that only a
+// filter uses may be served over gRPC.
 agents {
     // Prompt injection detection agent
     agent "prompt-guard" {
         type "guardrail"
-        grpc address="http://localhost:50051"
+        unix-socket path="/var/run/prompt-guard.sock"
         events "request_body"
         timeout-ms 500
 
@@ -62,7 +67,7 @@ agents {
     // PII detection agent
     agent "pii-detector" {
         type "guardrail"
-        grpc address="http://localhost:50052"
+        unix-socket path="/var/run/pii-detector.sock"
         events "response_body"
         timeout-ms 300
 
@@ -73,7 +78,7 @@ agents {
         }
     }
 
-    // Content moderation agent
+    // Content moderation agent (used by a filter only, so gRPC is fine)
     agent "content-moderator" {
         type "guardrail"
         grpc address="http://localhost:50053"
