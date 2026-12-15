@@ -344,6 +344,7 @@ mod tests {
             header_timeout_secs: 30,
             h2_idle_timeout_secs: 120,
             trusted_proxies: Vec::new(),
+            proxy_protocol: Default::default(),
         }
     }
 
@@ -377,6 +378,7 @@ mod tests {
             header_timeout_secs: 30,
             h2_idle_timeout_secs: 120,
             trusted_proxies: Vec::new(),
+            proxy_protocol: Default::default(),
         }
     }
 

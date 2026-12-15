@@ -199,6 +199,7 @@ pub fn create_default_config() -> Config {
         header_timeout_secs: 30,
         h2_idle_timeout_secs: 120,
         trusted_proxies: Vec::new(),
+        proxy_protocol: Default::default(),
     }];
     admin.routes = vec![
         builtin_route(
@@ -249,6 +250,7 @@ pub fn create_default_config() -> Config {
             header_timeout_secs: 30,
             h2_idle_timeout_secs: 120,
             trusted_proxies: Vec::new(),
+            proxy_protocol: Default::default(),
         }],
         routes: vec![builtin_route(
             "status",

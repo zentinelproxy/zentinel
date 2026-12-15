@@ -65,6 +65,7 @@ Port binding configuration.
 | `header-timeout-secs` | `u64` | `30` | Time allowed to receive a request header. See [Connection timeouts](#connection-timeouts) |
 | `h2-idle-timeout-secs` | `u64` | `120` | Idle HTTP/2 connections are closed after this many seconds. See [Connection timeouts](#connection-timeouts) |
 | `max-concurrent-streams` | `u32` | `100` | Not applied ([details](#accepted-but-not-applied)). The listener's HTTP/2 stream limit is not set from it |
+| `proxy-protocol` | `string` | `"off"` | Read a PROXY protocol header (HAProxy v1 or v2) at the start of each connection and take its source address as the client: `off`, `v1`, `v2`, `required` or `optional`. See [PROXY protocol](#proxy-protocol) |
 
 #### Connection timeouts
 
@@ -83,6 +84,59 @@ Port binding configuration.
   smallest non-zero value across all listeners is used for every listener.
 - `request-timeout-secs` is separate: it is set once the header has been
   received, as the read timeout for the rest of the request.
+
+#### PROXY protocol
+
+A load balancer that forwards TCP (HAProxy, an AWS Network Load Balancer, an
+Incus `proxy` device with `proxy_protocol`) can send a PROXY protocol header
+ahead of the client's bytes, naming the client's address. With
+`proxy-protocol` set, the listener reads that header before anything else:
+before the TLS handshake on `https` and `h2` listeners, before the first
+request on `http` and `h2c` ones. The header's source address then stands for
+the connection's peer everywhere: access logs, `X-Forwarded-For`, the
+`trusted-proxies` check, rate limits, geo filters, agents and
+`max-connections-per-client`.
+
+```kdl
+listener "behind-lb" {
+    address "0.0.0.0:443"
+    protocol "https"
+    proxy-protocol "v2"
+    tls {
+        cert-file "/etc/zentinel/certs/server.crt"
+        key-file "/etc/zentinel/certs/server.key"
+    }
+}
+```
+
+| Value | Connection without a header | Versions taken |
+|-------|-----------------------------|----------------|
+| `off` (default) | Served; nothing is read | - |
+| `v1` | Closed | v1 (text) only |
+| `v2` | Closed | v2 (binary) only |
+| `required` | Closed | v1 or v2, whichever it sends |
+| `optional` | Served, with the TCP peer as its client | v1 or v2, whichever it sends |
+
+- A connection is closed, before its TLS handshake or request is read, when
+  its header is malformed or truncated, is of a version the listener does not
+  take, or does not arrive within the listener's `header-timeout-secs` (no
+  limit when that is `0`; a TLS listener still closes after Pingora's 60
+  second handshake limit). Nothing is answered, since no request was read.
+  This holds in `optional` mode too, for bytes that start like a header (`PROXY `
+  or the v2 signature) and are not a valid one.
+- A v1 `UNKNOWN` header, a v2 `LOCAL` header (a load balancer's health
+  check), and a v2 header for anything but TCP over IPv4 or IPv6 are accepted,
+  and the connection keeps the TCP peer as its client.
+- v2 TLVs are checked to fit inside the header and are otherwise ignored.
+- **Anyone who can connect to such a listener can name any client address.**
+  Make the listener reachable only from the load balancers that send the
+  header (bind it to an internal address, or firewall it). `optional` is meant
+  for moving a listener behind a load balancer: any client can send a header
+  there, so treat its client addresses as unverified.
+- The load balancer's own address does not need to be in `trusted-proxies`:
+  the address compared with it is the one the header names.
+- Like the rest of a listener, `proxy-protocol` is applied at startup; a reload
+  that changes it warns that a restart is needed.
 
 ### TlsConfig
 

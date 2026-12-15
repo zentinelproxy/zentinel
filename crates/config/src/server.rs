@@ -189,6 +189,65 @@ pub struct ListenerConfig {
     /// the same proxy need different answers.
     #[serde(default)]
     pub trusted_proxies: Vec<IpCidr>,
+
+    /// Whether each connection starts with a PROXY protocol header (HAProxy's
+    /// v1 text or v2 binary format) that names the real client.
+    ///
+    /// KDL: `proxy-protocol "v2"`. See [`ProxyProtocolMode`]. The header is
+    /// read before the TLS handshake (`https`, `h2`) or the first request
+    /// (`http`, `h2c`), and its source address becomes the connection's peer
+    /// address: the client IP of access logs, of `trusted-proxies`, of rate
+    /// limits and of `max-connections-per-client`.
+    #[serde(default)]
+    pub proxy_protocol: ProxyProtocolMode,
+}
+
+/// A listener's `proxy-protocol` setting.
+///
+/// Any peer that can connect to a listener with this set can name any client
+/// address in its header, so such a listener should be reachable only from
+/// the load balancers that send the header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocolMode {
+    /// No header is read (the default).
+    #[default]
+    Off,
+    /// Every connection must start with a v1 (text) header; anything else,
+    /// a v2 header included, closes it.
+    V1,
+    /// Every connection must start with a v2 (binary) header; anything else,
+    /// a v1 header included, closes it.
+    V2,
+    /// Every connection must start with a v1 or a v2 header, whichever it
+    /// sends; anything else closes it.
+    Required,
+    /// A connection may start with a v1 or a v2 header. One that does not is
+    /// served as it is, with the TCP peer as its client. A header that starts
+    /// like one and is malformed still closes the connection.
+    Optional,
+}
+
+impl ProxyProtocolMode {
+    /// The names `proxy-protocol` accepts, as written in KDL.
+    pub const NAMES: &'static [&'static str] = &["off", "v1", "v2", "required", "optional"];
+
+    /// The mode written as `name` in KDL, in any letter case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "v1" => Some(Self::V1),
+            "v2" => Some(Self::V2),
+            "required" => Some(Self::Required),
+            "optional" => Some(Self::Optional),
+            _ => None,
+        }
+    }
+
+    /// Whether a connection without a header is closed.
+    pub fn requires_header(self) -> bool {
+        matches!(self, Self::V1 | Self::V2 | Self::Required)
+    }
 }
 
 /// An IP network in CIDR notation (`10.0.0.0/8`, `2001:db8::/32`). A bare
