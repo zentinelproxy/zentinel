@@ -1426,6 +1426,22 @@ fn run_server(
     let handshakes = zentinel_proxy::connection_limit::HandshakeTracker::with_metrics(Arc::clone(
         &request_metrics,
     ));
+    // The listeners with `proxy-protocol` set read the header before anything
+    // else: TLS ones in Pingora's pre-TLS step (below), cleartext ones as the
+    // connection app's first step.
+    let proxy_protocol =
+        zentinel_proxy::proxy_protocol::ProxyProtocolListeners::new(&config.listeners);
+    for listener in &config.listeners {
+        if listener.proxy_protocol != zentinel_config::ProxyProtocolMode::Off {
+            info!(
+                listener_id = %listener.id,
+                address = %listener.address,
+                mode = ?listener.proxy_protocol,
+                "Listener reads a PROXY protocol header on each connection; its source \
+                 address is the client"
+            );
+        }
+    }
     let connection_app = zentinel_proxy::connection_limit::ConnectionLimitedApp::new(
         http_proxy,
         Arc::clone(&connections),
@@ -1438,7 +1454,8 @@ fn run_server(
         },
     )
     .with_handshakes(Arc::clone(&handshakes))
-    .with_client_ipv6_prefix(config.server.client_ipv6_prefix_length);
+    .with_client_ipv6_prefix(config.server.client_ipv6_prefix_length)
+    .with_proxy_protocol(proxy_protocol.clone());
     // h2c listeners get a service of their own. Pingora's h2c switch is per
     // app, and once on it makes every cleartext connection of that app peek
     // for the HTTP/2 preface and fall back to HTTP/1.1 without it: plain
@@ -1480,9 +1497,18 @@ fn run_server(
         info!("{}", note);
     }
     // Counts TLS handshakes in progress for the drain: Pingora calls this on
-    // each accepted TLS connection before the handshake.
+    // each accepted TLS connection before the handshake. With a listener
+    // that has `proxy-protocol`, the header is read first, so the handshake
+    // is tracked under the socket digest that names the client.
     let mut listeners = pingora_core::listeners::Listeners::new();
-    listeners.set_pre_tls_callback(handshakes.clone());
+    let pre_tls: pingora_core::listeners::PreTlsCallback = match &proxy_protocol {
+        Some(proxy_protocol) => zentinel_proxy::proxy_protocol::ReadProxyHeaderBeforeTls::new(
+            Arc::clone(proxy_protocol),
+            handshakes.clone(),
+        ),
+        None => handshakes.clone(),
+    };
+    listeners.set_pre_tls_callback(pre_tls);
     let mut proxy_service = pingora_core::services::listening::Service::with_listeners(
         "Zentinel Proxy".to_string(),
         listeners,
