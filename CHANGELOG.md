@@ -147,6 +147,14 @@ for details.
   Serve the agent over a `unix-socket` or `grpc`.
 
 ### Fixed
+- **Cookies sent by an HTTP/2 client reach an HTTP/1.1 upstream as one
+  `Cookie` header** (#1016). Browsers send each cookie as a separate field over
+  HTTP/2, and the proxy passed them on as several `Cookie:` lines, which
+  RFC 9113 §8.2.3 forbids. Backends that read only one of them lost the rest:
+  authentik, for one, dropped its session cookie after every login and sent
+  the user back to the login page. The fields are now joined with `; `, after
+  the route's header policies and filters. An HTTP/2 upstream still receives
+  them as sent.
 - **A guardrail whose agent is served over `grpc` is refused when the
   configuration is loaded** (#1013). Guardrail events are not carried by
   gRPC, so every check failed and followed the guardrail's `failure-mode`, and

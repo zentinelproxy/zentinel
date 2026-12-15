@@ -436,6 +436,19 @@ expected while the interval lasts.
                Send Request
 ```
 
+### HTTP/2 Clients and HTTP/1.1 Upstreams
+
+An HTTP/2 client may send each cookie as a separate `cookie` field, and
+browsers do. An HTTP/1.1 request carries at most one `Cookie` header (RFC 6265
+§5.4), so when such a request goes to an HTTP/1.x upstream the fields are
+joined into one, separated by `; `, in the order the client sent them
+(RFC 9113 §8.2.3). Pingora does not do this when it converts the request
+(cloudflare/pingora#892), so `upstream_request_filter` does it last, after the
+route's `request-headers` policies and header filters (`join_cookie_headers`
+in `src/proxy/cookie_header.rs`). Backends that read only one `Cookie` line
+used to lose the other cookies, such as a session cookie set at login (#1016).
+An HTTP/2 upstream receives the fields as the client sent them.
+
 ### Retrying After an Upstream Error
 
 An error after the connection to the upstream was established, a connection
