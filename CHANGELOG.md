@@ -146,6 +146,19 @@ for details.
   it, with a message that names the agent, whether or not a filter uses it.
   Serve the agent over a `unix-socket` or `grpc`.
 
+### Added
+- **Listener setting `proxy-protocol`: the client from a PROXY protocol
+  header.** A listener behind a load balancer that forwards TCP (HAProxy, an
+  AWS NLB, an Incus `proxy` device) can read the HAProxy PROXY protocol header,
+  v1 (text) or v2 (binary), that the balancer sends ahead of the client's
+  bytes: before the TLS handshake on `https` and `h2` listeners, before the
+  first request on `http` and `h2c` ones. Its source address becomes the
+  connection's client in access logs, `X-Forwarded-For`, `trusted-proxies`,
+  rate limits, agents and the per-client connection limit. `v1`, `v2` and
+  `required` (either version) close a connection without a valid header;
+  `optional` serves one without a header as before. A malformed header closes
+  the connection in every mode. Off by default.
+
 ### Fixed
 - **Cookies sent by an HTTP/2 client reach an HTTP/1.1 upstream as one
   `Cookie` header** (#1016). Browsers send each cookie as a separate field over
