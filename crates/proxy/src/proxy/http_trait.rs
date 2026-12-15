@@ -3389,6 +3389,19 @@ impl ProxyHttp for ZentinelProxy {
         upstream_request.remove_header("X-Internal-Token");
         upstream_request.remove_header("Authorization-Internal");
 
+        // An HTTP/2 client may send each cookie as its own `cookie` field. An
+        // HTTP/1.1 upstream must receive them as one (RFC 9113 §8.2.3), which
+        // Pingora does not do (#1016). Runs after the header policies and
+        // filters above, so a cookie they added is joined as well.
+        let joined = super::cookie_header::join_cookie_headers(upstream_request);
+        if joined > 0 {
+            trace!(
+                correlation_id = %ctx.trace_id,
+                fields = joined,
+                "Joined Cookie header fields for an HTTP/1.x upstream"
+            );
+        }
+
         // The credential configured for this MCP upstream, last, so that it
         // replaces whatever `Authorization` the client sent or the route's
         // header policy and filters set.

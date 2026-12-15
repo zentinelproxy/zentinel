@@ -8,6 +8,7 @@
 //! - `http_trait`: ProxyHttp trait implementation for Pingora
 
 mod context;
+mod cookie_header;
 mod fallback;
 mod fallback_metrics;
 pub(crate) mod filters;
