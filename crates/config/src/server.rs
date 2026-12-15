@@ -79,6 +79,18 @@ pub struct ServerConfig {
     /// startup; a reload that changes it warns that a restart is needed.
     #[serde(default)]
     pub client_ipv6_prefix_length: Ipv6PrefixLen,
+
+    /// Nameservers that `host:port` upstream targets are resolved through,
+    /// queried over UDP on port 53, in place of the system resolver.
+    ///
+    /// KDL: `resolvers "172.16.0.1" "1.1.1.1"`. Empty (the default) keeps
+    /// the system resolver. Covers the targets of upstreams on the request
+    /// path and in active health checks; service discovery (`discovery`
+    /// blocks) and ACME propagation checks resolve names on their own. Read
+    /// once at startup; a reload that changes it warns that a restart is
+    /// needed.
+    #[serde(default)]
+    pub resolvers: Vec<std::net::IpAddr>,
 }
 
 // ============================================================================

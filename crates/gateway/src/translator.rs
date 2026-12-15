@@ -388,6 +388,7 @@ impl ConfigTranslator {
                 auto_reload: true,
                 route_cache_size: 1000,
                 client_ipv6_prefix_length: client_ipv6_prefix_length_from_env()?,
+                resolvers: Vec::new(),
             },
             listeners,
             routes,

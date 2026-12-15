@@ -1532,6 +1532,7 @@ mod tests {
                 auto-reload #false
                 route-cache-size 1024
                 client-ipv6-prefix-length 56
+                resolvers "172.16.0.1" "1.1.1.1"
             }
         "#;
         assert!(warnings_for(kdl).is_empty(), "{:?}", warnings_for(kdl));

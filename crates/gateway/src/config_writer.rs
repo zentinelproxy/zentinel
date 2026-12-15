@@ -953,6 +953,7 @@ mod tests {
                 auto_reload: true,
                 route_cache_size: 1000,
                 client_ipv6_prefix_length: Default::default(),
+                resolvers: Vec::new(),
             },
             listeners: vec![ListenerConfig {
                 service: None,
@@ -1155,6 +1156,7 @@ mod tests {
             auto_reload: true,
             route_cache_size: 1000,
             client_ipv6_prefix_length: Default::default(),
+            resolvers: Vec::new(),
         }
     }
 
