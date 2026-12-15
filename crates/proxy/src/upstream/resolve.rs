@@ -22,14 +22,21 @@
 //!   whether such an address exists, which `fail_to_connect` uses to retry
 //!   the request on it, so the request that found the dead address does not
 //!   fail either.
+//!
+//! With `system { resolvers }` set, the lookups go to those nameservers
+//! instead of the system resolver (see [`use_nameservers`]); the caching and
+//! address choice above are the same either way.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, warn};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::TokioResolver;
+use tracing::{debug, info, warn};
 
 /// How old an answer may get before it is refreshed in the background.
 pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(5);
@@ -45,11 +52,115 @@ pub(crate) const CONNECT_FAILURE_HOLD: Duration = Duration::from_secs(30);
 /// Upper bound on one lookup.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Resolve `host:port` through the system resolver without blocking the
-/// calling thread. Duplicate addresses are dropped, order is kept, and an
+/// How long one query to a configured nameserver may take before it is
+/// retried. Well under [`LOOKUP_TIMEOUT`], so a lost UDP packet is retried
+/// within one lookup.
+const NAMESERVER_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The resolver for the nameservers of `system { resolvers }`, set once at
+/// startup by [`use_nameservers`]. Unset, targets go to the system resolver.
+static CONFIGURED_NAMESERVERS: OnceLock<Arc<TokioResolver>> = OnceLock::new();
+
+/// Resolve `host:port` targets through `nameservers` (queried over UDP on
+/// port 53) from now on, instead of the system resolver.
+///
+/// Called once at startup with `system { resolvers }`, before the pools are
+/// built: a pool takes the resolver when it is created. An empty list leaves
+/// the system resolver in place. `system` is not applied by a reload, so a
+/// second call keeps the first resolver and warns.
+pub fn use_nameservers(nameservers: &[IpAddr]) -> io::Result<()> {
+    if nameservers.is_empty() {
+        return Ok(());
+    }
+    let servers: Vec<SocketAddr> = nameservers
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, 53))
+        .collect();
+    let resolver = Arc::new(nameserver_resolver(&servers)?);
+    match CONFIGURED_NAMESERVERS.set(resolver) {
+        Ok(()) => info!(
+            nameservers = ?nameservers,
+            "Resolving upstream targets through the configured nameservers"
+        ),
+        Err(_) => warn!(
+            nameservers = ?nameservers,
+            "Upstream resolvers were already set up; keeping the first ones"
+        ),
+    }
+    Ok(())
+}
+
+/// A resolver that asks `nameservers`, over UDP, and nothing else.
+///
+/// It keeps no cache of its own: [`TargetResolver`] keeps the answers and
+/// decides when to ask again, as it does with the system resolver. The hosts
+/// file is still read first, as the system resolver does.
+fn nameserver_resolver(nameservers: &[SocketAddr]) -> io::Result<TokioResolver> {
+    let servers = nameservers
+        .iter()
+        .map(|server| {
+            let mut udp = ConnectionConfig::udp();
+            udp.port = server.port();
+            NameServerConfig::new(server.ip(), true, vec![udp])
+        })
+        .collect();
+    let mut opts = ResolverOpts::default();
+    opts.timeout = NAMESERVER_QUERY_TIMEOUT;
+    opts.attempts = 2;
+    opts.cache_size = 0;
+    TokioResolver::builder_with_config(
+        ResolverConfig::from_parts(None, vec![], servers),
+        TokioRuntimeProvider::default(),
+    )
+    .with_options(opts)
+    .build()
+    .map_err(|e| io::Error::other(format!("building the upstream resolver failed: {e}")))
+}
+
+/// Resolve `host:port` through a resolver `nameserver_resolver` built.
+async fn lookup_with(dns: &TokioResolver, address: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let (host, port) = address
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address"))?;
+    let answer = dns.lookup_ip(host).await.map_err(io::Error::other)?;
+    Ok(answer.iter().map(|ip| SocketAddr::new(ip, port)).collect())
+}
+
+/// Resolve `host:port` without blocking the calling thread: through the
+/// nameservers of `system { resolvers }` when they are set, else through the
+/// system resolver. Duplicate addresses are dropped, order is kept, and an
 /// empty answer is an error.
 pub(crate) async fn lookup(address: &str, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
-    match tokio::time::timeout(timeout, tokio::net::lookup_host(address)).await {
+    lookup_via(
+        CONFIGURED_NAMESERVERS.get().map(Arc::as_ref),
+        address,
+        timeout,
+    )
+    .await
+}
+
+/// [`lookup`] through `dns`, or through the system resolver when `None`.
+async fn lookup_via(
+    dns: Option<&TokioResolver>,
+    address: &str,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
+    let answer = match dns {
+        Some(dns) => tokio::time::timeout(timeout, lookup_with(dns, address)).await,
+        None => {
+            tokio::time::timeout(timeout, async {
+                tokio::net::lookup_host(address)
+                    .await
+                    .map(|addrs| addrs.collect::<Vec<_>>())
+            })
+            .await
+        }
+    };
+    match answer {
         Ok(Ok(addrs)) => {
             let mut unique: Vec<SocketAddr> = Vec::new();
             for addr in addrs {
@@ -79,11 +190,25 @@ struct Entry {
 
 /// Per-pool cache of hostname resolutions and of addresses that recently
 /// failed to connect. Shared by the pools a discovery refresh replaces.
-#[derive(Default)]
 pub struct TargetResolver {
     hosts: Mutex<HashMap<String, Entry>>,
     /// Address -> until when it is passed over.
     failed: Mutex<HashMap<SocketAddr, Instant>>,
+    /// The nameservers of `system { resolvers }`; `None` for the system
+    /// resolver.
+    dns: Option<Arc<TokioResolver>>,
+}
+
+impl Default for TargetResolver {
+    /// Resolves through the nameservers [`use_nameservers`] set, if it was
+    /// called, else through the system resolver.
+    fn default() -> Self {
+        Self {
+            hosts: Mutex::default(),
+            failed: Mutex::default(),
+            dns: CONFIGURED_NAMESERVERS.get().cloned(),
+        }
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,13 +238,17 @@ impl TargetResolver {
         }
 
         // Nothing usable: this request has to wait for the answer.
-        let addrs: Arc<[SocketAddr]> = lookup(target, LOOKUP_TIMEOUT).await?.into();
+        let addrs: Arc<[SocketAddr]> = self.lookup(target).await?.into();
         self.store(target, addrs.clone());
         Ok(addrs)
     }
 
+    async fn lookup(&self, target: &str) -> io::Result<Vec<SocketAddr>> {
+        lookup_via(self.dns.as_deref(), target, LOOKUP_TIMEOUT).await
+    }
+
     async fn refresh(&self, target: &str) {
-        match lookup(target, LOOKUP_TIMEOUT).await {
+        match self.lookup(target).await {
             Ok(addrs) => self.store(target, addrs.into()),
             Err(e) => {
                 warn!(

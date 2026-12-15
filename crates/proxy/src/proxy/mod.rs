@@ -204,6 +204,11 @@ impl ZentinelProxy {
             crate::cache::init_disk_cache_state().await;
         }
 
+        // The nameservers of `system { resolvers }`, set before the pools
+        // below are built: each pool takes the resolver when it is created.
+        crate::upstream::resolve::use_nameservers(&config.server.resolvers)
+            .context("Failed to set up the upstream resolvers")?;
+
         // Create configuration manager
         let config_manager =
             Arc::new(ConfigManager::new(&effective_config_path, config.clone()).await?);
