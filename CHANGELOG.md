@@ -124,6 +124,23 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **WebSocket sessions no longer open the circuit breaker of a healthy
+  upstream** (#1024). A WebSocket the upstream accepted (101) that later ended
+  in an upstream error, such as a reset or a read timeout on an idle session,
+  counted as a failure of the target. Ordinary reconnects could therefore open
+  the breaker, and every request to the upstream, WebSocket or not, was refused
+  with 503 for `timeout-seconds` at a time. A granted upgrade now counts as a
+  success, and its session ending does not count. An upstream that refuses or
+  fails the upgrade is still counted as before.
+- **A half-open circuit breaker lets the next trial in as soon as one
+  succeeds** (#1024). `half-open-max-requests` limits the trials running at
+  once, but a trial that succeeded kept its slot. When `success-threshold` was
+  more than one above `half-open-max-requests`, the breaker refused requests to
+  the recovered upstream with 503 until the half-open period started over
+  `timeout-seconds` later. With the defaults (`success-threshold 2`,
+  `half-open-max-requests 1`) the breaker closed as expected.
+
 ## [26.12_17] - 2026-12-16
 
 **Crate version:** 0.6.84
