@@ -45,6 +45,7 @@ use zentinel_common::observability::RequestMetrics;
 use zentinel_config::Config;
 
 use crate::proxy::listener_addr::{canonical_ip, listener_for_addr};
+use crate::proxy_protocol::ProxyProtocolListeners;
 
 /// The connection limits in force for one new connection, read from the
 /// current config for each connection so a reload applies to the next one.
@@ -303,6 +304,10 @@ pub struct ConnectionLimitedApp<A> {
     /// under. Fixed when the app is built, like the rest of `system`: a
     /// reload does not change it.
     client_prefix: Ipv6PrefixLen,
+    /// Set when a listener has `proxy-protocol`: reads the header of each
+    /// cleartext connection on one before it is counted, so that it is
+    /// counted as the client the header names.
+    proxy_protocol: Option<Arc<ProxyProtocolListeners>>,
 }
 
 /// What a client speaking HTTP/2 with prior knowledge sends first (RFC 9113
@@ -338,6 +343,7 @@ impl<A> ConnectionLimitedApp<A> {
             handshakes: None,
             h2_preface: None,
             client_prefix: Ipv6PrefixLen::DEFAULT,
+            proxy_protocol: None,
         }
     }
 
@@ -353,6 +359,7 @@ impl<A> ConnectionLimitedApp<A> {
             handshakes: self.handshakes.clone(),
             h2_preface: None,
             client_prefix: self.client_prefix,
+            proxy_protocol: self.proxy_protocol.clone(),
         }
     }
 
@@ -370,6 +377,15 @@ impl<A> ConnectionLimitedApp<A> {
     /// default is 64 bits.
     pub fn with_client_ipv6_prefix(mut self, prefix: Ipv6PrefixLen) -> Self {
         self.client_prefix = prefix;
+        self
+    }
+
+    /// Read the PROXY protocol header of each cleartext connection on a
+    /// listener with `proxy-protocol` set, before anything else. TLS
+    /// connections have theirs read before the handshake, by
+    /// [`crate::proxy_protocol::ReadProxyHeaderBeforeTls`].
+    pub fn with_proxy_protocol(mut self, listeners: Option<Arc<ProxyProtocolListeners>>) -> Self {
+        self.proxy_protocol = listeners;
         self
     }
 
@@ -500,6 +516,10 @@ where
     ) -> Option<Stream> {
         // Dropping the stream closes the connection. Nothing has been read
         // from it, so there is no request to answer with a status code.
+        let stream = match &self.proxy_protocol {
+            Some(listeners) => listeners.accept_cleartext(stream).await?,
+            None => stream,
+        };
         let permits = self.admit(peer_ip(&stream), local_addr(&stream));
         // The connection now holds its slot (or has been refused), so it is
         // no longer in between; at no point is it in neither count.

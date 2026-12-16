@@ -13,7 +13,8 @@ use crate::server::{
     default_max_connections, default_renewal_days, default_request_timeout, default_worker_threads,
     AcmeChallengeType, AcmeConfig, AcmeKeyType, CertFolderReloadMode, DnsProviderConfig,
     DnsProviderType, ExternalAccountBinding, ListenerConfig, ListenerProtocol,
-    PropagationCheckConfig, ServerConfig, SniCertFolder, SniCertificate, TlsConfig,
+    PropagationCheckConfig, ProxyProtocolMode, ServerConfig, SniCertFolder, SniCertificate,
+    TlsConfig,
 };
 use std::time::Duration;
 
@@ -65,6 +66,7 @@ pub(crate) const RECOGNIZED_LISTENER_KEYS: &[&str] = &[
     "header-timeout-secs",
     "h2-idle-timeout-secs",
     "trusted-proxies",
+    "proxy-protocol",
 ];
 
 /// Settings of the `system` block that are parsed and not applied, as messages.
@@ -158,6 +160,29 @@ pub(crate) fn parse_trusted_proxies(
         }
     }
     Ok(trusted)
+}
+
+/// Parse a listener's `proxy-protocol "v1" | "v2" | "required" | "optional" | "off"`,
+/// and `off` when absent.
+///
+/// An unknown value is an error rather than `off`: a listener behind a load
+/// balancer that sends the header would otherwise read it as the start of the
+/// TLS handshake or the request, and fail every connection.
+pub(crate) fn parse_proxy_protocol(
+    node: &kdl::KdlNode,
+    listener_id: &str,
+) -> Result<ProxyProtocolMode> {
+    let Some(value) = get_string_entry(node, "proxy-protocol")? else {
+        return Ok(ProxyProtocolMode::Off);
+    };
+    ProxyProtocolMode::from_name(&value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Listener '{}': invalid proxy-protocol '{}'. Valid values: {}",
+            listener_id,
+            value,
+            ProxyProtocolMode::NAMES.join(", ")
+        )
+    })
 }
 
 /// Parse `client-ipv6-prefix-length`: a whole number of bits from 1 to 128,
@@ -296,6 +321,7 @@ pub fn parse_listeners(node: &kdl::KdlNode) -> Result<Vec<ListenerConfig>> {
                 );
 
                 let trusted_proxies = parse_trusted_proxies(child, &id)?;
+                let proxy_protocol = parse_proxy_protocol(child, &id)?;
 
                 listeners.push(ListenerConfig {
                     service: None,
@@ -317,6 +343,7 @@ pub fn parse_listeners(node: &kdl::KdlNode) -> Result<Vec<ListenerConfig>> {
                     h2_idle_timeout_secs: get_u64_entry(child, "h2-idle-timeout-secs")?
                         .unwrap_or_else(default_h2_idle_timeout),
                     trusted_proxies,
+                    proxy_protocol,
                 });
             }
         }
@@ -1093,6 +1120,68 @@ mod tests {
                 err.contains("Listener 'x'") && err.contains("trusted-proxies"),
                 "{err}"
             );
+        }
+    }
+
+    /// Off unless written; every documented value, in any letter case.
+    #[test]
+    fn parses_proxy_protocol() {
+        let listeners = parse(
+            r#"
+            listeners {
+                listener "direct" {
+                    address "0.0.0.0:8080"
+                }
+                listener "v1" {
+                    address "0.0.0.0:8081"
+                    proxy-protocol "v1"
+                }
+                listener "v2" {
+                    address "0.0.0.0:8082"
+                    proxy-protocol "V2"
+                }
+                listener "required" {
+                    address "0.0.0.0:8083"
+                    proxy-protocol "required"
+                }
+                listener "optional" {
+                    address "0.0.0.0:8084"
+                    proxy-protocol "optional"
+                }
+                listener "off" {
+                    address "0.0.0.0:8085"
+                    proxy-protocol "off"
+                }
+            }
+            "#,
+        );
+        let mode = |id: &str| {
+            listeners
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap()
+                .proxy_protocol
+        };
+        assert_eq!(mode("direct"), ProxyProtocolMode::Off);
+        assert_eq!(mode("v1"), ProxyProtocolMode::V1);
+        assert_eq!(mode("v2"), ProxyProtocolMode::V2);
+        assert_eq!(mode("required"), ProxyProtocolMode::Required);
+        assert_eq!(mode("optional"), ProxyProtocolMode::Optional);
+        assert_eq!(mode("off"), ProxyProtocolMode::Off);
+    }
+
+    /// A typo must not leave the listener reading the header as TLS or HTTP.
+    #[test]
+    fn rejects_invalid_proxy_protocol() {
+        for bad in [r#""v3""#, r#""true""#, "#true", "2"] {
+            let input = format!(
+                "listeners {{\n listener \"x\" {{\n  address \"0.0.0.0:8080\"\n  proxy-protocol {bad}\n }}\n}}"
+            );
+            let doc: kdl::KdlDocument = input.parse().unwrap();
+            let err = parse_listeners(doc.nodes().first().unwrap())
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("proxy-protocol"), "{bad}: {err}");
         }
     }
 

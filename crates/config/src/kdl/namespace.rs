@@ -202,6 +202,7 @@ pub(crate) const RECOGNIZED_SERVICE_LISTENER_KEYS: &[&str] = &[
     "header-timeout-secs",
     "h2-idle-timeout-secs",
     "trusted-proxies",
+    "proxy-protocol",
 ];
 
 /// Parse a single listener block (used for services).
@@ -261,6 +262,7 @@ fn parse_single_listener(node: &kdl::KdlNode) -> Result<ListenerConfig> {
     }
 
     let trusted_proxies = crate::kdl::server::parse_trusted_proxies(node, &id)?;
+    let proxy_protocol = crate::kdl::server::parse_proxy_protocol(node, &id)?;
 
     Ok(ListenerConfig {
         service: None,
@@ -279,6 +281,7 @@ fn parse_single_listener(node: &kdl::KdlNode) -> Result<ListenerConfig> {
         h2_idle_timeout_secs: get_u64_entry(node, "h2-idle-timeout-secs")?
             .unwrap_or_else(crate::server::default_h2_idle_timeout),
         trusted_proxies,
+        proxy_protocol,
     })
 }
 
@@ -419,6 +422,40 @@ mod tests {
         let listener = svc.listener.unwrap();
         assert_eq!(listener.id, "payments-https");
         assert_eq!(listener.address, "0.0.0.0:8443");
+        assert_eq!(
+            listener.proxy_protocol,
+            crate::server::ProxyProtocolMode::Off
+        );
+    }
+
+    #[test]
+    fn test_parse_service_listener_proxy_protocol() {
+        let kdl = r#"
+            service "payments" {
+                listener {
+                    id "payments-http"
+                    address "0.0.0.0:8080"
+                    proxy-protocol "v2"
+                }
+            }
+        "#;
+        let svc = parse_service(&parse_kdl_node(kdl)).unwrap();
+        assert_eq!(
+            svc.listener.unwrap().proxy_protocol,
+            crate::server::ProxyProtocolMode::V2
+        );
+
+        let kdl = r#"
+            service "payments" {
+                listener {
+                    id "payments-http"
+                    address "0.0.0.0:8080"
+                    proxy-protocol "yes"
+                }
+            }
+        "#;
+        let err = parse_service(&parse_kdl_node(kdl)).unwrap_err();
+        assert!(format!("{err:#}").contains("proxy-protocol"), "{err:#}");
     }
 
     #[test]

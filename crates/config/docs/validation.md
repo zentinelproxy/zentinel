@@ -55,6 +55,7 @@ expected, and so on, is an error and not the setting's default. See
 | `request-timeout-secs` | `> 0` |
 | `header-timeout-secs` | `0` to `86400` (`0` = no limit) |
 | `h2-idle-timeout-secs` | `0` to `86400` (`0` = no limit) |
+| `proxy-protocol` | `off`, `v1`, `v2`, `required` or `optional` (any letter case); any other value, or a value that is not a string, is an error |
 
 **At least one listener is required.**
 
@@ -281,6 +282,7 @@ Configuration validation failed:
 | `keepalive-timeout-secs` | `75` | Slightly longer than typical client |
 | `header-timeout-secs` | `30` | Time allowed to receive a request header |
 | `h2-idle-timeout-secs` | `120` | Idle HTTP/2 connections are closed after this |
+| `proxy-protocol` | `off` | A PROXY protocol header is read only where a load balancer is known to send one |
 | `max-concurrent-streams` | `100` | Not applied ([details](schema.md#accepted-but-not-applied)) |
 
 ### TLS Defaults

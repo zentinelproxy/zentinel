@@ -142,3 +142,14 @@ The client IP used for the `client-ip` rate-limit key, geo filters, the
 trust rule: the peer's address when it is untrusted, otherwise the right-most
 address in `X-Forwarded-For` that is not itself in `trusted-proxies`. None of
 the headers in the list above is read for it.
+
+## PROXY protocol
+
+On a listener with `proxy-protocol` set, the peer is the client named by the
+PROXY protocol header the load balancer sent before the connection's first
+byte, not the load balancer's own address. Everything above applies to that
+client: `X-Forwarded-For` is built from it, and it is the address compared
+with `trusted-proxies`. A load balancer that sends the header therefore does
+not belong in `trusted-proxies` itself; list there only the proxies whose
+`X-Forwarded-*` headers are to be believed, as the header names them. See
+`proxy-protocol` in the configuration schema.
