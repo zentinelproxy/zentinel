@@ -22,14 +22,21 @@
 //!   whether such an address exists, which `fail_to_connect` uses to retry
 //!   the request on it, so the request that found the dead address does not
 //!   fail either.
+//!
+//! With `system { resolvers }` set, the lookups go to those nameservers
+//! instead of the system resolver (see [`use_nameservers`]); the caching and
+//! address choice above are the same either way.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, warn};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::TokioResolver;
+use tracing::{debug, info, warn};
 
 /// How old an answer may get before it is refreshed in the background.
 pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(5);
@@ -45,11 +52,115 @@ pub(crate) const CONNECT_FAILURE_HOLD: Duration = Duration::from_secs(30);
 /// Upper bound on one lookup.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Resolve `host:port` through the system resolver without blocking the
-/// calling thread. Duplicate addresses are dropped, order is kept, and an
+/// How long one query to a configured nameserver may take before it is
+/// retried. Well under [`LOOKUP_TIMEOUT`], so a lost UDP packet is retried
+/// within one lookup.
+const NAMESERVER_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The resolver for the nameservers of `system { resolvers }`, set once at
+/// startup by [`use_nameservers`]. Unset, targets go to the system resolver.
+static CONFIGURED_NAMESERVERS: OnceLock<Arc<TokioResolver>> = OnceLock::new();
+
+/// Resolve `host:port` targets through `nameservers` (queried over UDP on
+/// port 53) from now on, instead of the system resolver.
+///
+/// Called once at startup with `system { resolvers }`, before the pools are
+/// built: a pool takes the resolver when it is created. An empty list leaves
+/// the system resolver in place. `system` is not applied by a reload, so a
+/// second call keeps the first resolver and warns.
+pub fn use_nameservers(nameservers: &[IpAddr]) -> io::Result<()> {
+    if nameservers.is_empty() {
+        return Ok(());
+    }
+    let servers: Vec<SocketAddr> = nameservers
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, 53))
+        .collect();
+    let resolver = Arc::new(nameserver_resolver(&servers)?);
+    match CONFIGURED_NAMESERVERS.set(resolver) {
+        Ok(()) => info!(
+            nameservers = ?nameservers,
+            "Resolving upstream targets through the configured nameservers"
+        ),
+        Err(_) => warn!(
+            nameservers = ?nameservers,
+            "Upstream resolvers were already set up; keeping the first ones"
+        ),
+    }
+    Ok(())
+}
+
+/// A resolver that asks `nameservers`, over UDP, and nothing else.
+///
+/// It keeps no cache of its own: [`TargetResolver`] keeps the answers and
+/// decides when to ask again, as it does with the system resolver. The hosts
+/// file is still read first, as the system resolver does.
+fn nameserver_resolver(nameservers: &[SocketAddr]) -> io::Result<TokioResolver> {
+    let servers = nameservers
+        .iter()
+        .map(|server| {
+            let mut udp = ConnectionConfig::udp();
+            udp.port = server.port();
+            NameServerConfig::new(server.ip(), true, vec![udp])
+        })
+        .collect();
+    let mut opts = ResolverOpts::default();
+    opts.timeout = NAMESERVER_QUERY_TIMEOUT;
+    opts.attempts = 2;
+    opts.cache_size = 0;
+    TokioResolver::builder_with_config(
+        ResolverConfig::from_parts(None, vec![], servers),
+        TokioRuntimeProvider::default(),
+    )
+    .with_options(opts)
+    .build()
+    .map_err(|e| io::Error::other(format!("building the upstream resolver failed: {e}")))
+}
+
+/// Resolve `host:port` through a resolver `nameserver_resolver` built.
+async fn lookup_with(dns: &TokioResolver, address: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let (host, port) = address
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address"))?;
+    let answer = dns.lookup_ip(host).await.map_err(io::Error::other)?;
+    Ok(answer.iter().map(|ip| SocketAddr::new(ip, port)).collect())
+}
+
+/// Resolve `host:port` without blocking the calling thread: through the
+/// nameservers of `system { resolvers }` when they are set, else through the
+/// system resolver. Duplicate addresses are dropped, order is kept, and an
 /// empty answer is an error.
 pub(crate) async fn lookup(address: &str, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
-    match tokio::time::timeout(timeout, tokio::net::lookup_host(address)).await {
+    lookup_via(
+        CONFIGURED_NAMESERVERS.get().map(Arc::as_ref),
+        address,
+        timeout,
+    )
+    .await
+}
+
+/// [`lookup`] through `dns`, or through the system resolver when `None`.
+async fn lookup_via(
+    dns: Option<&TokioResolver>,
+    address: &str,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
+    let answer = match dns {
+        Some(dns) => tokio::time::timeout(timeout, lookup_with(dns, address)).await,
+        None => {
+            tokio::time::timeout(timeout, async {
+                tokio::net::lookup_host(address)
+                    .await
+                    .map(|addrs| addrs.collect::<Vec<_>>())
+            })
+            .await
+        }
+    };
+    match answer {
         Ok(Ok(addrs)) => {
             let mut unique: Vec<SocketAddr> = Vec::new();
             for addr in addrs {
@@ -79,11 +190,25 @@ struct Entry {
 
 /// Per-pool cache of hostname resolutions and of addresses that recently
 /// failed to connect. Shared by the pools a discovery refresh replaces.
-#[derive(Default)]
 pub struct TargetResolver {
     hosts: Mutex<HashMap<String, Entry>>,
     /// Address -> until when it is passed over.
     failed: Mutex<HashMap<SocketAddr, Instant>>,
+    /// The nameservers of `system { resolvers }`; `None` for the system
+    /// resolver.
+    dns: Option<Arc<TokioResolver>>,
+}
+
+impl Default for TargetResolver {
+    /// Resolves through the nameservers [`use_nameservers`] set, if it was
+    /// called, else through the system resolver.
+    fn default() -> Self {
+        Self {
+            hosts: Mutex::default(),
+            failed: Mutex::default(),
+            dns: CONFIGURED_NAMESERVERS.get().cloned(),
+        }
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,13 +238,17 @@ impl TargetResolver {
         }
 
         // Nothing usable: this request has to wait for the answer.
-        let addrs: Arc<[SocketAddr]> = lookup(target, LOOKUP_TIMEOUT).await?.into();
+        let addrs: Arc<[SocketAddr]> = self.lookup(target).await?.into();
         self.store(target, addrs.clone());
         Ok(addrs)
     }
 
+    async fn lookup(&self, target: &str) -> io::Result<Vec<SocketAddr>> {
+        lookup_via(self.dns.as_deref(), target, LOOKUP_TIMEOUT).await
+    }
+
     async fn refresh(&self, target: &str) {
-        match lookup(target, LOOKUP_TIMEOUT).await {
+        match self.lookup(target).await {
             Ok(addrs) => self.store(target, addrs.into()),
             Err(e) => {
                 warn!(
@@ -317,5 +446,170 @@ mod tests {
         let resolver = TargetResolver::default();
         assert!(!resolver.connect_failed(addr("127.0.0.1:19535")));
         assert!(resolver.failed.lock().unwrap().is_empty());
+    }
+
+    /// A nameserver on the loopback interface that answers every A query
+    /// with `answer` (and every other query with no records), and records
+    /// the names it is asked for.
+    struct StubNameserver {
+        addr: SocketAddr,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StubNameserver {
+        async fn start(answer: std::net::Ipv4Addr) -> Self {
+            use hickory_resolver::proto::op::Message;
+            use hickory_resolver::proto::rr::rdata::A;
+            use hickory_resolver::proto::rr::{RData, Record, RecordType};
+
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&asked);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                    let Ok(query) = Message::from_vec(&buf[..len]) else {
+                        continue;
+                    };
+                    let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+                    response.metadata.recursion_desired = query.metadata.recursion_desired;
+                    response.metadata.recursion_available = true;
+                    for question in &query.queries {
+                        log.lock().unwrap().push(question.name().to_ascii());
+                        response.add_query(question.clone());
+                        if question.query_type() == RecordType::A {
+                            response.add_answer(Record::from_rdata(
+                                question.name().clone(),
+                                60,
+                                RData::A(A(answer)),
+                            ));
+                        }
+                    }
+                    let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                }
+            });
+            Self { addr, asked }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn target_resolver(&self) -> Arc<TargetResolver> {
+            Arc::new(TargetResolver {
+                dns: Some(Arc::new(nameserver_resolver(&[self.addr]).unwrap())),
+                ..TargetResolver::default()
+            })
+        }
+    }
+
+    /// With `system { resolvers }`, a target's name is asked of those
+    /// nameservers: the answer is the stub's, for a name (under the reserved
+    /// `.test`) that the system resolver cannot resolve. The answer is
+    /// cached like the system resolver's.
+    #[tokio::test]
+    async fn configured_nameservers_resolve_targets_and_answers_are_cached() {
+        let stub = StubNameserver::start("192.0.2.7".parse().unwrap()).await;
+        let resolver = stub.target_resolver();
+
+        let first = resolver
+            .resolve("backend.zentinel.test:8080")
+            .await
+            .expect("resolved by the configured nameserver");
+        assert_eq!(&first[..], [addr("192.0.2.7:8080")]);
+        assert!(
+            stub.asked().iter().any(|n| n == "backend.zentinel.test."),
+            "the configured nameserver was not asked: {:?}",
+            stub.asked()
+        );
+
+        let asked_before = stub.asked().len();
+        let second = resolver
+            .resolve("backend.zentinel.test:8080")
+            .await
+            .expect("cached");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second call did not hit the cache"
+        );
+        assert_eq!(stub.asked().len(), asked_before, "the cache was bypassed");
+    }
+
+    /// The background refresh of a stale answer asks the configured
+    /// nameservers too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_answer_is_refreshed_through_the_configured_nameservers() {
+        let stub = StubNameserver::start("192.0.2.8".parse().unwrap()).await;
+        let resolver = stub.target_resolver();
+        let stale: Arc<[SocketAddr]> = vec![addr("192.0.2.1:8081")].into();
+        resolver.hosts.lock().unwrap().insert(
+            "stale.zentinel.test:8081".to_string(),
+            Entry {
+                addrs: stale.clone(),
+                resolved_at: Instant::now() - REFRESH_AFTER - Duration::from_millis(1),
+                refreshing: false,
+            },
+        );
+        let got = resolver
+            .resolve("stale.zentinel.test:8081")
+            .await
+            .expect("stale answer");
+        assert!(Arc::ptr_eq(&got, &stale), "a stale answer must not wait");
+
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let fresh = resolver.resolve("stale.zentinel.test:8081").await.unwrap();
+            if fresh[..] == [addr("192.0.2.8:8081")] {
+                return;
+            }
+        }
+        panic!("the background refresh never asked the configured nameserver");
+    }
+
+    /// A nameserver that does not answer is a failed lookup, bounded by the
+    /// lookup timeout. There is no fallback to the system resolver.
+    #[tokio::test]
+    async fn an_unreachable_configured_nameserver_is_a_lookup_error() {
+        let closed = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap()
+        };
+        let dns = nameserver_resolver(&[closed]).unwrap();
+        let started = Instant::now();
+        let result = lookup_via(Some(&dns), "backend.zentinel.test:80", LOOKUP_TIMEOUT).await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(started.elapsed() <= LOOKUP_TIMEOUT + Duration::from_secs(1));
+    }
+
+    /// An IP literal is used as it is, without asking the nameservers.
+    #[tokio::test]
+    async fn a_socket_address_is_not_asked_of_the_configured_nameservers() {
+        let stub = StubNameserver::start("192.0.2.9".parse().unwrap()).await;
+        let dns = nameserver_resolver(&[stub.addr]).unwrap();
+        for literal in ["10.0.0.1:8080", "[2001:db8::1]:443"] {
+            let got = lookup_via(Some(&dns), literal, LOOKUP_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(got, [addr(literal)]);
+        }
+        assert!(stub.asked().is_empty(), "{:?}", stub.asked());
+    }
+
+    /// Without `system { resolvers }` nothing is configured, and targets go
+    /// to the system resolver as before: `localhost` resolves to loopback.
+    /// (No test in this crate sets nameservers process-wide.)
+    #[tokio::test]
+    async fn without_resolvers_targets_use_the_system_resolver() {
+        use_nameservers(&[]).unwrap();
+        assert!(CONFIGURED_NAMESERVERS.get().is_none());
+        let resolver = Arc::new(TargetResolver::default());
+        assert!(resolver.dns.is_none());
+        let got = resolver.resolve("localhost:19549").await.expect("resolves");
+        assert!(got
+            .iter()
+            .all(|a| a.port() == 19549 && a.ip().is_loopback()));
+        let looked_up = lookup("localhost:19549", LOOKUP_TIMEOUT).await.unwrap();
+        assert!(looked_up.iter().all(|a| a.ip().is_loopback()));
     }
 }

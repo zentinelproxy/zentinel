@@ -42,6 +42,7 @@ expected, and so on, is an error and not the setting's default. See
 | `graceful-shutdown-timeout-secs` | `> 0` |
 | `trace-id-format` | Must be `tinyflake` or `uuid` |
 | `client-ipv6-prefix-length` | Must be a whole number from `1` to `128` |
+| `resolvers` | One or more IP addresses as strings (IPv4 or IPv6, no port); written at most once |
 
 ### Listeners
 
@@ -273,6 +274,7 @@ Configuration validation failed:
 | `trace-id-format` | `tinyflake` | Compact, operator-friendly IDs |
 | `auto-reload` | `false` | Explicit reload preferred in production |
 | `client-ipv6-prefix-length` | `64` | The addresses of one IPv6 prefix usually belong to the same subscriber or site, so a `/64` is counted as one client |
+| `resolvers` | none | Upstream targets are resolved by the system resolver, as the host itself resolves names |
 
 ### Listener Defaults
 

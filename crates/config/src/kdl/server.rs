@@ -42,6 +42,7 @@ pub(crate) const RECOGNIZED_SYSTEM_KEYS: &[&str] = &[
     "auto-reload",
     "route-cache-size",
     "client-ipv6-prefix-length",
+    "resolvers",
 ];
 
 /// Every key the listener parsers read.
@@ -219,6 +220,47 @@ fn parse_client_ipv6_prefix_length(node: &kdl::KdlNode) -> Result<Ipv6PrefixLen>
         })
 }
 
+/// Parse `resolvers "172.16.0.1" "1.1.1.1"`: the nameservers upstream
+/// targets are resolved through, and none when absent.
+///
+/// Every argument has to be an IP address written as a string. Anything else
+/// (a hostname, an address with a port, a number) is an error rather than
+/// skipped: a nameserver silently dropped would send lookups somewhere the
+/// file does not say. A `resolvers` with no address is an error too, as it
+/// would quietly mean the system resolver.
+fn parse_resolvers(node: &kdl::KdlNode) -> Result<Vec<std::net::IpAddr>> {
+    const KEY: &str = "resolvers";
+    let Some(child) = get_unique_child(node, KEY)? else {
+        return Ok(Vec::new());
+    };
+    let block = node.name().value();
+    if child.entries().is_empty() {
+        return Err(anyhow::anyhow!(
+            "'{KEY}' in the '{block}' block needs at least one nameserver address, \
+             e.g. {KEY} \"172.16.0.1\". Remove it to use the system resolver."
+        ));
+    }
+    child
+        .entries()
+        .iter()
+        .map(|entry| {
+            let value = entry.value().as_string().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{KEY}' in the '{block}' block takes nameserver IP addresses as \
+                     strings, e.g. {KEY} \"172.16.0.1\" \"1.1.1.1\""
+                )
+            })?;
+            value.parse::<std::net::IpAddr>().map_err(|_| {
+                anyhow::anyhow!(
+                    "'{KEY}' in the '{block}' block: '{value}' is not an IP address. \
+                     Nameservers are given by address (queried on port 53), \
+                     e.g. {KEY} \"172.16.0.1\""
+                )
+            })
+        })
+        .collect()
+}
+
 pub fn parse_server_config(node: &kdl::KdlNode) -> Result<ServerConfig> {
     trace!("Parsing server configuration block");
 
@@ -247,6 +289,7 @@ pub fn parse_server_config(node: &kdl::KdlNode) -> Result<ServerConfig> {
         route_cache_size: get_usize_entry(node, "route-cache-size")?
             .unwrap_or_else(crate::server::default_route_cache_size),
         client_ipv6_prefix_length: parse_client_ipv6_prefix_length(node)?,
+        resolvers: parse_resolvers(node)?,
     };
 
     trace!(
@@ -255,6 +298,7 @@ pub fn parse_server_config(node: &kdl::KdlNode) -> Result<ServerConfig> {
         daemon = config.daemon,
         auto_reload = config.auto_reload,
         client_ipv6_prefix_length = config.client_ipv6_prefix_length.get(),
+        resolvers = ?config.resolvers,
         "Parsed server configuration"
     );
 
@@ -1475,5 +1519,50 @@ mod tests {
                 .unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("client-ipv6-prefix-length"), "{message}");
+    }
+
+    #[test]
+    fn resolvers_default_to_none_and_parse_ipv4_and_ipv6_addresses() {
+        let resolvers = |system: &str| parse_system(system).unwrap().resolvers;
+        assert!(resolvers("system { worker-threads 1 }").is_empty());
+        assert_eq!(
+            resolvers(r#"system { resolvers "172.16.0.1" "1.1.1.1" "2606:4700:4700::1111" }"#),
+            [
+                "172.16.0.1".parse::<std::net::IpAddr>().unwrap(),
+                "1.1.1.1".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ]
+        );
+        // The deprecated spelling of the block reads the same key.
+        assert_eq!(
+            resolvers(r#"server { resolvers "10.0.0.53" }"#),
+            ["10.0.0.53".parse::<std::net::IpAddr>().unwrap()]
+        );
+    }
+
+    /// A nameserver is an IP address. Anything else is refused when the file
+    /// is loaded rather than dropped, so lookups never go somewhere the file
+    /// does not say.
+    #[test]
+    fn resolvers_that_are_not_ip_addresses_are_an_error() {
+        for bad in [
+            r#""dns.example.com""#,
+            r#""172.16.0.1:53""#,
+            r#""172.16.0.1" "nope""#,
+            "53",
+            "#true",
+            "",
+        ] {
+            let err = parse_system(&format!("system {{ resolvers {bad} }}")).expect_err(bad);
+            assert!(err.to_string().contains("resolvers"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn resolvers_written_twice_is_an_error() {
+        let err =
+            parse_system(r#"system { resolvers "10.0.0.1"; resolvers "10.0.0.2" }"#).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("resolvers"), "{message}");
     }
 }

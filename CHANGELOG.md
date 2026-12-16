@@ -158,6 +158,17 @@ for details.
   `required` (either version) close a connection without a valid header;
   `optional` serves one without a header as before. A malformed header closes
   the connection in every mode. Off by default.
+- **Upstream hostname targets can be resolved through nameservers of your
+  choice.** `system { resolvers "172.16.0.1" "1.1.1.1" }` sends the DNS lookups
+  of `host:port` targets to those nameservers, over UDP on port 53, instead of
+  the system resolver: for example to reach backends whose names only the DNS
+  of a site-to-site VPN serves, without changing the host's resolver. The
+  lookups of requests and of active health checks both go there; answers are
+  cached, refreshed and failed over between a name's addresses as before, and
+  `/etc/hosts` is still read first. The names that service discovery
+  (`discovery` blocks) resolves, and ACME propagation checks, are not affected. An entry that is not an IP address is a
+  configuration error. Without `resolvers` nothing changes. Like the rest of
+  `system`, it is read at startup.
 
 ### Fixed
 - **Cookies sent by an HTTP/2 client reach an HTTP/1.1 upstream as one

@@ -141,7 +141,8 @@ pub(crate) type HostResolutions = Arc<Mutex<HashMap<String, HostResolution>>>;
 /// for at most a few seconds before refreshing it (see
 /// `upstream::resolve`), so the two disagree only briefly after a change.
 /// The cost is one lookup per hostname per interval, through the system
-/// resolver and its cache.
+/// resolver and its cache, or through the nameservers of
+/// `system { resolvers }` when they are set.
 pub(crate) struct ViewDiscovery {
     pub(crate) view: Arc<ActiveHealthView>,
     /// Configured target addresses (`host:port`), probed until a pool

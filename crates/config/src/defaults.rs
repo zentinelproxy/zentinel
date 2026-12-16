@@ -234,6 +234,7 @@ pub fn create_default_config() -> Config {
             auto_reload: false,
             route_cache_size: 1000,
             client_ipv6_prefix_length: Default::default(),
+            resolvers: Vec::new(),
         },
         listeners: vec![ListenerConfig {
             service: None,
