@@ -5315,6 +5315,16 @@ impl ProxyHttp for ZentinelProxy {
                                 &scope,
                             )
                             .await;
+                            // A completed trial is no longer in flight:
+                            // `report_result_with_latency` already recorded the
+                            // success (which may have closed the breaker) or the
+                            // failure (which re-opens it). Give the slot back so
+                            // a success that leaves the breaker half-open below
+                            // its threshold does not have to wait out the stall
+                            // timeout before another trial can be admitted.
+                            if let Some(ticket) = ctx.half_open_trial.take() {
+                                pool.release_half_open_slot(ticket).await;
+                            }
                         }
                         // Neither a success, which would also reset the
                         // breaker's run of real failures, nor a failure. If
@@ -6135,6 +6145,15 @@ fn is_upstream_error(error: &Error) -> bool {
 fn target_outcome(error: Option<&Error>, status: u16, refused: bool) -> TargetOutcome {
     if refused {
         return TargetOutcome::NoResult;
+    }
+    // A 101 Switching Protocols means the upstream granted the WebSocket
+    // upgrade: it was reachable and answered. The later close of that
+    // connection arrives here as an upstream-sourced error, but it is not a
+    // health signal — counting it would let a healthy service's ordinary
+    // WebSocket reconnects trip the circuit breaker (observed: the breaker
+    // flapping open with only 101s and no real failures in the logs).
+    if status == 101 {
+        return TargetOutcome::Success;
     }
     match error {
         Some(e) if is_upstream_error(e) => TargetOutcome::Failure,
@@ -10759,6 +10778,17 @@ mod target_outcome_tests {
     fn a_status_of_500_or_more_is_a_failure() {
         assert_eq!(target_outcome(None, 500, false), TargetOutcome::Failure);
         assert_eq!(target_outcome(None, 503, false), TargetOutcome::Failure);
+    }
+
+    #[test]
+    fn a_websocket_upgrade_is_a_success_even_if_the_connection_later_errors() {
+        // The 101 handshake is the health signal; the later close error is not.
+        let upstream = Error::new(ErrorType::ReadError).into_up();
+        assert_eq!(
+            target_outcome(Some(&upstream), 101, false),
+            TargetOutcome::Success
+        );
+        assert_eq!(target_outcome(None, 101, false), TargetOutcome::Success);
     }
 
     #[test]
