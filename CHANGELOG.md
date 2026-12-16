@@ -157,7 +157,11 @@ for details.
   rate limits, agents and the per-client connection limit. `v1`, `v2` and
   `required` (either version) close a connection without a valid header;
   `optional` serves one without a header as before. A malformed header closes
-  the connection in every mode. Off by default.
+  the connection in every mode. A connection waiting for its header counts
+  against `max-total-connections` (on `http` and `h2c` listeners) or as a TLS
+  handshake in progress (on `https` and `h2` ones), and against
+  `max-connections-per-client` once the header has named its client. Off by
+  default.
 - **Upstream hostname targets can be resolved through nameservers of your
   choice.** `system { resolvers "172.16.0.1" "1.1.1.1" }` sends the DNS lookups
   of `host:port` targets to those nameservers, over UDP on port 53, instead of

@@ -125,6 +125,12 @@ listener "behind-lb" {
   second handshake limit). Nothing is answered, since no request was read.
   This holds in `optional` mode too, for bytes that start like a header (`PROXY `
   or the v2 signature) and are not a valid one.
+- A connection waiting for its header is counted while it waits: against
+  `max-total-connections` (and its namespace's or service's) on `http` and
+  `h2c` listeners, where a graceful shutdown closes it; as a handshake in
+  progress on `https` and `h2` ones, as a TLS connection is before its
+  handshake ends. `max-connections-per-client` counts it once the header has
+  named its client, so the load balancer is not counted as one client.
 - A v1 `UNKNOWN` header, a v2 `LOCAL` header (a load balancer's health
   check), and a v2 header for anything but TCP over IPv4 or IPv6 are accepted,
   and the connection keeps the TCP peer as its client.

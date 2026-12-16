@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pingora_core::listeners::{PreTlsCallback, PreTlsProcess};
+use pingora_core::listeners::PreTlsProcess;
 use pingora_core::protocols::l4::socket::SocketAddr as PingoraSocketAddr;
 use pingora_core::protocols::l4::stream::Stream as L4Stream;
 use pingora_core::protocols::{GetSocketDigest, SocketDigest, Stream};
@@ -42,6 +42,7 @@ use tracing::{debug, warn};
 
 use zentinel_config::{ListenerConfig, ProxyProtocolMode};
 
+use crate::connection_limit::HandshakeTracker;
 use crate::proxy::listener_addr::listener_for_addr;
 
 /// What a v1 header starts with.
@@ -525,6 +526,23 @@ impl ProxyProtocolListeners {
             })
     }
 
+    /// The listener with `proxy-protocol` set that a connection with socket
+    /// digest `digest` arrived on, if it arrived on one.
+    fn listener_for(&self, digest: &SocketDigest) -> Option<&ListenerConfig> {
+        let local = digest.local_addr()?.as_inet().copied()?;
+        listener_for_addr(&self.listeners, local)
+            .filter(|l| l.proxy_protocol != ProxyProtocolMode::Off)
+    }
+
+    /// Whether [`Self::accept_cleartext`] reads a header from `stream`: a
+    /// cleartext connection on a listener with `proxy-protocol` set.
+    pub fn reads_cleartext_header(&self, stream: &Stream) -> bool {
+        stream.as_any().is::<L4Stream>()
+            && stream
+                .get_socket_digest()
+                .is_some_and(|digest| self.listener_for(&digest).is_some())
+    }
+
     /// Read the header of a connection accepted on a listener with
     /// `proxy-protocol` set, put back what was read past it, and make the
     /// client it names the connection's peer. A connection on any other
@@ -536,12 +554,7 @@ impl ProxyProtocolListeners {
         let Some(digest) = stream.get_socket_digest() else {
             return Ok(None);
         };
-        let Some(local) = digest.local_addr().and_then(|a| a.as_inet()).copied() else {
-            return Ok(None);
-        };
-        let Some(listener) = listener_for_addr(&self.listeners, local)
-            .filter(|l| l.proxy_protocol != ProxyProtocolMode::Off)
-        else {
+        let Some(listener) = self.listener_for(&digest) else {
             return Ok(None);
         };
         let read = read_header(stream, listener.proxy_protocol);
@@ -608,27 +621,48 @@ impl ProxyProtocolListeners {
 }
 
 /// Pingora's pre-TLS step for the TLS listeners: reads the PROXY protocol
-/// header of a connection on a listener with `proxy-protocol` set, then hands
-/// the connection to `next`, which sees the socket digest naming the client.
-/// An error closes the connection before the handshake; Pingora logs it.
+/// header of a connection on a listener with `proxy-protocol` set, and enters
+/// every connection in the handshake tracker.
+///
+/// A connection is entered before its header is read, so that one waiting for
+/// the header counts as a handshake in progress, as it is for the graceful
+/// shutdown's drain. Once the header is read the entry moves to the socket
+/// digest that names the client, which is the one `process_new` sees, and the
+/// handshake's duration is counted from there. An error closes the connection
+/// before the handshake; Pingora logs it.
 pub struct ReadProxyHeaderBeforeTls {
     listeners: Arc<ProxyProtocolListeners>,
-    next: PreTlsCallback,
+    handshakes: Arc<HandshakeTracker>,
 }
 
 impl ReadProxyHeaderBeforeTls {
-    pub fn new(listeners: Arc<ProxyProtocolListeners>, next: PreTlsCallback) -> Arc<Self> {
-        Arc::new(Self { listeners, next })
+    pub fn new(
+        listeners: Arc<ProxyProtocolListeners>,
+        handshakes: Arc<HandshakeTracker>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            listeners,
+            handshakes,
+        })
     }
 }
 
 #[async_trait]
 impl PreTlsProcess for ReadProxyHeaderBeforeTls {
     async fn process(&self, stream: &mut L4Stream) -> pingora_core::Result<()> {
+        // Held until the entry has moved: the entry counts only while its
+        // digest is alive, and reading the header may replace the stream's.
+        let accepted = stream.get_socket_digest();
+        if let Some(digest) = &accepted {
+            self.handshakes.began(digest);
+        }
         self.listeners.accept(stream).await.map_err(|e| {
             pingora_core::Error::explain(pingora_core::ErrorType::HandshakeError, e.to_string())
         })?;
-        self.next.process(stream).await
+        if let (Some(before), Some(after)) = (&accepted, stream.get_socket_digest()) {
+            self.handshakes.header_read(before, &after);
+        }
+        Ok(())
     }
 }
 

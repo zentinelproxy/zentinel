@@ -1498,8 +1498,8 @@ fn run_server(
     }
     // Counts TLS handshakes in progress for the drain: Pingora calls this on
     // each accepted TLS connection before the handshake. With a listener
-    // that has `proxy-protocol`, the header is read first, so the handshake
-    // is tracked under the socket digest that names the client.
+    // that has `proxy-protocol`, a connection is tracked from before its
+    // header is read, then under the socket digest that names the client.
     let mut listeners = pingora_core::listeners::Listeners::new();
     let pre_tls: pingora_core::listeners::PreTlsCallback = match &proxy_protocol {
         Some(proxy_protocol) => zentinel_proxy::proxy_protocol::ReadProxyHeaderBeforeTls::new(

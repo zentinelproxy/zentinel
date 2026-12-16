@@ -172,9 +172,12 @@ pub fn per_client_limit_notes(config: &Config) -> Vec<String> {
 /// A connection is entered by Pingora's pre-TLS hook, which runs on the raw
 /// TCP stream before the handshake (plain HTTP listeners have no handshake and
 /// do not call it), and removed when the handshaken connection reaches
-/// `process_new`. A handshake that fails is not reported to anyone, so each
-/// entry holds only a weak reference to the connection's socket digest: when
-/// Pingora drops the failed connection the entry no longer counts.
+/// `process_new`. On a listener with `proxy-protocol` it is entered before its
+/// header is read, so that one still waiting for the header counts as well
+/// (see [`crate::proxy_protocol::ReadProxyHeaderBeforeTls`]). A handshake that
+/// fails is not reported to anyone, so each entry holds only a weak reference
+/// to the connection's socket digest: when Pingora drops the failed connection
+/// the entry no longer counts.
 ///
 /// Entries are keyed by the address of the digest, so `began` and `finished`
 /// are O(1) on the accept path. The address cannot be reused while an entry
@@ -232,7 +235,7 @@ impl HandshakeTracker {
             .count()
     }
 
-    fn began(&self, digest: &Arc<SocketDigest>) {
+    pub(crate) fn began(&self, digest: &Arc<SocketDigest>) {
         let mut pending = self.pending.lock();
         if pending.entries.len() >= pending.sweep_at.max(MIN_SWEEP_AT) {
             pending
@@ -243,6 +246,19 @@ impl HandshakeTracker {
         pending.entries.insert(
             Arc::as_ptr(digest) as usize,
             (Arc::downgrade(digest), Instant::now()),
+        );
+    }
+
+    /// The connection entered under `before` has read its PROXY protocol
+    /// header, which may have given it a new socket digest, `after`: track it
+    /// under `after` from now on, its handshake beginning now. The two steps
+    /// are taken under one lock, so the drain never sees it in neither.
+    pub(crate) fn header_read(&self, before: &Arc<SocketDigest>, after: &Arc<SocketDigest>) {
+        let mut pending = self.pending.lock();
+        pending.entries.remove(&(Arc::as_ptr(before) as usize));
+        pending.entries.insert(
+            Arc::as_ptr(after) as usize,
+            (Arc::downgrade(after), Instant::now()),
         );
     }
 
@@ -305,8 +321,10 @@ pub struct ConnectionLimitedApp<A> {
     /// reload does not change it.
     client_prefix: Ipv6PrefixLen,
     /// Set when a listener has `proxy-protocol`: reads the header of each
-    /// cleartext connection on one before it is counted, so that it is
-    /// counted as the client the header names.
+    /// cleartext connection on one. The connection counts toward the totals
+    /// while it waits for the header, and toward its client once the header
+    /// has named it, so that the per-client limits count the client and not
+    /// the balancer.
     proxy_protocol: Option<Arc<ProxyProtocolListeners>>,
 }
 
@@ -326,6 +344,18 @@ const H2C_ONLY_RESPONSE: &[u8] = b"HTTP/1.1 505 HTTP Version Not Supported\r\n\
 /// The slots one connection holds: the global one, and its namespace's and
 /// service's.
 type Permits = (ConnectionPermit, Vec<ConnectionPermit>);
+
+/// Which of a connection's slots [`ConnectionLimitedApp::admit_slots`] takes,
+/// in the global, namespace and service counts alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slots {
+    /// The total and the per-client ones, in one step.
+    All,
+    /// The total ones alone, for a connection whose client is not known yet.
+    Totals,
+    /// The per-client ones alone, for a connection holding its total ones.
+    PerClient,
+}
 
 impl<A> ConnectionLimitedApp<A> {
     /// `limits` is given the connection's peer IP and local address and
@@ -407,6 +437,16 @@ impl<A> ConnectionLimitedApp<A> {
 
     /// Take the slots for a connection from `peer`, or log why there are none.
     fn admit(&self, peer: Option<IpAddr>, local: Option<SocketAddr>) -> Option<Permits> {
+        self.admit_slots(peer, local, Slots::All)
+    }
+
+    /// [`Self::admit`], taking only the slots `slots` names.
+    fn admit_slots(
+        &self,
+        peer: Option<IpAddr>,
+        local: Option<SocketAddr>,
+        slots: Slots,
+    ) -> Option<Permits> {
         let limits = (self.limits)(peer, local);
         // Who the connection is counted as, for the global, namespace and
         // service counts alike.
@@ -425,10 +465,12 @@ impl<A> ConnectionLimitedApp<A> {
                 "Connection refused: connection limit reached"
             );
         };
-        let global = match self
-            .limiter
-            .try_acquire(client, limits.max_total, limits.max_per_client)
-        {
+        let acquire = |limiter: &Arc<ConnectionLimiter>, max_total, max_per_client| match slots {
+            Slots::All => limiter.try_acquire(client, max_total, max_per_client),
+            Slots::Totals => limiter.try_acquire_total(max_total),
+            Slots::PerClient => limiter.try_acquire_per_client(client, max_per_client),
+        };
+        let global = match acquire(&self.limiter, limits.max_total, limits.max_per_client) {
             Ok(permit) => permit,
             Err(refusal) => {
                 refused("global", refusal);
@@ -438,7 +480,7 @@ impl<A> ConnectionLimitedApp<A> {
         let mut scoped_permits = Vec::new();
         for scope in [limits.namespace, limits.service].into_iter().flatten() {
             let limiter = Arc::clone(self.namespaces.lock().entry(scope.id.clone()).or_default());
-            match limiter.try_acquire(client, scope.max_total, scope.max_per_client) {
+            match acquire(&limiter, scope.max_total, scope.max_per_client) {
                 Ok(permit) => scoped_permits.push(permit),
                 Err(refusal) => {
                     // The slots already taken are given back on drop.
@@ -516,11 +558,30 @@ where
     ) -> Option<Stream> {
         // Dropping the stream closes the connection. Nothing has been read
         // from it, so there is no request to answer with a status code.
-        let stream = match &self.proxy_protocol {
-            Some(listeners) => listeners.accept_cleartext(stream).await?,
-            None => stream,
+        let (stream, totals) = match &self.proxy_protocol {
+            Some(listeners) if listeners.reads_cleartext_header(&stream) => {
+                // Counted toward the totals while it waits for its header, so
+                // that no connection is held uncounted; toward its client
+                // once the header has named it.
+                let totals =
+                    self.admit_slots(peer_ip(&stream), local_addr(&stream), Slots::Totals)?;
+                // A connection still waiting for its header has sent nothing
+                // to serve: a shutdown closes it, as it would an idle one,
+                // rather than holding up the drain.
+                let mut shutdown = shutdown.clone();
+                let stream = tokio::select! {
+                    stream = listeners.accept_cleartext(stream) => stream?,
+                    Ok(_) = shutdown.wait_for(|&shutting_down| shutting_down) => return None,
+                };
+                (stream, Some(totals))
+            }
+            _ => (stream, None),
         };
-        let permits = self.admit(peer_ip(&stream), local_addr(&stream));
+        let (peer, local) = (peer_ip(&stream), local_addr(&stream));
+        let permits = match totals {
+            Some(_) => self.admit_slots(peer, local, Slots::PerClient),
+            None => self.admit(peer, local),
+        };
         // The connection now holds its slot (or has been refused), so it is
         // no longer in between; at no point is it in neither count.
         if let (Some(tracker), Some(digest)) = (&self.handshakes, stream.get_socket_digest()) {
@@ -529,7 +590,7 @@ where
                 tracker.record_handshake(tls.as_ref().map(|d| d.version.as_ref()), took);
             }
         }
-        let _permits = permits?;
+        let _permits = (totals, permits?);
         let mut stream = stream;
         if let Some(timeout) = self.h2_preface {
             if !opens_with_h2_preface(&mut stream, timeout).await? {
@@ -1142,6 +1203,157 @@ mod tests {
             tracker.entries()
         );
         assert_eq!(tracker.in_progress(Duration::from_secs(60)), live.len());
+    }
+
+    /// The entry of a connection whose PROXY protocol header gave it a new
+    /// socket digest moves to the new one, which `process_new` sees.
+    #[test]
+    fn a_handshake_moves_to_the_digest_its_header_gave_it() {
+        let tracker = HandshakeTracker::default();
+        let wait = Duration::from_secs(60);
+        let (accepted, proxied) = (digest(), digest());
+        tracker.began(&accepted);
+        tracker.header_read(&accepted, &proxied);
+        drop(accepted);
+        assert_eq!(tracker.in_progress(wait), 1);
+        assert!(tracker.finished(&proxied).is_some());
+        assert_eq!((tracker.in_progress(wait), tracker.entries()), (0, 0));
+
+        // A header that left the digest as it was (`UNKNOWN`, `LOCAL`).
+        let same = digest();
+        tracker.began(&same);
+        tracker.header_read(&same, &same);
+        assert_eq!(tracker.entries(), 1);
+        assert!(tracker.finished(&same).is_some());
+    }
+
+    /// An app whose `proxy-protocol "v1"` listener is `listener`, with
+    /// `limits` for every connection.
+    fn proxy_protocol_app(
+        listener: &TcpListener,
+        limiter: &Arc<ConnectionLimiter>,
+        limits: ConnectionLimits,
+    ) -> (
+        Arc<ConnectionLimitedApp<HoldingApp>>,
+        mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    ) {
+        let config = Config::from_kdl(&format!(
+            r#"
+            schema-version "1.0"
+            system {{ worker-threads 1 }}
+            listeners {{
+                listener "lb" {{
+                    address "{}"
+                    proxy-protocol "v1"
+                }}
+            }}
+            "#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (started, started_rx) = mpsc::unbounded_channel();
+        let app =
+            ConnectionLimitedApp::new(HoldingApp { started }, Arc::clone(limiter), move |_, _| {
+                limits.clone()
+            })
+            .with_proxy_protocol(ProxyProtocolListeners::new(&config.listeners));
+        (Arc::new(app), started_rx)
+    }
+
+    fn v1_header(client: &str, listener: &TcpListener) -> String {
+        format!(
+            "PROXY TCP4 {client} 127.0.0.1 40000 {}\r\n",
+            listener.local_addr().unwrap().port()
+        )
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// #1019: a cleartext connection on a `proxy-protocol` listener counts
+    /// toward the total while it waits for its header, and toward the client
+    /// the header names once it has arrived, not toward the balancer.
+    #[tokio::test]
+    async fn a_connection_waiting_for_its_proxy_header_holds_a_total_slot() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let limiter = ConnectionLimiter::new();
+        let (app, mut started_rx) = proxy_protocol_app(
+            &listener,
+            &limiter,
+            ConnectionLimits {
+                max_total: Some(2),
+                max_per_client: Some(1),
+                ..Default::default()
+            },
+        );
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let spawn = |stream: Stream| {
+            let (app, shutdown) = (Arc::clone(&app), shutdown.clone());
+            tokio::spawn(async move { app.process_new(stream, &shutdown).await })
+        };
+
+        // Two connections that have sent nothing yet take both total slots,
+        // and no client's.
+        let (stream, mut first) = accepted(&listener).await;
+        let first_task = spawn(stream);
+        let (stream, mut second) = accepted(&listener).await;
+        let second_task = spawn(stream);
+        until("both are counted", || limiter.total() == 2).await;
+        assert_eq!(limiter.tracked_clients(), 0);
+
+        // A third is refused before its header is read.
+        let (stream, _third) = accepted(&listener).await;
+        assert!(app.process_new(stream, &shutdown).await.is_none());
+        assert_eq!(limiter.total(), 2);
+
+        // The header's client is the one counted, not the balancer.
+        let client: IpAddr = "192.0.2.10".parse().unwrap();
+        first
+            .write_all(v1_header("192.0.2.10", &listener).as_bytes())
+            .await
+            .unwrap();
+        let first_done = started_rx.recv().await.unwrap();
+        assert_eq!((limiter.total(), limiter.for_client(client)), (2, 1));
+        assert_eq!(limiter.for_client("127.0.0.1".parse().unwrap()), 0);
+
+        // The same client again is over its limit: the connection is closed
+        // and its total slot given back.
+        second
+            .write_all(v1_header("192.0.2.10", &listener).as_bytes())
+            .await
+            .unwrap();
+        assert!(second_task.await.unwrap().is_none());
+        assert_eq!((limiter.total(), limiter.for_client(client)), (1, 1));
+
+        first_done.send(()).unwrap();
+        first_task.await.unwrap();
+        assert_eq!((limiter.total(), limiter.tracked_clients()), (0, 0));
+    }
+
+    /// A connection still waiting for its header when the shutdown begins is
+    /// closed, rather than held until the header timeout and holding up the
+    /// drain with it.
+    #[tokio::test]
+    async fn a_shutdown_closes_a_connection_waiting_for_its_proxy_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let limiter = ConnectionLimiter::new();
+        let (app, _started_rx) =
+            proxy_protocol_app(&listener, &limiter, ConnectionLimits::default());
+        let (tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let (stream, _client) = accepted(&listener).await;
+        let waiting = tokio::spawn(async move { app.process_new(stream, &shutdown).await });
+        until("the connection is counted", || limiter.total() == 1).await;
+        tx.send(true).unwrap();
+        assert!(waiting.await.unwrap().is_none());
+        assert_eq!(limiter.total(), 0);
     }
 
     /// The tracker takes no part in any limit: a refused connection is

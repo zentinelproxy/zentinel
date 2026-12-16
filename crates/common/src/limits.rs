@@ -475,7 +475,7 @@ impl MultiRateLimiter {
     }
 }
 
-/// Why [`ConnectionLimiter::try_acquire`] refused a connection.
+/// Why a [`ConnectionLimiter`] refused a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRefusal {
     /// `max-total-connections` connections are already open.
@@ -649,6 +649,38 @@ impl ConnectionLimiter {
         max_total: Option<usize>,
         max_per_client: Option<usize>,
     ) -> Result<ConnectionPermit, ConnectionRefusal> {
+        self.acquire(true, client, max_total, max_per_client)
+    }
+
+    /// The total half of [`Self::try_acquire`], for a connection whose client
+    /// is not known yet: one on a `proxy-protocol` listener, waiting for the
+    /// header that names it. [`Self::try_acquire_per_client`] takes the other
+    /// half once it is known. Each permit gives back only what it took.
+    pub fn try_acquire_total(
+        self: &Arc<Self>,
+        max_total: Option<usize>,
+    ) -> Result<ConnectionPermit, ConnectionRefusal> {
+        self.acquire(true, None, max_total, None)
+    }
+
+    /// The per-client half of [`Self::try_acquire`]: counts `client` without
+    /// counting toward the total, which [`Self::try_acquire_total`] has done.
+    /// A `client` of `None` counts nothing.
+    pub fn try_acquire_per_client(
+        self: &Arc<Self>,
+        client: Option<IpAddr>,
+        max_per_client: Option<usize>,
+    ) -> Result<ConnectionPermit, ConnectionRefusal> {
+        self.acquire(false, client, None, max_per_client)
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        counts_total: bool,
+        client: Option<IpAddr>,
+        max_total: Option<usize>,
+        max_per_client: Option<usize>,
+    ) -> Result<ConnectionPermit, ConnectionRefusal> {
         let mut counts = self.counts.lock();
         if let Some(limit) = max_total {
             if counts.total >= limit {
@@ -660,12 +692,15 @@ impl ConnectionLimiter {
                 return Err(ConnectionRefusal::PerClient { limit });
             }
         }
-        counts.total += 1;
+        if counts_total {
+            counts.total += 1;
+        }
         if let Some(ip) = client {
             *counts.per_client.entry(ip).or_insert(0) += 1;
         }
         Ok(ConnectionPermit {
             limiter: Arc::clone(self),
+            counts_total,
             client,
         })
     }
@@ -691,9 +726,11 @@ impl ConnectionLimiter {
         self.counts.lock().per_client.len()
     }
 
-    fn release(&self, client: Option<IpAddr>) {
+    fn release(&self, counts_total: bool, client: Option<IpAddr>) {
         let mut counts = self.counts.lock();
-        counts.total = counts.total.saturating_sub(1);
+        if counts_total {
+            counts.total = counts.total.saturating_sub(1);
+        }
         if let Some(ip) = client {
             if let std::collections::hash_map::Entry::Occupied(mut entry) =
                 counts.per_client.entry(ip)
@@ -710,12 +747,15 @@ impl ConnectionLimiter {
 /// An open connection's slot in a [`ConnectionLimiter`], released on drop.
 pub struct ConnectionPermit {
     limiter: Arc<ConnectionLimiter>,
+    /// Whether the permit holds a slot of the total: all but those of
+    /// [`ConnectionLimiter::try_acquire_per_client`] do.
+    counts_total: bool,
     client: Option<IpAddr>,
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        self.limiter.release(self.client);
+        self.limiter.release(self.counts_total, self.client);
     }
 }
 
@@ -878,6 +918,46 @@ mod tests {
         // Clients with no open connection are forgotten, so the map cannot
         // grow with every address that ever connected.
         assert_eq!(limiter.tracked_clients(), 0);
+    }
+
+    /// The two halves count what `try_acquire` counts, at different times,
+    /// and each permit gives back only its own half.
+    #[test]
+    fn connection_limiter_takes_the_total_and_the_per_client_slot_apart() {
+        let limiter = ConnectionLimiter::new();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+
+        let total_1 = limiter.try_acquire_total(Some(2)).unwrap();
+        let total_2 = limiter.try_acquire_total(Some(2)).unwrap();
+        assert_eq!(
+            limiter.try_acquire_total(Some(2)).err(),
+            Some(ConnectionRefusal::Total { limit: 2 })
+        );
+        assert_eq!((limiter.total(), limiter.tracked_clients()), (2, 0));
+
+        // Counted toward its client without taking a second total slot, so
+        // a full total does not refuse it.
+        let client_1 = limiter.try_acquire_per_client(Some(a), Some(1)).unwrap();
+        assert_eq!((limiter.total(), limiter.for_client(a)), (2, 1));
+        assert_eq!(
+            limiter.try_acquire_per_client(Some(a), Some(1)).err(),
+            Some(ConnectionRefusal::PerClient { limit: 1 })
+        );
+        // And it counts toward the same client as a whole permit does.
+        assert_eq!(
+            limiter.try_acquire(Some(a), None, Some(1)).err(),
+            Some(ConnectionRefusal::PerClient { limit: 1 })
+        );
+
+        drop(client_1);
+        assert_eq!((limiter.total(), limiter.tracked_clients()), (2, 0));
+        drop(total_1);
+        assert_eq!(limiter.total(), 1);
+        // No client, nothing counted.
+        let nobody = limiter.try_acquire_per_client(None, Some(0)).unwrap();
+        assert_eq!((limiter.total(), limiter.tracked_clients()), (1, 0));
+        drop((nobody, total_2));
+        assert_eq!(limiter.total(), 0);
     }
 
     #[test]

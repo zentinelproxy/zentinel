@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod support;
 use support::{listen_local, start_proxy, ProxyProcess};
@@ -241,6 +241,20 @@ fn v2(ver_cmd: u8, family: u8, rest: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether the proxy has closed `tcp`, which has sent nothing: a read finds
+/// the end of the stream or a reset rather than waiting for bytes.
+fn closed_by_proxy(mut tcp: &TcpStream) -> bool {
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    match tcp.read(&mut [0u8; 1]) {
+        Ok(read) => read == 0,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
 fn forwarded_for(proxy: &Proxy, path: &str) -> Option<String> {
     proxy.seen.lock().unwrap().get(path).cloned()
 }
@@ -365,4 +379,91 @@ fn a_connection_without_the_required_header_is_closed_unanswered() {
 
     // The listeners still serve connections that send the header.
     assert_eq!(get_plain(proxy.plain_v1, v1.as_bytes(), "/after"), 200);
+}
+
+/// #1019: a connection waiting for its header holds a slot of
+/// `max-total-connections`, so connections that send nothing cannot be held
+/// open past the limit.
+#[test]
+fn connections_waiting_for_the_header_count_against_max_total_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Seen::default();
+    let (backend, backend_port) = listen_local();
+    spawn_backend(backend, seen);
+    let (_child, ports) = start_proxy(dir.path(), 1, |ports| {
+        format!(
+            r#"
+system {{ worker-threads 1 }}
+limits {{ max-total-connections 2 }}
+listeners {{
+    listener "plain-v1" {{
+        address "127.0.0.1:{}"
+        protocol "http"
+        proxy-protocol "v1"
+    }}
+}}
+upstreams {{
+    upstream "backend" {{
+        target "127.0.0.1:{backend_port}"
+    }}
+}}
+routes {{
+    route "all" {{
+        matches {{ path-prefix "/" }}
+        upstream "backend"
+    }}
+}}
+observability {{
+    metrics {{ enabled #false }}
+}}
+"#,
+            ports[0],
+        )
+    });
+    let port = ports[0];
+    let v1 = format!("PROXY TCP4 192.0.2.10 127.0.0.1 40000 {port}\r\n");
+    let served_within = |path: &str, expected: u16| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while get_plain(port, v1.as_bytes(), path) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "{path}: never answered with {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // The startup probes may still hold a slot for a moment.
+    served_within("/ready", 200);
+
+    // Of three connections that send nothing, the two slots hold two at most:
+    // the proxy closes the rest unanswered instead of waiting for a header.
+    let idle: Vec<TcpStream> = (0..3).map(|_| connect(port)).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut held = loop {
+        let held: Vec<&TcpStream> = idle.iter().filter(|tcp| !closed_by_proxy(tcp)).collect();
+        if held.len() < idle.len() {
+            break held;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all three idle connections were held past max-total-connections 2"
+        );
+    };
+
+    // One that was held was waiting for its header: it is served once the
+    // header arrives.
+    let mut tcp = held.pop().expect("no idle connection was held");
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut wire = v1.as_bytes().to_vec();
+    wire.extend_from_slice(request("/late-header").as_bytes());
+    tcp.write_all(&wire).unwrap();
+    let mut raw = Vec::new();
+    let _ = tcp.read_to_end(&mut raw);
+    assert_eq!(status(&raw), 200);
+    drop(held);
+    drop(idle);
+
+    // Its slot is given back when it closes.
+    served_within("/after", 200);
 }
