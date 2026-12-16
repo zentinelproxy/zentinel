@@ -6140,6 +6140,10 @@ fn target_outcome(error: Option<&Error>, status: u16, refused: bool) -> TargetOu
         Some(e) if is_upstream_error(e) => TargetOutcome::Failure,
         Some(_) => TargetOutcome::NoResult,
         None if (1..500).contains(&status) => TargetOutcome::Success,
+        // 503 is the proxy's own "no healthy upstream" answer (its breaker
+        // is open); counting it against that same breaker would keep the
+        // circuit open in a feedback loop, so it is not an upstream failure.
+        None if status == 503 => TargetOutcome::NoResult,
         None => TargetOutcome::Failure,
     }
 }
@@ -10758,7 +10762,14 @@ mod target_outcome_tests {
     #[test]
     fn a_status_of_500_or_more_is_a_failure() {
         assert_eq!(target_outcome(None, 500, false), TargetOutcome::Failure);
-        assert_eq!(target_outcome(None, 503, false), TargetOutcome::Failure);
+        assert_eq!(target_outcome(None, 502, false), TargetOutcome::Failure);
+    }
+
+    #[test]
+    fn a_503_no_healthy_upstream_is_not_a_failure() {
+        // 503 is the proxy's own "no healthy upstream" answer; it must not
+        // feed the circuit breaker that produced it.
+        assert_eq!(target_outcome(None, 503, false), TargetOutcome::NoResult);
     }
 
     #[test]
