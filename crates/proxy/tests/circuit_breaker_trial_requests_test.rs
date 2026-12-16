@@ -506,3 +506,190 @@ fn a_failed_attempt_is_counted_once() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+const BREAKER_CLOSED_LOG: &str = "Circuit breaker closed";
+
+/// A half-open trial that succeeds gives its slot back. With one slot and
+/// three successes needed to close, the second trial used to keep the only
+/// slot after it succeeded: the breaker refused every request to the healthy
+/// target with 503 until the period started over `timeout-seconds` later.
+#[test]
+fn successful_trials_give_their_slots_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_backend();
+    let proxy = Proxy::start(dir.path(), |port| {
+        config(
+            port,
+            backend.port,
+            "failure-threshold 1\nsuccess-threshold 3\ntimeout-seconds 2\n\
+             half-open-max-requests 1",
+            None,
+        )
+    });
+
+    // A dropped connection is a failure of the target: the breaker opens.
+    post(proxy.port, "drop-connection");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !proxy.log().contains(BREAKER_OPENED_LOG) {
+        assert!(
+            Instant::now() < deadline,
+            "the breaker did not open; log:\n{}",
+            proxy.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The request that ends the open period is let through.
+    post_until(&proxy, "hello", 200, Duration::from_secs(10)).unwrap_or_else(|e| {
+        panic!(
+            "the breaker never let a trial through: {e}; log:\n{}",
+            proxy.log()
+        )
+    });
+    // The trials after it each take the one slot and give it back.
+    for n in 2..=3 {
+        let (status, body) = post(proxy.port, "hello");
+        assert_eq!(
+            status,
+            200,
+            "trial {n} was refused: {body:?}; log:\n{}",
+            proxy.log()
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !proxy.log().contains(BREAKER_CLOSED_LOG) {
+        assert!(
+            Instant::now() < deadline,
+            "three successful trials did not close the breaker; log:\n{}",
+            proxy.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !proxy.log().contains(PERIOD_RESTARTED_LOG),
+        "a successful trial kept its slot until the period started over; log:\n{}",
+        proxy.log()
+    );
+}
+
+/// A backend that grants every WebSocket upgrade and then resets the
+/// connection, and answers 200 to anything else.
+fn spawn_websocket_backend() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    // The accept value is not checked by the proxy.
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Accept: \
+                         s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                    // Linger 0: the close is a reset, an error the proxy reads
+                    // from the upstream in the middle of the session.
+                    let linger = libc::linger {
+                        l_onoff: 1,
+                        l_linger: 0,
+                    };
+                    // SAFETY: the descriptor is open for the call, and the
+                    // option value is a `linger` of the size passed.
+                    unsafe {
+                        libc::setsockopt(
+                            std::os::fd::AsRawFd::as_raw_fd(&stream),
+                            libc::SOL_SOCKET,
+                            libc::SO_LINGER,
+                            (&linger as *const libc::linger).cast(),
+                            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                        );
+                    }
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
+                    );
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Opens a WebSocket through the proxy and waits for the connection to end.
+/// Returns the status the proxy answered the upgrade with.
+fn websocket_session(port: u16) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    parse_status(&raw).0
+}
+
+/// A WebSocket session that the upstream granted (101) and that later ends in
+/// an upstream error says nothing against the target: the handshake is the
+/// health signal. Each such close used to count as a failure, so ordinary
+/// reconnects opened the breaker and took a healthy upstream out of service.
+#[test]
+fn websocket_sessions_ending_in_an_upstream_error_do_not_open_the_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = spawn_websocket_backend();
+    let proxy = Proxy::start(dir.path(), |port| {
+        config(
+            port,
+            backend,
+            "failure-threshold 2\nsuccess-threshold 1\ntimeout-seconds 300",
+            None,
+        )
+        .replace(
+            r#"matches { path-prefix "/" }"#,
+            r#"matches { path-prefix "/" }
+        websocket #true"#,
+        )
+    });
+    for n in 1..=4 {
+        assert_eq!(
+            websocket_session(proxy.port),
+            101,
+            "WebSocket {n} was not upgraded; log:\n{}",
+            proxy.log()
+        );
+    }
+    let (status, body) = send_with_body(proxy.port, "POST", "hello");
+    assert_eq!(
+        status,
+        200,
+        "the target was taken out of rotation: {body:?}; log:\n{}",
+        proxy.log()
+    );
+    assert!(
+        !proxy.log().contains(BREAKER_OPENED_LOG),
+        "the breaker opened; log:\n{}",
+        proxy.log()
+    );
+}

@@ -725,6 +725,7 @@ request ends, for its last attempt:
 
 | Outcome | Reported as |
 |---------|-------------|
+| WebSocket upgrade granted (101), however the session ends | Success |
 | Status below 500 | Success |
 | Status of 500 or more | Failure |
 | Connection failure, upstream timeout, upstream read or write error | Failure |
@@ -736,6 +737,17 @@ reset the run of failures, count towards closing the breaker, or reach the
 load balancer's health and latency accounting. When it was a half-open trial,
 it gives its trial slot back so another request can take its place; so does
 the attempt before a retry, if it reported nothing.
+
+A half-open trial that reports a success or a failure gives its slot back too,
+once its result is recorded: `half_open_max_requests` limits the trials in
+flight, not the trials in a half-open period. A failure re-opens the breaker,
+and a success either closes it or leaves room for the next trial.
+
+A WebSocket session ends with an error of the upstream whenever the upstream
+resets the connection or the session idles out, which is how sessions often
+end. That error is not reported: the granted upgrade is what the request says
+about the target. An upstream that refuses the upgrade, or fails before it
+answers, is reported as any other request.
 
 `failure_threshold` counts the failures that are reported. An error of the
 upstream after the connection was established counts once per attempt, an
