@@ -5124,6 +5124,13 @@ impl ProxyHttp for ZentinelProxy {
             && !ctx.request_refused_by_agent
             && !replaced_unprocessed_first_attempt
             && !ctx.attempt_failure_reported
+            // An upgraded WebSocket (101) reached the upstream: the handshake
+            // succeeded. A later read/write error is the connection closing or
+            // idling out, not a health failure — counting it would let a
+            // healthy service's ordinary WebSocket churn trip the circuit
+            // breaker (observed: hundreds of read_timeout failures from idle
+            // WebSockets while the upstream was healthy).
+            && !ctx.websocket_upgraded
         {
             // Counted here, once for this attempt; `logging` leaves it out.
             ctx.attempt_failure_reported = true;
