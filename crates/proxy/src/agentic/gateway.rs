@@ -43,7 +43,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// are required on every request, `clientInfo` "SHOULD" be included).
 const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
-const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+pub const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 
 /// The JSON-RPC error codes 2026-07-28 defines (Base Protocol, Error Codes),
 /// and the one it pins an HTTP status to for unknown methods.
@@ -122,7 +122,7 @@ impl UpstreamState {
 }
 
 /// Whether a value is a usable session ID: non-empty visible ASCII.
-fn is_session_id(s: &str) -> bool {
+pub fn is_session_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
@@ -639,8 +639,8 @@ async fn probe(to: &Endpoint) -> Result<Era, GatewayError> {
     classify_probe(raw.status, doc.as_ref())
 }
 
-/// The `server/discover` request the gateway probes with.
-fn discover_request() -> Value {
+/// The `server/discover` request the gateway and the health check probe with.
+pub fn discover_request() -> Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": "zentinel-discover",
