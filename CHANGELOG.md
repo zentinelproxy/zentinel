@@ -125,6 +125,19 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **The `mcp` health check no longer marks a conforming MCP server
+  unhealthy.** The check announced revision 2026-07-28 but sent an
+  `initialize`, which that revision does not have, without the metadata it
+  requires on every request. A server that enforces the revision refused it
+  with 400, was taken out of rotation, and the route answered 503. An earlier
+  server that refuses a revision it does not know failed the same way. The
+  check now sends a conforming `server/discover`, and to a server that does not
+  answer it the handshake of the earlier revisions: `initialize` and, with
+  `expected-tools`, `notifications/initialized`, then `tools/list` on the
+  revision agreed on. An earlier server sees one `server/discover` it does not
+  know at startup and after a failed check.
+
 ## [26.12_18] - 2026-12-18
 
 **Crate version:** 0.6.85

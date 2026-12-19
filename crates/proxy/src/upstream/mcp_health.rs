@@ -5,12 +5,21 @@
 //! expose no `/health` at all -- so for a route whose whole purpose is calling
 //! tools, the usual checks confirm the least interesting property available.
 //!
-//! This one speaks the protocol instead. It sends `initialize`, which is the
-//! one method a server must answer without an established session, and treats
-//! a JSON-RPC result carrying a `protocolVersion` as proof of life. Given
-//! `expected-tools` it goes further and asks `tools/list`, so a server that is
-//! up but has lost the backend behind its tools is marked unhealthy rather than
-//! left in rotation to fail real calls.
+//! This one speaks the protocol instead, on whichever revision the server does:
+//!
+//! - 2026-07-28 has no handshake, and every server must answer
+//!   `server/discover`. A result is proof of life.
+//! - Earlier revisions start with `initialize`, the one method a server must
+//!   answer without an established session. There a result carrying a
+//!   `protocolVersion` is proof of life.
+//!
+//! Given `expected-tools` it goes further and asks `tools/list`, so a server
+//! that is up but has lost the backend behind its tools is marked unhealthy
+//! rather than left in rotation to fail real calls.
+//!
+//! The requests are the ones the gateway sends
+//! ([`crate::agentic::gateway`]), so the probe is as conforming as the
+//! traffic it stands for.
 //!
 //! # Example
 //!
@@ -33,17 +42,22 @@ use pingora_core::{Error, ErrorType::CustomCode, Result};
 use pingora_load_balancing::health_check::HealthCheck as PingoraHealthCheck;
 use pingora_load_balancing::Backend;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, trace};
 
-/// Protocol revision the probe announces.
-///
-/// Kept equal to the first revision the proxy's own policy will accept, so a
-/// server that refuses the probe's version would also have refused the traffic
-/// this check exists to protect.
-pub const PROBE_PROTOCOL_VERSION: &str = "2026-07-28";
+use crate::agentic::gateway::{self, UpstreamState};
+use crate::agentic::mcp;
+
+/// How the probe names itself to a server.
+const CLIENT_NAME: &str = "zentinel-healthcheck";
+
+/// Most backends remembered as speaking an earlier revision. Bounded because
+/// service discovery can keep producing new addresses.
+const MAX_REMEMBERED: usize = 4096;
 
 /// Largest response the probe will read. A `tools/list` from a server with a
 /// very large surface can be sizeable, and truncating it would look like a
@@ -55,10 +69,13 @@ pub struct McpHealthCheck {
     /// Path to POST to.
     path: String,
     /// Tools that must be present for the backend to be healthy. Empty means
-    /// the check stops after `initialize`.
+    /// the check stops once the server has shown that it speaks MCP.
     expected_tools: Vec<String>,
     /// Connection and response timeout, applied per request.
     timeout: Duration,
+    /// Backends known to speak an earlier revision, which are sent `initialize`
+    /// at once instead of a `server/discover` they refuse every time.
+    earlier: Mutex<HashSet<String>>,
     /// Consecutive successes needed to mark healthy.
     pub consecutive_success: usize,
     /// Consecutive failures needed to mark unhealthy.
@@ -76,6 +93,7 @@ impl McpHealthCheck {
             },
             expected_tools,
             timeout,
+            earlier: Mutex::default(),
             consecutive_success: 1,
             consecutive_failure: 1,
         }
@@ -89,38 +107,18 @@ impl McpHealthCheck {
     /// the defect shape that keeps a feature working in one place and silently
     /// not in the other. Both call this.
     pub async fn check_backend(&self, addr: &str) -> std::result::Result<(), String> {
-        // `initialize` first. It is the only method guaranteed to be answerable
-        // without an established session, so it is the only safe liveness probe
-        // against a server whose session policy is unknown.
-        let (init, session) = self
-            .request(addr, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"PROTOCOL","capabilities":{},"clientInfo":{"name":"zentinel-healthcheck","version":"1.0"}}}"#
-                .replace("PROTOCOL", PROBE_PROTOCOL_VERSION)
-                .as_str(), None)
-            .await?;
-
-        let doc = parse_jsonrpc(&init)?;
-        result_of(&doc)?
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "initialize result carries no protocolVersion".to_string())?;
+        let state = self.greet(addr).await?;
 
         if self.expected_tools.is_empty() {
-            trace!(addr = %addr, path = %self.path, "MCP health check passed (initialize only)");
+            trace!(addr = %addr, path = %self.path, revision = %state.revision, "MCP health check passed (no tools expected)");
             return Ok(());
         }
 
-        // The session id, when the server issued one. A server that requires a
-        // session and was not given one answers with an error, which surfaces
+        // With the session, when the server issued one. A server that requires
+        // a session and was not given one answers with an error, which surfaces
         // as an unhealthy backend and the reason why.
-        let (listing, _) = self
-            .request(
-                addr,
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-                session.as_deref(),
-            )
-            .await?;
-
-        let doc = parse_jsonrpc(&listing)?;
+        let list = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        let (doc, _) = self.request(addr, list, Some(&state)).await?;
         let tools = result_of(&doc)?
             .get("tools")
             .and_then(Value::as_array)
@@ -155,25 +153,151 @@ impl McpHealthCheck {
         Ok(())
     }
 
-    /// POST one JSON-RPC message and return the body plus any session id.
+    /// Have the server show that it speaks MCP, and return how to talk to it.
+    ///
+    /// A server that answers `server/discover` speaks 2026-07-28. Any other
+    /// answer, or none, is followed by an `initialize`: what servers of
+    /// earlier revisions do with a method they do not know, sent without a
+    /// session, varies too much to read anything into it.
+    async fn greet(&self, addr: &str) -> std::result::Result<UpstreamState, Failure> {
+        let refusal = if self.is_earlier(addr) {
+            None
+        } else {
+            let modern = UpstreamState::modern();
+            match self
+                .request(addr, gateway::discover_request(), Some(&modern))
+                .await
+                .and_then(|(doc, _)| Ok(result_of(&doc).map(drop)?))
+            {
+                Ok(()) => return Ok(modern),
+                Err(Failure::Unreachable(e)) => return Err(Failure::Unreachable(e)),
+                Err(Failure::Answer(e)) => Some(e),
+            }
+        };
+
+        match self.initialize(addr).await {
+            Ok(state) => {
+                self.set_earlier(addr, true);
+                Ok(state)
+            }
+            Err(e) => {
+                // It may have been replaced by a server of a later revision.
+                self.set_earlier(addr, false);
+                Err(match refusal {
+                    Some(refusal) => Failure::Answer(format!(
+                        "server/discover (2026-07-28): {refusal}; initialize (earlier revisions): {e}"
+                    )),
+                    None => e,
+                })
+            }
+        }
+    }
+
+    /// The handshake of 2025-11-25 and earlier.
+    async fn initialize(&self, addr: &str) -> std::result::Result<UpstreamState, Failure> {
+        let mut body = gateway::initialize_body();
+        body["params"]["clientInfo"]["name"] = Value::from(CLIENT_NAME);
+        // No revision header: the body is where the revision is agreed on.
+        let (doc, session) = self.request(addr, body, None).await?;
+        let revision = result_of(&doc)?
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "initialize result carries no protocolVersion".to_string())?;
+
+        let state = UpstreamState {
+            // It goes into a header, so only what looks like a revision.
+            revision: if mcp::looks_dated(revision) {
+                revision.to_string()
+            } else {
+                mcp::EARLIER_REVISIONS[mcp::EARLIER_REVISIONS.len() - 1].to_string()
+            },
+            session: session.filter(|s| gateway::is_session_id(s)),
+        };
+        if !self.expected_tools.is_empty() {
+            // Completes the handshake: a server may refuse requests until it
+            // arrives. If it was not delivered, the next request says so.
+            let _ = self
+                .post(addr, gateway::initialized_notification(), Some(&state))
+                .await;
+        }
+        Ok(state)
+    }
+
+    fn is_earlier(&self, addr: &str) -> bool {
+        self.earlier.lock().is_ok_and(|m| m.contains(addr))
+    }
+
+    fn set_earlier(&self, addr: &str, earlier: bool) {
+        let Ok(mut m) = self.earlier.lock() else {
+            return;
+        };
+        if !earlier {
+            m.remove(addr);
+        } else if !m.contains(addr) {
+            if m.len() >= MAX_REMEMBERED {
+                m.clear();
+            }
+            m.insert(addr.to_string());
+        }
+    }
+
+    /// Send one JSON-RPC request and return its reply, plus any session id.
     async fn request(
         &self,
         addr: &str,
-        body: &str,
-        session: Option<&str>,
-    ) -> std::result::Result<(String, Option<String>), String> {
+        body: Value,
+        state: Option<&UpstreamState>,
+    ) -> std::result::Result<(Value, Option<String>), Failure> {
+        let response = self.post(addr, body, state).await?;
+        let text = String::from_utf8_lossy(&response);
+        let status = status_code(&text)?;
+        if status != 200 {
+            // The reason, if the server gave one.
+            let reason = body_of(&response)
+                .and_then(|b| parse_jsonrpc(&b))
+                .and_then(|doc| result_of(&doc).map(drop))
+                .err()
+                .filter(|e| e.starts_with(JSONRPC_ERROR))
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            return Err(Failure::Answer(format!(
+                "HTTP {status} (expected 200){reason}"
+            )));
+        }
+        let session_id = header_value(&text, "mcp-session-id");
+        Ok((parse_jsonrpc(&body_of(&response)?)?, session_id))
+    }
+
+    /// POST one JSON-RPC message, completed for the revision agreed on, and
+    /// return the raw response.
+    async fn post(
+        &self,
+        addr: &str,
+        mut body: Value,
+        state: Option<&UpstreamState>,
+    ) -> std::result::Result<Vec<u8>, Failure> {
+        let mut headers = String::new();
+        if let Some(state) = state {
+            gateway::prepare_request(&mut body, state);
+            if let Some(info) = body.pointer_mut("/params/_meta") {
+                info[gateway::META_CLIENT_INFO]["name"] = Value::from(CLIENT_NAME);
+            }
+            for (name, value) in gateway::request_headers(&body, state) {
+                headers.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        let body = body.to_string();
+
         let socket_addr: std::net::SocketAddr = addr
             .parse()
-            .map_err(|e| format!("invalid address '{addr}': {e}"))?;
+            .map_err(|e| Failure::Unreachable(format!("invalid address '{addr}': {e}")))?;
 
         let mut stream = tokio::time::timeout(self.timeout, TcpStream::connect(socket_addr))
             .await
-            .map_err(|_| format!("connection timeout after {:?}", self.timeout))?
-            .map_err(|e| format!("connection failed: {e}"))?;
-
-        let session_header = session
-            .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
-            .unwrap_or_default();
+            .map_err(|_| {
+                Failure::Unreachable(format!("connection timeout after {:?}", self.timeout))
+            })?
+            .map_err(|e| Failure::Unreachable(format!("connection failed: {e}")))?;
 
         // Both framings are advertised because a Streamable HTTP server may
         // answer either, and a probe that accepted only one would report a
@@ -184,14 +308,12 @@ impl McpHealthCheck {
              User-Agent: Zentinel-HealthCheck/1.0\r\n\
              Content-Type: application/json\r\n\
              Accept: application/json, text/event-stream\r\n\
-             MCP-Protocol-Version: {}\r\n\
              {}\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n{}",
             self.path,
             addr,
-            PROBE_PROTOCOL_VERSION,
-            session_header,
+            headers,
             body.len(),
             body
         );
@@ -227,18 +349,38 @@ impl McpHealthCheck {
         }
 
         if response.is_empty() {
-            return Err("empty response".to_string());
+            return Err("empty response".to_string().into());
         }
+        Ok(response)
+    }
+}
 
-        let text = String::from_utf8_lossy(&response).into_owned();
-        let status = status_code(&text)?;
-        if status != 200 {
-            return Err(format!("HTTP {status} (expected 200)"));
+/// Why a request got no usable answer.
+enum Failure {
+    /// There is no connection, so asking in another way is no use either.
+    Unreachable(String),
+    /// The answer was missing, an error or not MCP.
+    Answer(String),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Self::Answer(e)
+    }
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::Unreachable(e) | Failure::Answer(e) => e,
         }
+    }
+}
 
-        let session_id = header_value(&text, "mcp-session-id");
-        let body = body_of(&response)?;
-        Ok((body, session_id))
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unreachable(e) | Self::Answer(e)) = self;
+        f.write_str(e)
     }
 }
 
@@ -377,6 +519,9 @@ fn parse_jsonrpc(body: &str) -> std::result::Result<Value, String> {
         .map_err(|e| format!("response is not valid JSON ({e}): {}", preview(body)))
 }
 
+/// How [`result_of`] begins when the server sent an error.
+const JSONRPC_ERROR: &str = "server returned JSON-RPC error";
+
 /// The `result` object, or the server's error rendered for an operator.
 fn result_of(doc: &Value) -> std::result::Result<&Value, String> {
     if let Some(error) = doc.get("error") {
@@ -385,7 +530,7 @@ fn result_of(doc: &Value) -> std::result::Result<&Value, String> {
             .and_then(Value::as_str)
             .unwrap_or("unspecified");
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-        return Err(format!("server returned JSON-RPC error {code}: {message}"));
+        return Err(format!("{JSONRPC_ERROR} {code}: {message}"));
     }
     doc.get("result")
         .ok_or_else(|| "response carries neither result nor error".to_string())
@@ -494,13 +639,13 @@ mod tests {
     // === The probe against a real socket ===
 
     #[tokio::test]
-    async fn a_server_that_initializes_is_healthy() {
+    async fn a_server_that_answers_is_healthy() {
         let addr = serve(vec![http(INIT_OK)]).await;
         assert_eq!(check(&[]).check_backend(&addr).await, Ok(()));
     }
 
     /// The point of the check: listening is not the same as working. A server
-    /// answering `initialize` but no longer offering the tools a route depends
+    /// answering but no longer offering the tools a route depends
     /// on is unhealthy, and a TCP or plain HTTP check would call it fine.
     #[tokio::test]
     async fn a_server_missing_an_expected_tool_is_unhealthy() {
@@ -601,6 +746,199 @@ mod tests {
             .await
             .expect_err("should be unhealthy");
         assert!(err.contains("not valid JSON"), "{err}");
+    }
+
+    // === Servers that hold the probe to the specification ===
+
+    /// A request as a server sees it: its head in lower case, and its body.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        head: String,
+        body: Value,
+    }
+
+    impl Seen {
+        fn method(&self) -> &str {
+            self.body["method"].as_str().unwrap_or_default()
+        }
+
+        fn has(&self, header: &str) -> bool {
+            self.head.lines().any(|l| l == header)
+        }
+    }
+
+    type Log = std::sync::Arc<Mutex<Vec<Seen>>>;
+
+    /// A server that answers each request with `answer`'s status, headers and
+    /// body, and records it.
+    async fn strict(answer: fn(&Seen) -> (u16, &'static str, String)) -> (String, Log) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let log = Log::default();
+        let record = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !is_complete(&raw) {
+                    match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let text = String::from_utf8(raw).expect("utf-8");
+                let (head, body) = text.split_once("\r\n\r\n").expect("head");
+                let seen = Seen {
+                    head: head.to_ascii_lowercase(),
+                    body: serde_json::from_str(body).expect("json"),
+                };
+                let (status, headers, body) = answer(&seen);
+                record.lock().expect("log").push(seen);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (addr, log)
+    }
+
+    fn methods(log: &Log) -> Vec<String> {
+        let log = log.lock().expect("log");
+        log.iter().map(|s| s.method().to_string()).collect()
+    }
+
+    fn error(code: i64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"no"}}}}"#)
+    }
+
+    /// 2026-07-28 only: the metadata must be there and match the headers, and
+    /// there is no `initialize`.
+    fn modern(r: &Seen) -> (u16, &'static str, String) {
+        let meta = &r.body["params"]["_meta"];
+        if !r.has("mcp-protocol-version: 2026-07-28")
+            || !r.has(&format!("mcp-method: {}", r.method()))
+            || meta["io.modelcontextprotocol/protocolVersion"] != "2026-07-28"
+            || !meta["io.modelcontextprotocol/clientCapabilities"].is_object()
+        {
+            return (400, "", error(-32020));
+        }
+        match r.method() {
+            "server/discover" => (
+                200,
+                "",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"]}}"#.into(),
+            ),
+            "tools/list" => (200, "", listing(&["get_item"])),
+            _ => (404, "", error(-32601)),
+        }
+    }
+
+    /// 2025-06-18 only: refuses a revision it does not know, and anything but
+    /// `initialize` without its session or before the handshake's end.
+    fn earlier(r: &Seen) -> (u16, &'static str, String) {
+        let in_session = r.has("mcp-session-id: s1") && r.has("mcp-protocol-version: 2025-06-18");
+        match r.method() {
+            "initialize" if !r.head.contains("mcp-protocol-version") => (
+                200,
+                "Mcp-Session-Id: s1\r\n",
+                INIT_OK.replace("2026-07-28", "2025-06-18"),
+            ),
+            "notifications/initialized" if in_session => (202, "", String::new()),
+            "tools/list" if in_session => (200, "", listing(&["get_item"])),
+            _ => (400, "", error(-32000)),
+        }
+    }
+
+    /// The bug this guards against: the probe announced 2026-07-28 and sent
+    /// `initialize` without the metadata that revision requires, so a server
+    /// that held it to that was marked unhealthy while serving perfectly well.
+    #[tokio::test]
+    async fn a_strict_server_of_the_current_revision_is_healthy() {
+        let (addr, log) = strict(modern).await;
+        assert_eq!(check(&[]).check_backend(&addr).await, Ok(()));
+        assert_eq!(methods(&log), ["server/discover"]);
+
+        let check = check(&["get_item"]);
+        assert_eq!(check.check_backend(&addr).await, Ok(()));
+        assert_eq!(methods(&log)[1..], ["server/discover", "tools/list"]);
+        let last = log.lock().expect("log").last().cloned().expect("request");
+        assert_eq!(
+            last.body["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+            CLIENT_NAME
+        );
+    }
+
+    #[tokio::test]
+    async fn a_strict_server_of_an_earlier_revision_is_healthy() {
+        let (addr, log) = strict(earlier).await;
+        let check = check(&["get_item"]);
+        let handshake = ["initialize", "notifications/initialized", "tools/list"];
+        assert_eq!(check.check_backend(&addr).await, Ok(()));
+        assert_eq!(methods(&log)[0], "server/discover");
+        assert_eq!(methods(&log)[1..], handshake);
+        // Known from then on, so it is not asked again what it refuses.
+        assert_eq!(check.check_backend(&addr).await, Ok(()));
+        assert_eq!(methods(&log)[4..], handshake);
+    }
+
+    /// Earlier servers answer an unknown method in their own ways. None of
+    /// them says anything about `initialize`.
+    #[tokio::test]
+    async fn no_refusal_of_discover_decides_the_matter() {
+        for (status, body) in [
+            (200, error(-32601)),
+            (404, error(-32601)),
+            (405, String::new()),
+            (500, "oops".to_string()),
+            (200, String::new()),
+        ] {
+            let name = format!("{status} {body}");
+            let refusal = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let init = http(&INIT_OK.replace("2026-07-28", "2025-11-25"));
+            let addr = serve(vec![refusal, init]).await;
+            assert_eq!(check(&[]).check_backend(&addr).await, Ok(()), "{name}");
+        }
+    }
+
+    /// A backend replaced by a server of the current revision on the same
+    /// address is recognised after one failed check.
+    #[tokio::test]
+    async fn a_backend_that_moved_to_the_current_revision_is_recognised() {
+        let (addr, _) = strict(modern).await;
+        let check = check(&["get_item"]);
+        check.set_earlier(&addr, true);
+        assert!(check.check_backend(&addr).await.is_err());
+        assert_eq!(check.check_backend(&addr).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_answers_neither_is_unhealthy_and_both_reasons_are_given() {
+        let (addr, log) = strict(|_| (400, "", error(-32000))).await;
+        let err = check(&[])
+            .check_backend(&addr)
+            .await
+            .expect_err("should be unhealthy");
+        assert_eq!(err.matches("HTTP 400").count(), 2, "{err}");
+        assert!(
+            err.contains("server/discover") && err.contains("-32000: no"),
+            "{err}"
+        );
+        assert_eq!(methods(&log), ["server/discover", "initialize"]);
+    }
+
+    /// A server that cannot be reached is not asked twice.
+    #[tokio::test]
+    async fn an_unreachable_server_is_reported_once() {
+        let err = check(&[])
+            .check_backend("127.0.0.1:1")
+            .await
+            .expect_err("should be unhealthy");
+        assert!(!err.contains("initialize"), "{err}");
     }
 
     // === Response parsing ===
