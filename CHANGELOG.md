@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_19](#261219---2026-12-19) | 0.6.86 | 2026-12-19 | **The `mcp` health check no longer takes conforming MCP servers out of rotation**: it sends a request that is valid for revision 2026-07-28, and the full handshake to servers of earlier revisions, so their routes no longer answer 503 |
 | [26.12_18](#261218---2026-12-18) | 0.6.85 | 2026-12-18 | **WebSocket sessions no longer open the circuit breaker of a healthy upstream**: a granted upgrade counts as a success, so ordinary reconnects no longer get every request to the upstream refused with 503; a half-open breaker lets the next trial in as soon as one succeeds |
 | [26.12_17](#261217---2026-12-16) | 0.6.84 | 2026-12-16 | **PROXY protocol on listeners** (`proxy-protocol`, v1 and v2): the client behind a TCP load balancer is the connection's client; **upstream hostnames resolved through nameservers of your choice** (`system { resolvers }`); HTTP/2 cookies reach HTTP/1.1 upstreams as one header; a configuration with an agent served over `http`, or a guardrail agent served over `grpc`, no longer loads (**read the upgrade notes**) |
 | [26.12_16](#261216---2026-12-11) | 0.6.83 | 2026-12-11 | **Bundle pins agent security fixes:** SPIFFE 0.5.0 authenticates from the certificate the listener verified, never a header; Auth 0.3.2 binds SAML logins to the browser that started them; ZentinelSec 0.11.0 is built on zentinel-modsec 0.19.0 (`@within` as in ModSecurity v3) |
@@ -125,9 +126,13 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_19] - 2026-12-19
+
+**Crate version:** 0.6.86
+
 ### Fixed
 - **The `mcp` health check no longer marks a conforming MCP server
-  unhealthy.** The check announced revision 2026-07-28 but sent an
+  unhealthy** (#1029). The check announced revision 2026-07-28 but sent an
   `initialize`, which that revision does not have, without the metadata it
   requires on every request. A server that enforces the revision refused it
   with 400, was taken out of rotation, and the route answered 503. An earlier
