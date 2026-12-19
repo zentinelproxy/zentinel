@@ -137,6 +137,8 @@ for details.
   `expected-tools`, `notifications/initialized`, then `tools/list` on the
   revision agreed on. An earlier server sees one `server/discover` it does not
   know at startup and after a failed check.
+- **Dependencies:** `wasmtime` 50.0.5 (RUSTSEC-2026-0691 to -0693) in the WASM
+  agent runtime crate, which is not part of the `zentinel` binary.
 
 ## [26.12_18] - 2026-12-18
 
