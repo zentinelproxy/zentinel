@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_20](#261220---2026-12-20) | 0.6.87 | 2026-12-20 | **`zentinel bundle install mcp-server`** installs zentinel-mcp-server, which serves HTTP APIs and databases as MCP tools; `zentinel bundle update` says to upgrade Zentinel to get newer agents, instead of suggesting a reinstall of the same versions |
 | [26.12_19](#261219---2026-12-19) | 0.6.86 | 2026-12-19 | **The `mcp` health check no longer takes conforming MCP servers out of rotation**: it sends a request that is valid for revision 2026-07-28, and the full handshake to servers of earlier revisions, so their routes no longer answer 503 |
 | [26.12_18](#261218---2026-12-18) | 0.6.85 | 2026-12-18 | **WebSocket sessions no longer open the circuit breaker of a healthy upstream**: a granted upgrade counts as a success, so ordinary reconnects no longer get every request to the upstream refused with 503; a half-open breaker lets the next trial in as soon as one succeeds |
 | [26.12_17](#261217---2026-12-16) | 0.6.84 | 2026-12-16 | **PROXY protocol on listeners** (`proxy-protocol`, v1 and v2): the client behind a TCP load balancer is the connection's client; **upstream hostnames resolved through nameservers of your choice** (`system { resolvers }`); HTTP/2 cookies reach HTTP/1.1 upstreams as one header; a configuration with an agent served over `http`, or a guardrail agent served over `grpc`, no longer loads (**read the upgrade notes**) |
@@ -126,10 +127,14 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_20] - 2026-12-20
+
+**Crate version:** 0.6.87
+
 ### Added
 - **`zentinel bundle install mcp-server`** installs
   [zentinel-mcp-server](https://github.com/zentinelproxy/zentinel-mcp-server)
-  (#443), which serves HTTP APIs and databases as MCP tools behind a Zentinel
+  (#443, #1033), which serves HTTP APIs and databases as MCP tools behind a Zentinel
   route. It is the bundle's first server rather than agent, in a `[servers]`
   table of the lock file: installed and uninstalled by name only, never written
   to `agents.kdl`, and started with a configuration file you write, in a
@@ -137,7 +142,7 @@ for details.
   for it.
 
 ### Fixed
-- **`zentinel bundle update` says how to get newer agents.** It suggested
+- **`zentinel bundle update` says how to get newer agents** (#1034). It suggested
   `zentinel bundle install --force`, which only reinstalls the versions the
   running binary was built with. It now says to upgrade Zentinel first, then
   run `zentinel bundle install`. `--apply`, which never installed anything,
