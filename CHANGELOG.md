@@ -136,6 +136,13 @@ for details.
   directory of its own (`/etc/zentinel-mcp-server`). `--systemd` writes a unit
   for it.
 
+### Fixed
+- **`zentinel bundle update` says how to get newer agents.** It suggested
+  `zentinel bundle install --force`, which only reinstalls the versions the
+  running binary was built with. It now says to upgrade Zentinel first, then
+  run `zentinel bundle install`. `--apply`, which never installed anything,
+  says so and is no longer listed in the help.
+
 ## [26.12_19] - 2026-12-19
 
 **Crate version:** 0.6.86

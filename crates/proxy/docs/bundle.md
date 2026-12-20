@@ -140,15 +140,17 @@ zentinel bundle uninstall --dry-run
 
 ### `zentinel bundle update`
 
-Checks for available updates.
+Compares the versions this Zentinel installs with the latest published bundle.
+It installs nothing.
 
 ```bash
-# Check for updates
 zentinel bundle update
-
-# Show and apply updates
-zentinel bundle update --apply
 ```
+
+`bundle install` always installs the versions its own Zentinel release was
+built with. To get newer ones, upgrade Zentinel to a release that has them,
+then run `zentinel bundle install` (and `zentinel bundle install mcp-server`
+if you use that server); it replaces what is outdated.
 
 ## Bundled Agents
 
@@ -445,10 +447,11 @@ An agent with a required file does not start until that file exists.
 
 ### Version mismatch
 
-Force reinstall:
+`zentinel bundle status` shows agents that differ from the versions this
+Zentinel installs as outdated. Install replaces them:
 
 ```bash
-sudo zentinel bundle install --force
+sudo zentinel bundle install
 ```
 
 ## See Also
