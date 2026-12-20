@@ -118,6 +118,15 @@ image-optimization = "zentinelproxy/zentinel-agent-image-optimization"
 spiffe = "zentinelproxy/zentinel-agent-spiffe"
 auth = "zentinelproxy/zentinel-agent-auth"
 
+# Servers that run behind Zentinel as upstreams. They are not agents: a plain
+# `bundle install` leaves them out (`bundle install <name>` installs one), and
+# agents.kdl never lists them. Assets are named as for agents, with `binary` as
+# <binary>. Started with `--config <config dir>/<binary>/config.kdl`.
+[servers.mcp-server]
+version = "0.1.0"
+repository = "zentinelproxy/zentinel-mcp-server"
+binary = "zentinel-mcp-server"
+
 [platforms]
 # Per-agent overrides of [bundle] platforms (none at the moment).
 

@@ -119,6 +119,21 @@ impl InstallPaths {
                 .unwrap_or(true)
     }
 
+    /// Directory of a server's own configuration, named after its binary:
+    /// `/etc/zentinel-mcp-server` next to `/etc/zentinel`.
+    ///
+    /// Not inside the proxy's directory: the proxy can be given a directory
+    /// as its configuration, reads every `*.kdl` below it, and would refuse to
+    /// start on a file that is another program's.
+    pub fn server_config_dir(&self, binary_name: &str) -> PathBuf {
+        // config_dir is `<base>/zentinel/agents` for every kind of install.
+        self.config_dir
+            .ancestors()
+            .nth(2)
+            .unwrap_or(&self.config_dir)
+            .join(binary_name)
+    }
+
     /// Ensure all directories exist
     pub fn ensure_dirs(&self) -> Result<(), InstallError> {
         create_dir_if_missing(&self.bin_dir)?;
@@ -213,7 +228,7 @@ fn is_writable(path: &Path) -> bool {
 }
 
 /// Create a directory if it doesn't exist
-fn create_dir_if_missing(path: &Path) -> Result<(), InstallError> {
+pub(super) fn create_dir_if_missing(path: &Path) -> Result<(), InstallError> {
     if !path.exists() {
         std::fs::create_dir_all(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {

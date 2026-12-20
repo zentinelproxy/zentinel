@@ -60,6 +60,10 @@ pub struct BundleStatus {
     /// Status of each agent
     pub agents: Vec<AgentStatus>,
 
+    /// Status of each server. Apart from the agents, because servers are
+    /// installed by name only: not having one is not a gap in the bundle.
+    pub servers: Vec<AgentStatus>,
+
     /// Installation paths being checked
     pub paths: InstallPaths,
 }
@@ -80,8 +84,22 @@ impl BundleStatus {
         Self {
             bundle_version: lock.bundle.version.clone(),
             agents,
+            servers: lock
+                .servers()
+                .iter()
+                .map(|server| check_agent_status(server, paths))
+                .collect(),
             paths: paths.clone(),
         }
+    }
+
+    /// The status of one agent or server.
+    pub fn of(&self, name: &str) -> Option<Status> {
+        self.agents
+            .iter()
+            .chain(&self.servers)
+            .find(|a| a.name == name)
+            .map(|a| a.status)
     }
 
     /// Get count of each status type
@@ -122,20 +140,7 @@ impl BundleStatus {
 
         // Agent rows
         for agent in &self.agents {
-            let installed = agent.installed_version.as_deref().unwrap_or("-");
-            let status_icon = match agent.status {
-                Status::UpToDate => "✓",
-                Status::Outdated => "↑",
-                Status::NotInstalled => "✗",
-                Status::BuiltIn => "•",
-            };
-
-            writeln!(
-                output,
-                "{:<15} {:<12} {:<12} {} {}",
-                agent.name, installed, agent.expected_version, status_icon, agent.status
-            )
-            .unwrap();
+            writeln!(output, "{}", status_row(agent)).unwrap();
         }
 
         // Summary
@@ -151,8 +156,34 @@ impl BundleStatus {
         )
         .unwrap();
 
+        if !self.servers.is_empty() {
+            writeln!(output).unwrap();
+            writeln!(output, "Servers (installed by name only)").unwrap();
+            writeln!(output, "{}", "─".repeat(55)).unwrap();
+            for server in &self.servers {
+                writeln!(output, "{}", status_row(server)).unwrap();
+            }
+        }
+
         output
     }
+}
+
+fn status_row(agent: &AgentStatus) -> String {
+    let icon = match agent.status {
+        Status::UpToDate => "✓",
+        Status::Outdated => "↑",
+        Status::NotInstalled => "✗",
+        Status::BuiltIn => "•",
+    };
+    format!(
+        "{:<15} {:<12} {:<12} {} {}",
+        agent.name,
+        agent.installed_version.as_deref().unwrap_or("-"),
+        agent.expected_version,
+        icon,
+        agent.status
+    )
 }
 
 /// Summary counts
@@ -219,6 +250,7 @@ mod tests {
                     status: Status::NotInstalled,
                 },
             ],
+            servers: Vec::new(),
             paths: InstallPaths::user(),
         };
 
@@ -260,6 +292,7 @@ mod tests {
                     status: Status::BuiltIn,
                 },
             ],
+            servers: Vec::new(),
             paths: InstallPaths::user(),
         };
 
@@ -276,6 +309,7 @@ mod tests {
         let status = BundleStatus {
             bundle_version: "26.01_1".to_string(),
             agents: vec![],
+            servers: Vec::new(),
             paths: InstallPaths::user(),
         };
 
@@ -302,6 +336,7 @@ mod tests {
                     status: Status::NotInstalled,
                 },
             ],
+            servers: Vec::new(),
             paths: InstallPaths::user(),
         };
 
@@ -331,6 +366,7 @@ mod tests {
                     status: Status::NotInstalled,
                 },
             ],
+            servers: Vec::new(),
             paths: InstallPaths::user(),
         };
 

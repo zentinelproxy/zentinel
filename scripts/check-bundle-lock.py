@@ -23,6 +23,9 @@ vendored copy of it. This script fails when:
 
       https://github.com/<repo>/releases/download/v<ver>/<bin>-<ver>-<os>-<arch>.tar.gz
 
+`[servers.<name>]` entries (version, repository, binary) are programs that run
+behind the proxy rather than agents; their assets are checked the same way.
+
 An agent is only in the lock if its release really exists for every
 platform listed for it. To add an agent or bump a version, release first,
 then update the lock; CI on the lock PR fails until the assets are public.
@@ -58,15 +61,26 @@ def asset_urls(lock: dict) -> tuple[list[tuple[str, str, str]], list[str]]:
 
     for extra in sorted(set(repos) - set(lock.get("agents", {}))):
         errors.append(f"[repositories] {extra} has no entry in [agents]")
-    for extra in sorted(set(overrides) - set(lock.get("agents", {}))):
+    servers = lock.get("servers", {})
+    for extra in sorted(set(overrides) - set(lock.get("agents", {})) - set(servers)):
         errors.append(f"[platforms] {extra} has no entry in [agents]")
 
+    releases = []
     for agent, version in sorted(lock.get("agents", {}).items()):
         repo = repos.get(agent)
         if not repo:
             errors.append(f"{agent}: no [repositories] entry")
             continue
-        binary = names.get(agent, f"zentinel-{agent}-agent")
+        releases.append((agent, version, repo, names.get(agent, f"zentinel-{agent}-agent")))
+    for server, entry in sorted(servers.items()):
+        if server in lock.get("agents", {}):
+            errors.append(f"{server} is in both [agents] and [servers]")
+        if not isinstance(entry, dict) or set(entry) != {"version", "repository", "binary"}:
+            errors.append(f"[servers.{server}]: expected version, repository and binary")
+            continue
+        releases.append((server, entry["version"], entry["repository"], entry["binary"]))
+
+    for agent, version, repo, binary in releases:
         platforms = overrides.get(agent, default_platforms)
         if not platforms:
             errors.append(f"{agent}: no platforms")
@@ -154,7 +168,10 @@ def main() -> int:
     assets, lock_errors = asset_urls(lock)
     errors += lock_errors
     errors += setup_errors(lock)
-    print(f"bundle {lock['bundle']['version']}: {len(lock['agents'])} agents, {len(assets)} assets")
+    print(
+        f"bundle {lock['bundle']['version']}: {len(lock['agents'])} agents, "
+        f"{len(lock.get('servers', {}))} servers, {len(assets)} assets"
+    )
 
     if not args.offline:
         checks = [(a, p, u) for a, p, u in assets] + [(a, p, u + ".sha256") for a, p, u in assets]

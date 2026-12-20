@@ -15,6 +15,8 @@
 //!   socket and address;
 //! - a proxy using that KDL sends traffic to whatever listens where the unit
 //!   told the agent to listen;
+//! - the MCP server, which is not an agent, is installed by name only, started
+//!   with its own configuration file and never written to `agents.kdl`;
 //! - `bundle install ratelimit` explains that rate limiting is built in;
 //! - `bundle install` stops when an archive's `.sha256` cannot be fetched or
 //!   read, and installs it unverified, with a warning on stderr, only with
@@ -51,6 +53,7 @@ struct Pins {
     waf: String,
     zentinelsec: String,
     zentinelsec_port: u16,
+    mcp_server: String,
 }
 
 static PINS: std::sync::LazyLock<Pins> = std::sync::LazyLock::new(|| {
@@ -70,6 +73,10 @@ static PINS: std::sync::LazyLock<Pins> = std::sync::LazyLock::new(|| {
         waf: agent("waf"),
         zentinelsec: agent("zentinelsec"),
         zentinelsec_port: u16::try_from(port).expect("port fits in u16"),
+        mcp_server: lock["servers"]["mcp-server"]["version"]
+            .as_str()
+            .expect("[servers.mcp-server] version in bundle-versions.lock")
+            .to_string(),
     }
 });
 
@@ -140,14 +147,22 @@ fn serve(files: HashMap<String, Vec<u8>>) -> u16 {
 fn release_files(platform: &str) -> HashMap<String, Vec<u8>> {
     use sha2::{Digest, Sha256};
     let mut files = HashMap::new();
-    for (agent, version) in [
-        ("waf", PINS.waf.as_str()),
-        ("zentinelsec", PINS.zentinelsec.as_str()),
+    for (repository, binary, version) in [
+        ("zentinel-agent-waf", "zentinel-waf-agent", &PINS.waf),
+        (
+            "zentinel-agent-zentinelsec",
+            "zentinel-zentinelsec-agent",
+            &PINS.zentinelsec,
+        ),
+        (
+            "zentinel-mcp-server",
+            "zentinel-mcp-server",
+            &PINS.mcp_server,
+        ),
     ] {
-        let binary = format!("zentinel-{agent}-agent");
-        let archive = tarball(&binary, &fake_agent(&binary, version));
+        let archive = tarball(binary, &fake_agent(binary, version));
         let path = format!(
-            "/zentinelproxy/zentinel-agent-{agent}/releases/download/v{version}/\
+            "/zentinelproxy/{repository}/releases/download/v{version}/\
              {binary}-{version}-{platform}.tar.gz"
         );
         let sum = format!(
@@ -589,5 +604,82 @@ fn installing_the_retired_ratelimit_agent_explains_why() {
         stderr.contains("no longer part of the bundle") && stderr.contains("built into Zentinel"),
         "{}",
         text(&out)
+    );
+}
+
+/// The MCP server runs behind the proxy as an upstream. Wired in as an agent
+/// it would be started with a `--socket` it does not have.
+#[test]
+fn the_mcp_server_is_installed_by_name_and_not_as_an_agent() {
+    let Some(platform) = platform() else {
+        eprintln!("skipping: no release is built for this platform");
+        return;
+    };
+    let release_port = serve(release_files(platform));
+    let tmp = tempfile::tempdir().unwrap();
+    let prefix = tmp.path().join("p");
+    let prefix_s = prefix.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = zentinel(args, tmp.path(), release_port);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Installing everything means the agents.
+    let all = run(&["bundle", "install", "--dry-run", "--prefix", prefix_s]);
+    assert!(all.contains("zentinel-waf-agent"), "{all}");
+    assert!(!all.contains("mcp-server"), "{all}");
+    let list = run(&["bundle", "list"]);
+    assert!(
+        list.contains(&format!("mcp-server v{}", PINS.mcp_server)),
+        "{list}"
+    );
+
+    let install = [
+        "bundle",
+        "install",
+        "mcp-server",
+        "--prefix",
+        prefix_s,
+        "--systemd",
+    ];
+    let out = run(&install);
+    assert!(out.contains(", verified)"), "{out}");
+    let config = prefix.join("etc/zentinel-mcp-server/config.kdl");
+    assert!(out.contains(config.to_str().unwrap()), "{out}");
+    assert!(out.contains("does not start without this file"), "{out}");
+    // The directory is there to write the file to; the file is the user's.
+    assert!(config.parent().unwrap().is_dir());
+    assert!(!config.exists());
+    assert!(!prefix.join("etc/zentinel/agents/agents.kdl").exists());
+
+    let unit =
+        std::fs::read_to_string(prefix.join("lib/systemd/system/zentinel-mcp-server.service"))
+            .unwrap();
+    let binary = prefix.join("bin/zentinel-mcp-server");
+    assert_eq!(
+        exec_start(&unit),
+        [
+            binary.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap()
+        ]
+    );
+
+    // Installed and configured, it is skipped and no longer asks for the file.
+    std::fs::write(&config, "server { listen \"127.0.0.1:8090\"; }\n").unwrap();
+    let again = run(&install);
+    assert!(again.contains("[skip] mcp-server"), "{again}");
+    assert!(
+        !again.contains("does not start without this file"),
+        "{again}"
+    );
+
+    // An agent installed next to it does not pull it into agents.kdl.
+    run(&["bundle", "install", "waf", "--prefix", prefix_s]);
+    let kdl = std::fs::read_to_string(prefix.join("etc/zentinel/agents/agents.kdl")).unwrap();
+    assert!(
+        kdl.contains("agent \"waf\"") && !kdl.contains("mcp"),
+        "{kdl}"
     );
 }

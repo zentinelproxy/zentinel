@@ -35,6 +35,11 @@
 //! waf = "zentinelproxy/zentinel-agent-waf"
 //! zentinelsec = "zentinelproxy/zentinel-agent-zentinelsec"
 //!
+//! [servers.mcp-server]    # not an agent: installed by name, run as an upstream
+//! version = "0.1.0"
+//! repository = "zentinelproxy/zentinel-mcp-server"
+//! binary = "zentinel-mcp-server"
+//!
 //! [transports]            # optional; agents not listed use "uds"
 //! zentinelsec = "grpc"
 //!
