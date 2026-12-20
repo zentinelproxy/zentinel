@@ -126,6 +126,16 @@ for details.
 
 ## [Unreleased]
 
+### Added
+- **`zentinel bundle install mcp-server`** installs
+  [zentinel-mcp-server](https://github.com/zentinelproxy/zentinel-mcp-server)
+  (#443), which serves HTTP APIs and databases as MCP tools behind a Zentinel
+  route. It is the bundle's first server rather than agent, in a `[servers]`
+  table of the lock file: installed and uninstalled by name only, never written
+  to `agents.kdl`, and started with a configuration file you write, in a
+  directory of its own (`/etc/zentinel-mcp-server`). `--systemd` writes a unit
+  for it.
+
 ## [26.12_19] - 2026-12-19
 
 **Crate version:** 0.6.86

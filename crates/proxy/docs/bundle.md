@@ -161,6 +161,39 @@ Zentinel (`policies { rate-limit { ... } }` on a route, see
 says so; `zentinel bundle uninstall ratelimit` removes a copy installed
 earlier.
 
+## Servers
+
+The bundle also has servers: programs that run **behind** Zentinel, which
+reaches them through an upstream and a route like any other backend. There is
+one, `mcp-server`
+([zentinel-mcp-server](https://github.com/zentinelproxy/zentinel-mcp-server)),
+which serves HTTP APIs and databases as MCP tools.
+
+```bash
+zentinel bundle install mcp-server            # add --systemd for a unit
+zentinel bundle uninstall mcp-server
+```
+
+A server is downloaded and verified as agents are. What differs:
+
+- It is installed, upgraded and uninstalled **by name only**. `bundle install`
+  and `bundle uninstall` without a name mean the agents. `bundle list` and
+  `bundle status` show servers apart from them.
+- It is not in `agents.kdl`. You write its upstream and route in
+  `zentinel.kdl`; see the
+  [MCP server guide](https://docs.zentinelproxy.io/configuration/mcp-server/).
+- It is started with `--config <its directory>/config.kdl`. The install
+  creates the directory and prints the path, but does not write the file: which
+  systems are served is yours to declare. The generated unit is skipped until
+  the file exists.
+- Its directory is next to the proxy's, not inside it
+  (`/etc/zentinel-mcp-server`, `~/.config/zentinel-mcp-server` or
+  `P/etc/zentinel-mcp-server`), because a proxy started with a directory as its
+  configuration reads every `*.kdl` file below it.
+- The generated unit reads environment variables from an optional `env` file in
+  the same directory, for the secrets the configuration names with `env=`.
+  Create it readable by its owner only (`chmod 600`).
+
 ## Installation Paths
 
 | | System-wide (root) | User-local | `--prefix P` |
@@ -231,6 +264,11 @@ waf = "0.4.0"
 
 [repositories]
 waf = "zentinelproxy/zentinel-agent-waf"
+
+[servers.mcp-server]       # not an agent: see "Servers"
+version = "0.1.0"
+repository = "zentinelproxy/zentinel-mcp-server"
+binary = "zentinel-mcp-server"
 
 [platforms]
 # per-agent override of [bundle] platforms, when an agent differs

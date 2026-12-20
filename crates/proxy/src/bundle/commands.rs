@@ -5,13 +5,15 @@
 use crate::bundle::fetch::{
     detect_arch, detect_os, download_agent, ChecksumOutcome, ChecksumPolicy,
 };
-use crate::bundle::install::{install_binary, uninstall_binary, InstallPaths};
+use crate::bundle::install::{
+    create_dir_if_missing, install_binary, uninstall_binary, InstallPaths,
+};
 use crate::bundle::lock::{retired_reason, AgentInfo, BundleLock};
 use crate::bundle::setup::{
     generate_agents_kdl, generate_systemd_unit, is_legacy_generated_config, launch_command,
-    required_file_path, systemd_unit_name, write_generated, Endpoint, AGENTS_KDL,
+    required_file_path, server_env_file, systemd_unit_name, write_generated, Endpoint, AGENTS_KDL,
 };
-use crate::bundle::status::BundleStatus;
+use crate::bundle::status::{BundleStatus, Status};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -26,9 +28,10 @@ pub struct BundleArgs {
 /// Bundle subcommands
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
-    /// Install bundled agents
+    /// Install bundled agents, or a server
     Install {
-        /// Specific agent to install (installs all if not specified)
+        /// Agent or server to install (all agents if not specified; a server
+        /// is only installed by name)
         agent: Option<String>,
 
         /// Preview what would be installed without making changes
@@ -77,7 +80,7 @@ pub enum BundleCommand {
 
     /// Uninstall bundled agents
     Uninstall {
-        /// Specific agent to uninstall (uninstalls all if not specified)
+        /// Agent or server to uninstall (all agents if not specified)
         agent: Option<String>,
 
         /// Preview what would be uninstalled
@@ -162,16 +165,12 @@ fn cmd_install(
     let status = BundleStatus::check(lock, &paths);
 
     if dry_run {
-        println!("[DRY RUN] Would install the following agents:");
+        println!("[DRY RUN] Would install:");
         println!();
         for agent in &agents {
-            let agent_status = status.agents.iter().find(|a| a.name == agent.name);
-
-            let action = match agent_status {
-                Some(s) if s.status == crate::bundle::status::Status::UpToDate && !force => {
-                    "skip (already installed)"
-                }
-                Some(s) if s.status == crate::bundle::status::Status::Outdated => "upgrade",
+            let action = match status.of(&agent.name) {
+                Some(Status::UpToDate) if !force => "skip (already installed)",
+                Some(Status::Outdated) => "upgrade",
                 _ => "install",
             };
 
@@ -184,11 +183,13 @@ fn cmd_install(
             );
             println!("      start: {}", launch_command(agent, &paths));
         }
-        println!();
-        println!(
-            "Would write {}",
-            paths.config_dir.join(AGENTS_KDL).display()
-        );
+        if agents.iter().any(|a| !a.is_server()) {
+            println!();
+            println!(
+                "Would write {}",
+                paths.config_dir.join(AGENTS_KDL).display()
+            );
+        }
         return Ok(());
     }
 
@@ -220,21 +221,15 @@ fn cmd_install(
     let mut ready: Vec<&AgentInfo> = Vec::new();
 
     for agent in &agents {
-        let agent_status = status.agents.iter().find(|a| a.name == agent.name);
-
         // Skip if already installed (unless forced)
-        if !force {
-            if let Some(s) = agent_status {
-                if s.status == crate::bundle::status::Status::UpToDate {
-                    println!(
-                        "  [skip] {} {} (already installed)",
-                        agent.name, agent.version
-                    );
-                    skipped += 1;
-                    ready.push(agent);
-                    continue;
-                }
-            }
+        if !force && status.of(&agent.name) == Some(Status::UpToDate) {
+            println!(
+                "  [skip] {} {} (already installed)",
+                agent.name, agent.version
+            );
+            skipped += 1;
+            ready.push(agent);
+            continue;
         }
 
         print!("  Installing {} {}...", agent.name, agent.version);
@@ -296,28 +291,31 @@ fn cmd_install(
         installed, skipped, failed
     );
 
-    if !ready.is_empty() {
-        print_next_steps(&ready, &paths, &units, kdl_path.as_deref());
+    // One name was given or all agents were meant, so never a mix.
+    match ready.first() {
+        Some(server) if server.is_server() => print_server_steps(server, &paths, &units)?,
+        Some(_) => print_next_steps(&ready, &paths, &units, kdl_path.as_deref()),
+        None => {}
     }
 
     if failed > 0 {
-        anyhow::bail!("{} agent(s) failed to install", failed);
+        anyhow::bail!("{} of {} failed to install", failed, agents.len());
     }
 
     Ok(())
 }
 
-/// Look an agent up by name, explaining retired agents instead of calling
+/// Look an agent or server up by name, explaining retired agents instead of calling
 /// them unknown.
 fn find_agent(lock: &BundleLock, name: &str) -> Result<AgentInfo> {
-    if let Some(agent) = lock.agent(name) {
-        return Ok(agent);
+    if let Some(found) = lock.agent(name).or_else(|| lock.server(name)) {
+        return Ok(found);
     }
     if let Some(reason) = retired_reason(name) {
         anyhow::bail!("{} is no longer part of the bundle: {}", name, reason);
     }
     anyhow::bail!(
-        "Unknown agent: {} (`zentinel bundle list` shows the bundled agents)",
+        "Unknown agent: {} (`zentinel bundle list` shows what the bundle has)",
         name
     )
 }
@@ -358,6 +356,76 @@ fn write_agents_kdl(lock: &BundleLock, paths: &InstallPaths) -> Result<Option<Pa
     Ok(Some(path))
 }
 
+/// The `systemctl` to use for the units written, and what has to be done to
+/// them first, if anything.
+fn systemctl(paths: &InstallPaths) -> (&'static str, Option<String>) {
+    if paths.system_wide {
+        ("sudo systemctl", None)
+    } else if paths.systemd_dir == InstallPaths::user().systemd_dir {
+        ("systemctl --user", None)
+    } else {
+        (
+            "systemctl --user",
+            paths.systemd_dir.as_ref().map(|d| {
+                format!(
+                    "  # user units: link them from {} into ~/.config/systemd/user first",
+                    d.display()
+                )
+            }),
+        )
+    }
+}
+
+/// Tell the user how to configure and start a server.
+///
+/// Its configuration is not invented: which systems it serves, and where it
+/// listens, is the whole point of it. The directory is created, so the path
+/// printed can be written to.
+fn print_server_steps(server: &AgentInfo, paths: &InstallPaths, units: &[String]) -> Result<()> {
+    let Some(config) = required_file_path(server, paths) else {
+        return Ok(());
+    };
+    create_dir_if_missing(&paths.server_config_dir(&server.binary_name))
+        .context("Failed to create the configuration directory")?;
+
+    println!();
+    println!(
+        "{} is a server that runs behind Zentinel, not an agent: the proxy reaches",
+        server.name
+    );
+    println!("it through an upstream and a route, which you add to zentinel.kdl.");
+    println!();
+    println!("Configuration: {}", config.display());
+    if !config.exists() {
+        println!("  It does not start without this file, which you write:");
+        println!(
+            "  https://github.com/{}/tree/v{}#configuration",
+            server.repository, server.version
+        );
+    }
+    println!();
+    println!("To check the configuration:");
+    println!("  {} check", launch_command(server, paths));
+    println!();
+    if units.is_empty() {
+        println!("To start it (or rerun with --systemd for a service unit):");
+        println!("  {}", launch_command(server, paths));
+    } else {
+        let (ctl, note) = systemctl(paths);
+        println!("To start it:");
+        if let Some(note) = note {
+            println!("{note}");
+        }
+        println!("  {ctl} daemon-reload");
+        println!("  {ctl} enable --now {}", units.join(" "));
+        println!(
+            "  The unit reads secrets named with env= from {} (NAME=value lines).",
+            server_env_file(server, paths).display()
+        );
+    }
+    Ok(())
+}
+
 /// Tell the user how to start what was installed and wire it into the proxy.
 fn print_next_steps(
     agents: &[&AgentInfo],
@@ -375,21 +443,7 @@ fn print_next_steps(
     }
 
     if !units.is_empty() {
-        let (ctl, dir_note) = if paths.system_wide {
-            ("sudo systemctl", None)
-        } else if paths.systemd_dir == crate::bundle::install::InstallPaths::user().systemd_dir {
-            ("systemctl --user", None)
-        } else {
-            (
-                "systemctl --user",
-                paths.systemd_dir.as_ref().map(|d| {
-                    format!(
-                        "  # user units: link them from {} into ~/.config/systemd/user first",
-                        d.display()
-                    )
-                }),
-            )
-        };
+        let (ctl, dir_note) = systemctl(paths);
         println!("To start the agents:");
         if let Some(note) = dir_note {
             println!("{note}");
@@ -483,6 +537,7 @@ fn cmd_list(lock: &BundleLock, verbose: bool) -> Result<()> {
                     crate::bundle::lock::Transport::Uds => "unix socket (--socket)".to_string(),
                     crate::bundle::lock::Transport::Grpc { port } =>
                         format!("gRPC (--grpc-address 127.0.0.1:{port})"),
+                    crate::bundle::lock::Transport::Upstream => "upstream".to_string(),
                 }
             );
             if let Some(req) = &agent.required_file {
@@ -493,6 +548,23 @@ fn cmd_list(lock: &BundleLock, verbose: bool) -> Result<()> {
                 agent.download_url(detect_os(), detect_arch())
             );
             println!();
+        }
+    }
+
+    let servers = lock.servers();
+    if !servers.is_empty() {
+        println!();
+        println!("Servers that run behind Zentinel (installed by name only):");
+        for server in &servers {
+            println!("  {} v{}", server.name, server.version);
+            if verbose {
+                println!("    Repository: {}", server.repository);
+                println!("    Binary:     {}", server.binary_name);
+                println!(
+                    "    URL:        {}",
+                    server.download_url(detect_os(), detect_arch())
+                );
+            }
         }
     }
 
@@ -554,12 +626,26 @@ fn cmd_uninstall(lock: &BundleLock, agent: Option<String>, dry_run: bool) -> Res
     }
 
     println!();
-    println!("Removed {} agent(s)", removed);
+    println!("Removed: {}", removed);
     println!();
+    let config_dir = match agents.first() {
+        Some(a) if a.is_server() => paths.server_config_dir(&a.binary_name),
+        _ => paths.config_dir.clone(),
+    };
     println!(
         "Note: Configuration files in {} were preserved",
-        paths.config_dir.display()
+        config_dir.display()
     );
+    if agent.is_none() {
+        for server in lock.servers() {
+            if paths.bin_dir.join(&server.binary_name).exists() {
+                println!(
+                    "Note: {} is a server and was kept; `zentinel bundle uninstall {}` removes it",
+                    server.name, server.name
+                );
+            }
+        }
+    }
 
     Ok(())
 }
@@ -584,25 +670,35 @@ fn cmd_update(current_lock: &BundleLock, apply: bool) -> Result<()> {
     println!("{:<15} {:<12} {:<12}", "Agent", "Current", "Latest");
     println!("{}", "─".repeat(40));
 
-    for (name, latest_version) in &latest_lock.agents {
-        let current_version = current_lock
-            .agents
-            .get(name)
-            .map(|s| s.as_str())
-            .unwrap_or("-");
-        let is_update = current_version != latest_version;
-
+    let latest = latest_lock
+        .agents()
+        .into_iter()
+        .chain(latest_lock.servers());
+    let mut outdated_servers = Vec::new();
+    for AgentInfo {
+        name,
+        version,
+        transport,
+        ..
+    } in latest
+    {
+        let current = current_lock
+            .agent(&name)
+            .or_else(|| current_lock.server(&name));
+        let current_version = current.as_ref().map_or("-", |a| a.version.as_str());
+        let is_update = current_version != version;
+        println!(
+            "{:<15} {:<12} {:<12}{}",
+            name,
+            current_version,
+            version,
+            if is_update { " ←" } else { "" }
+        );
         if is_update {
             updates_available = true;
-            println!(
-                "{:<15} {:<12} {:<12} ←",
-                name, current_version, latest_version
-            );
-        } else {
-            println!(
-                "{:<15} {:<12} {:<12}",
-                name, current_version, latest_version
-            );
+            if transport == crate::bundle::lock::Transport::Upstream {
+                outdated_servers.push(name);
+            }
         }
     }
 
@@ -615,6 +711,9 @@ fn cmd_update(current_lock: &BundleLock, apply: bool) -> Result<()> {
     println!();
     if apply {
         println!("To update, run: zentinel bundle install --force");
+        for server in &outdated_servers {
+            println!("If you use it:  zentinel bundle install {server} --force");
+        }
     } else {
         println!("Updates are available. Run with --apply to update.");
         println!("  zentinel bundle update --apply");

@@ -25,6 +25,9 @@ const GITHUB_BASE: &str = "https://github.com";
 /// in an air-gapped network, and for testing.
 pub const DOWNLOAD_BASE_ENV: &str = "ZENTINEL_BUNDLE_DOWNLOAD_URL";
 
+/// File name of a server's configuration, in its own directory.
+pub const SERVER_CONFIG: &str = "config.kdl";
+
 /// Maximum schema version this CLI understands
 const MAX_SCHEMA_VERSION: u32 = 1;
 
@@ -62,6 +65,9 @@ pub struct ApiBundleResponse {
     pub schema_version: u32,
     pub bundle: ApiBundleMeta,
     pub agents: HashMap<String, ApiBundleAgent>,
+    /// Absent from registries that predate servers in the bundle.
+    #[serde(default)]
+    pub servers: HashMap<String, ApiBundleAgent>,
 }
 
 /// Bundle-level metadata from the API
@@ -106,7 +112,22 @@ impl From<ApiBundleResponse> for BundleLock {
             }
         }
 
+        // `bundle update` compares versions; nothing is installed from this.
+        let servers = api
+            .servers
+            .into_iter()
+            .map(|(name, s)| {
+                let server = ServerEntry {
+                    version: s.version,
+                    repository: s.repository,
+                    binary: s.binary_name,
+                };
+                (name, server)
+            })
+            .collect();
+
         BundleLock {
+            servers,
             bundle: BundleInfo {
                 version: api.bundle.version,
                 platforms: Vec::new(),
@@ -135,6 +156,12 @@ pub struct BundleLock {
 
     /// Agent repositories (agent name -> "owner/repo")
     pub repositories: HashMap<String, String>,
+
+    /// Servers that run behind the proxy as upstreams (name -> release).
+    /// They are not agents: `bundle install` installs one only by name, and
+    /// `agents.kdl` never lists them.
+    #[serde(default)]
+    pub servers: HashMap<String, ServerEntry>,
 
     /// Optional binary name overrides (agent name -> asset prefix)
     /// When present, used instead of the default "zentinel-{name}-agent" pattern.
@@ -167,6 +194,18 @@ pub struct BundleLock {
     /// Keys are "agent-platform" (e.g., "waf-linux-x86_64"), values are full URLs.
     #[serde(skip)]
     pub precomputed_urls: HashMap<String, String>,
+}
+
+/// A `[servers.<name>]` entry: a program the proxy forwards requests to.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerEntry {
+    /// Version string (e.g., "0.1.0")
+    pub version: String,
+    /// GitHub repository ("owner/repo")
+    pub repository: String,
+    /// Binary name, which is also the asset prefix and the name of the
+    /// directory its configuration is in.
+    pub binary: String,
 }
 
 /// Bundle metadata
@@ -207,6 +246,9 @@ pub enum Transport {
     Uds,
     /// Agent protocol v2 over gRPC on a loopback port (`--grpc-address`).
     Grpc { port: u16 },
+    /// Not an agent: a server the proxy reaches as an upstream. Where it
+    /// listens is in its own configuration file (`--config <path>`).
+    Upstream,
 }
 
 /// A file an agent does not start without (e.g. `--script lua.lua`).
@@ -307,6 +349,21 @@ impl BundleLock {
             if self.transports.get(name).map(String::as_str) != Some("grpc") {
                 return invalid(format!(
                     "[grpc_ports] {name} is not a \"grpc\" agent in [transports]"
+                ));
+            }
+        }
+        for (name, server) in &self.servers {
+            if self.agents.contains_key(name) {
+                return invalid(format!("{name} is in both [agents] and [servers]"));
+            }
+            // It names files and a directory.
+            if server.binary.is_empty()
+                || server.binary.contains('/')
+                || server.binary.starts_with('.')
+            {
+                return invalid(format!(
+                    "[servers.{name}] binary {:?} must be a plain file name",
+                    server.binary
                 ));
             }
         }
@@ -460,6 +517,38 @@ impl BundleLock {
         })
     }
 
+    /// Information about all servers in the bundle
+    pub fn servers(&self) -> Vec<AgentInfo> {
+        let mut servers: Vec<AgentInfo> = self
+            .servers
+            .keys()
+            .filter_map(|name| self.server(name))
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        servers
+    }
+
+    /// Information about a specific server.
+    ///
+    /// It is downloaded and installed like an agent; its
+    /// [`Transport::Upstream`] is what sets it apart from there on.
+    pub fn server(&self, name: &str) -> Option<AgentInfo> {
+        let server = self.servers.get(name)?;
+        Some(AgentInfo {
+            name: name.to_string(),
+            version: server.version.clone(),
+            repository: server.repository.clone(),
+            binary_name: server.binary.clone(),
+            precomputed_urls: HashMap::new(),
+            platforms: self.platforms_for(name),
+            transport: Transport::Upstream,
+            required_file: Some(RequiredFile {
+                flag: "--config".to_string(),
+                file: SERVER_CONFIG.to_string(),
+            }),
+        })
+    }
+
     /// Platforms an agent is published for: its `[platforms]` entry, or the
     /// bundle-wide list.
     fn platforms_for(&self, agent_name: &str) -> Vec<String> {
@@ -488,6 +577,11 @@ impl BundleLock {
 }
 
 impl AgentInfo {
+    /// Whether this is a server behind the proxy rather than an agent.
+    pub fn is_server(&self) -> bool {
+        self.transport == Transport::Upstream
+    }
+
     /// The release platform name for an OS and proxy-style arch
     /// ("linux", "amd64" -> "linux-x86_64").
     pub fn platform_key(os: &str, arch: &str) -> String {
@@ -1021,6 +1115,7 @@ b = "o/b"
         );
 
         let api = ApiBundleResponse {
+            servers: HashMap::new(),
             schema_version: 1,
             bundle: ApiBundleMeta {
                 version: "26.02_13".to_string(),
@@ -1104,5 +1199,65 @@ b = "o/b"
         let msg = err.to_string();
         assert!(msg.contains("99"));
         assert!(msg.contains("update zentinel"));
+    }
+
+    const WITH_SERVER: &str = r#"
+[bundle]
+version = "26.12_1"
+platforms = ["linux-x86_64"]
+[agents]
+waf = "0.5.1"
+[repositories]
+waf = "zentinelproxy/zentinel-agent-waf"
+[servers.mcp-server]
+version = "0.1.0"
+repository = "zentinelproxy/zentinel-mcp-server"
+binary = "zentinel-mcp-server"
+"#;
+
+    #[test]
+    fn a_server_is_not_an_agent() {
+        let lock = BundleLock::from_str(WITH_SERVER).unwrap();
+        assert!(lock.agent("mcp-server").is_none());
+        assert!(lock.agents().iter().all(|a| !a.is_server()));
+        let server = lock.server("mcp-server").unwrap();
+        assert!(server.is_server());
+        assert!(server.supports("linux", "amd64"));
+        assert!(!server.supports("darwin", "arm64"));
+        assert!(server.download_url("linux", "amd64").ends_with(
+            "/zentinelproxy/zentinel-mcp-server/releases/download/v0.1.0/\
+             zentinel-mcp-server-0.1.0-linux-x86_64.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn a_server_entry_bundle_install_could_not_act_on_is_refused() {
+        for (from, to, reason) in [
+            ("servers.mcp-server", "servers.waf", "both [agents]"),
+            (
+                "binary = \"zentinel-mcp-server\"",
+                "binary = \"../x\"",
+                "plain file name",
+            ),
+        ] {
+            let err = BundleLock::from_str(&WITH_SERVER.replace(from, to)).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn servers_from_the_api_are_optional() {
+        let agent = r#"{"version":"1.0.0","repository":"o/r","binary_name":"b"}"#;
+        let body = |servers: &str| {
+            format!(
+                r#"{{"schema_version":1,"bundle":{{"version":"1","generated_at":""}},"agents":{{"waf":{agent}}}{servers}}}"#
+            )
+        };
+        let parse = |text: String| {
+            BundleLock::from(serde_json::from_str::<ApiBundleResponse>(&text).unwrap())
+        };
+        assert!(parse(body("")).servers().is_empty());
+        let lock = parse(body(&format!(r#","servers":{{"mcp-server":{agent}}}"#)));
+        assert_eq!(lock.server("mcp-server").unwrap().version, "1.0.0");
     }
 }
