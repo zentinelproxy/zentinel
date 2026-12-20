@@ -88,10 +88,10 @@ pub enum BundleCommand {
         dry_run: bool,
     },
 
-    /// Check for updates to bundled agents
+    /// Compare the versions this Zentinel installs with the latest bundle
     Update {
-        /// Actually perform the update
-        #[arg(long)]
+        /// Installs nothing; accepted so that existing scripts keep working
+        #[arg(long, hide = true)]
         apply: bool,
     },
 }
@@ -666,7 +666,7 @@ fn cmd_update(current_lock: &BundleLock, apply: bool) -> Result<()> {
     println!();
 
     // Compare versions
-    let mut updates_available = false;
+    let mut outdated_agents = false;
     println!("{:<15} {:<12} {:<12}", "Agent", "Current", "Latest");
     println!("{}", "─".repeat(40));
 
@@ -695,14 +695,15 @@ fn cmd_update(current_lock: &BundleLock, apply: bool) -> Result<()> {
             if is_update { " ←" } else { "" }
         );
         if is_update {
-            updates_available = true;
             if transport == crate::bundle::lock::Transport::Upstream {
                 outdated_servers.push(name);
+            } else {
+                outdated_agents = true;
             }
         }
     }
 
-    if !updates_available {
+    if !outdated_agents && outdated_servers.is_empty() {
         println!();
         println!("All agents are up to date.");
         return Ok(());
@@ -710,14 +711,58 @@ fn cmd_update(current_lock: &BundleLock, apply: bool) -> Result<()> {
 
     println!();
     if apply {
-        println!("To update, run: zentinel bundle install --force");
-        for server in &outdated_servers {
-            println!("If you use it:  zentinel bundle install {server} --force");
-        }
-    } else {
-        println!("Updates are available. Run with --apply to update.");
-        println!("  zentinel bundle update --apply");
+        println!("--apply installs nothing.");
     }
+    print!("{}", update_steps(outdated_agents, &outdated_servers));
 
     Ok(())
+}
+
+/// How to get the versions `bundle update` marked.
+///
+/// `bundle install` installs the versions in the lock embedded in this binary,
+/// so a newer version needs a newer Zentinel first. After that a plain install
+/// replaces what is outdated.
+fn update_steps(outdated_agents: bool, outdated_servers: &[String]) -> String {
+    let mut steps = String::from(
+        "Each Zentinel release installs the versions it was built with. To get the\n\
+         versions marked ←, upgrade Zentinel to a release that has them, then run:\n",
+    );
+    if outdated_agents {
+        steps.push_str("  zentinel bundle install\n");
+    }
+    for server in outdated_servers {
+        steps.push_str(&format!(
+            "  zentinel bundle install {server}   (if you use it)\n"
+        ));
+    }
+    steps
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::update_steps;
+
+    #[test]
+    fn newer_versions_need_a_newer_zentinel_first() {
+        let steps = update_steps(true, &[]);
+        let upgrade = steps.find("upgrade Zentinel").expect("names the upgrade");
+        let install = steps
+            .find("zentinel bundle install\n")
+            .expect("then install");
+        assert!(upgrade < install, "{steps}");
+        // --force reinstalls the versions this binary already has.
+        assert!(!steps.contains("--force"), "{steps}");
+    }
+
+    #[test]
+    fn a_server_is_updated_by_name() {
+        let steps = update_steps(false, &["mcp-server".to_string()]);
+        assert!(
+            steps.contains("zentinel bundle install mcp-server"),
+            "{steps}"
+        );
+        // A plain install leaves servers alone, so it is not suggested here.
+        assert!(!steps.contains("zentinel bundle install\n"), "{steps}");
+    }
 }
