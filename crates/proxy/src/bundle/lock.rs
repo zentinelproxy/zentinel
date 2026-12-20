@@ -531,7 +531,7 @@ impl BundleLock {
     /// Information about a specific server.
     ///
     /// It is downloaded and installed like an agent; its
-    /// [`Transport::Upstream`] is what sets it apart from there on.
+    /// `Transport::Upstream` is what sets it apart from there on.
     pub fn server(&self, name: &str) -> Option<AgentInfo> {
         let server = self.servers.get(name)?;
         Some(AgentInfo {
