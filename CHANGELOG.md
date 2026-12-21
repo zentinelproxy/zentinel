@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_22](#261222---2026-12-21) | 0.6.89 | 2026-12-21 | **The bundle pins Auth 0.3.4**, which refuses SAML responses crafted to be slow to parse, before parsing them; update if you use SAML login |
 | [26.12_21](#261221---2026-12-21) | 0.6.88 | 2026-12-21 | **The bundle pins AI Gateway 0.4.0**, which refuses bodies it cannot read and model names that only partly match `allowed-models` (**read the upgrade notes**), and WAF, SOAP, Transform, Audit Logger, WebSocket Inspector 0.5.2 and Auth 0.3.3: the agents release what they hold for requests that end early |
 | [26.12_20](#261220---2026-12-20) | 0.6.87 | 2026-12-20 | **`zentinel bundle install mcp-server`** installs zentinel-mcp-server, which serves HTTP APIs and databases as MCP tools; `zentinel bundle update` says to upgrade Zentinel to get newer agents, instead of suggesting a reinstall of the same versions |
 | [26.12_19](#261219---2026-12-19) | 0.6.86 | 2026-12-19 | **The `mcp` health check no longer takes conforming MCP servers out of rotation**: it sends a request that is valid for revision 2026-07-28, and the full handshake to servers of earlier revisions, so their routes no longer answer 503 |
@@ -127,6 +128,18 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_22] - 2026-12-21
+
+**Crate version:** 0.6.89
+
+### Security
+- **The bundle pins Auth 0.3.4.** A SAML response with an element of more than
+  100 attributes is refused before it is parsed: such a response could keep the
+  agent busy for seconds, without a valid signature. The agent's XML and SAML
+  libraries are updated too (RUSTSEC-2026-0194, RUSTSEC-2026-0195). If you use
+  SAML login, install it with `zentinel bundle install`. No configuration
+  changes.
 
 ## [26.12_21] - 2026-12-21
 
