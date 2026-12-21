@@ -127,6 +127,23 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins AI Gateway 0.4.0, which refuses requests it let through
+  before.** A request body it cannot read as an AI request is answered with a
+  400 unless `fail-open` is set, and a model whose name is only part of a name
+  in `allowed-models` is no longer allowed. It also reads Responses API,
+  embeddings and tool-call bodies, and can redact PII in request bodies
+  (`pii-action redact`).
+- **The bundle pins WAF, SOAP, Transform, Audit Logger and WebSocket Inspector
+  0.5.2 and Auth 0.3.3.** With AI Gateway 0.4.0, they release what they hold for
+  a request when the proxy reports it complete, so requests that end early no
+  longer add to their memory use. Audit Logger records a duration for every
+  response, also when clients send no or repeated correlation IDs. SOAP refuses
+  new requests once 10,000 wait for their body, instead of letting the waiting
+  ones through unvalidated, and reads elements with very many attributes in
+  linear time. All seven are built with dependencies updated for published
+  security advisories.
+
 ## [26.12_20] - 2026-12-20
 
 **Crate version:** 0.6.87
