@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_21](#261221---2026-12-21) | 0.6.88 | 2026-12-21 | **The bundle pins AI Gateway 0.4.0**, which refuses bodies it cannot read and model names that only partly match `allowed-models` (**read the upgrade notes**), and WAF, SOAP, Transform, Audit Logger, WebSocket Inspector 0.5.2 and Auth 0.3.3: the agents release what they hold for requests that end early |
 | [26.12_20](#261220---2026-12-20) | 0.6.87 | 2026-12-20 | **`zentinel bundle install mcp-server`** installs zentinel-mcp-server, which serves HTTP APIs and databases as MCP tools; `zentinel bundle update` says to upgrade Zentinel to get newer agents, instead of suggesting a reinstall of the same versions |
 | [26.12_19](#261219---2026-12-19) | 0.6.86 | 2026-12-19 | **The `mcp` health check no longer takes conforming MCP servers out of rotation**: it sends a request that is valid for revision 2026-07-28, and the full handshake to servers of earlier revisions, so their routes no longer answer 503 |
 | [26.12_18](#261218---2026-12-18) | 0.6.85 | 2026-12-18 | **WebSocket sessions no longer open the circuit breaker of a healthy upstream**: a granted upgrade counts as a success, so ordinary reconnects no longer get every request to the upstream refused with 503; a half-open breaker lets the next trial in as soon as one succeeds |
@@ -127,15 +128,31 @@ for details.
 
 ## [Unreleased]
 
+## [26.12_21] - 2026-12-21
+
+**Crate version:** 0.6.88
+
+### Upgrade notes
+- **AI Gateway 0.4.0 can refuse requests that 0.3.1 let through.** This applies
+  once you install the new agent with `zentinel bundle install`.
+  - A route that also carries bodies that are not AI requests (file uploads to
+    `/v1/files`, another JSON API, embeddings sent as token ids) now gets a 400
+    for them. Narrow the route to the AI endpoints. `fail-open` lets such bodies
+    through instead, but it also skips every check for an AI request the agent
+    cannot read, so set it only where that is acceptable.
+  - In `allowed-models`, a listed name still allows longer names (`gpt-4` allows
+    `gpt-4o`), but a request for a shorter one (`gpt` when `gpt-4o` is listed)
+    is refused. List the names your clients send.
+
 ### Changed
 - **The bundle pins AI Gateway 0.4.0, which refuses requests it let through
-  before.** A request body it cannot read as an AI request is answered with a
+  before** (#1037). A request body it cannot read as an AI request is answered with a
   400 unless `fail-open` is set, and a model whose name is only part of a name
   in `allowed-models` is no longer allowed. It also reads Responses API,
   embeddings and tool-call bodies, and can redact PII in request bodies
   (`pii-action redact`).
 - **The bundle pins WAF, SOAP, Transform, Audit Logger and WebSocket Inspector
-  0.5.2 and Auth 0.3.3.** With AI Gateway 0.4.0, they release what they hold for
+  0.5.2 and Auth 0.3.3** (#1037). With AI Gateway 0.4.0, they release what they hold for
   a request when the proxy reports it complete, so requests that end early no
   longer add to their memory use. Audit Logger records a duration for every
   response, also when clients send no or repeated correlation IDs. SOAP refuses
