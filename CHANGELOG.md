@@ -129,6 +129,14 @@ for details.
 
 ## [Unreleased]
 
+### Changed
+- **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0:
+  an XML request body is no longer in `ARGS` or `ARGS_NAMES` unless the
+  rules say `SecParseXmlIntoArgs On` (or `OnlyArgs`), as in ModSecurity v3.
+  Stock CRS reads XML through `XML:/*` and still blocks attacks in XML
+  bodies; rules of your own that read XML only through `ARGS` no longer see
+  it until you add `SecParseXmlIntoArgs On`.
+
 ## [26.12_22] - 2026-12-21
 
 **Crate version:** 0.6.89
