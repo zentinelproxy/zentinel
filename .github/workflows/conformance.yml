@@ -88,9 +88,9 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          # conformance/go.mod requires Go >= 1.25.0. Must stay in sync with
-          # the `go` directive in that file.
-          go-version: '1.25'
+          # Needs at least the `go` directive in conformance/go.mod (1.25.0);
+          # a supported release is used rather than that minimum.
+          go-version: '1.27'
           cache-dependency-path: conformance/go.sum
 
       - name: Cache cargo
