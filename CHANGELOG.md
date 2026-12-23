@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_23](#261223---2026-12-23) | 0.6.90 | 2026-12-23 | **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0: XML request bodies are no longer in `ARGS` unless the rules say `SecParseXmlIntoArgs On`, as in ModSecurity v3; stock CRS still blocks attacks in XML bodies (**read the changelog entry if you have rules of your own**) |
 | [26.12_22](#261222---2026-12-21) | 0.6.89 | 2026-12-21 | **The bundle pins Auth 0.3.4**, which refuses SAML responses crafted to be slow to parse, before parsing them; update if you use SAML login |
 | [26.12_21](#261221---2026-12-21) | 0.6.88 | 2026-12-21 | **The bundle pins AI Gateway 0.4.0**, which refuses bodies it cannot read and model names that only partly match `allowed-models` (**read the upgrade notes**), and WAF, SOAP, Transform, Audit Logger, WebSocket Inspector 0.5.2 and Auth 0.3.3: the agents release what they hold for requests that end early |
 | [26.12_20](#261220---2026-12-20) | 0.6.87 | 2026-12-20 | **`zentinel bundle install mcp-server`** installs zentinel-mcp-server, which serves HTTP APIs and databases as MCP tools; `zentinel bundle update` says to upgrade Zentinel to get newer agents, instead of suggesting a reinstall of the same versions |
@@ -128,6 +129,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_23] - 2026-12-23
+
+**Crate version:** 0.6.90
 
 ### Changed
 - **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0:
