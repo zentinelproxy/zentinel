@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_24](#261224---2026-12-25) | 0.6.91 | 2026-12-25 | **Body agents in `request-body-mode "stream"` are told when a chunked request body ends**, so agents that decide on the last chunk, such as the WAF and AI Gateway agents, now decide on chunked bodies too (**update if you use that mode**); a chunked body with nothing left to forward is ended once, not twice |
 | [26.12_23](#261223---2026-12-23) | 0.6.90 | 2026-12-23 | **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0: XML request bodies are no longer in `ARGS` unless the rules say `SecParseXmlIntoArgs On`, as in ModSecurity v3; stock CRS still blocks attacks in XML bodies (**read the changelog entry if you have rules of your own**) |
 | [26.12_22](#261222---2026-12-21) | 0.6.89 | 2026-12-21 | **The bundle pins Auth 0.3.4**, which refuses SAML responses crafted to be slow to parse, before parsing them; update if you use SAML login |
 | [26.12_21](#261221---2026-12-21) | 0.6.88 | 2026-12-21 | **The bundle pins AI Gateway 0.4.0**, which refuses bodies it cannot read and model names that only partly match `allowed-models` (**read the upgrade notes**), and WAF, SOAP, Transform, Audit Logger, WebSocket Inspector 0.5.2 and Auth 0.3.3: the agents release what they hold for requests that end early |
@@ -129,6 +130,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_24] - 2026-12-25
+
+**Crate version:** 0.6.91
 
 ### Fixed
 - **A body agent in `request-body-mode "stream"` is told when a chunked request
