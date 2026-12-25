@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-dark.svg">
-      <img alt="Zentinel" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-light.svg" height="52">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-dark.webp">
+      <img alt="Zentinel: Built to guard the free web." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-light.webp">
     </picture>
   </a>
 </p>
@@ -43,6 +43,10 @@ a 99.95% success rate and no memory leak detected.
 The core (proxy, routing, TLS, caching, load balancing) is production-ready.
 Agents are versioned separately; each one's status is on its
 [registry page](https://registry.zentinelproxy.io/).
+
+<p align="center">
+  <a href="https://zentinelproxy.io/playground/"><img alt="The playground: a KDL configuration marked valid, next to a request builder." src=".github/assets/playground.webp" width="760"></a>
+</p>
 
 ## Quick start
 

@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_24](#261224---2026-12-25) | 0.6.91 | 2026-12-25 | **Body agents in `request-body-mode "stream"` are told when a chunked request body ends**, so agents that decide on the last chunk, such as the WAF and AI Gateway agents, now decide on chunked bodies too (**update if you use that mode**); a chunked body with nothing left to forward is ended once, not twice |
 | [26.12_23](#261223---2026-12-23) | 0.6.90 | 2026-12-23 | **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0: XML request bodies are no longer in `ARGS` unless the rules say `SecParseXmlIntoArgs On`, as in ModSecurity v3; stock CRS still blocks attacks in XML bodies (**read the changelog entry if you have rules of your own**) |
 | [26.12_22](#261222---2026-12-21) | 0.6.89 | 2026-12-21 | **The bundle pins Auth 0.3.4**, which refuses SAML responses crafted to be slow to parse, before parsing them; update if you use SAML login |
 | [26.12_21](#261221---2026-12-21) | 0.6.88 | 2026-12-21 | **The bundle pins AI Gateway 0.4.0**, which refuses bodies it cannot read and model names that only partly match `allowed-models` (**read the upgrade notes**), and WAF, SOAP, Transform, Audit Logger, WebSocket Inspector 0.5.2 and Auth 0.3.3: the agents release what they hold for requests that end early |
@@ -129,6 +130,29 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_24] - 2026-12-25
+
+**Crate version:** 0.6.91
+
+### Fixed
+- **A body agent in `request-body-mode "stream"` is told when a chunked request
+  body ends.** The end of a chunked body arrives as a call with no data of its
+  own, and the agent was sent it only if its last answer had asked for more
+  (`needs_more`). An agent that decides on the last chunk (`is_last`), such as
+  the WAF and AI Gateway agents, never decided on a chunked body, and the
+  request went through; with a `Content-Length` it was decided on as before.
+  The agent is now sent an empty last chunk with `is_last` set, once, for a
+  body it was sent a chunk of. `body-agent-time-ms` and the agents' body limits
+  apply to that chunk as to any other, so a `closed` filter whose agents have
+  already spent their time now refuses the request at the end of the body.
+  `request-body-mode "hybrid"` and `response-body-mode "stream"` already sent
+  the end.
+- **A chunked request body with nothing left to forward is ended once.** On a
+  route with body agents, an HTTP/1.1 upstream was sent the terminating chunk
+  twice when a chunked body had no data (`request-body-mode "buffer"`, the
+  default, and `"hybrid"`) or when an agent dropped the last of it. An upstream
+  can answer the extra one with a 400. It is now sent one.
 
 ## [26.12_23] - 2026-12-23
 
