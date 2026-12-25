@@ -143,6 +143,11 @@ for details.
   already spent their time now refuses the request at the end of the body.
   `request-body-mode "hybrid"` and `response-body-mode "stream"` already sent
   the end.
+- **A chunked request body with nothing left to forward is ended once.** On a
+  route with body agents, an HTTP/1.1 upstream was sent the terminating chunk
+  twice when a chunked body had no data (`request-body-mode "buffer"`, the
+  default, and `"hybrid"`) or when an agent dropped the last of it. An upstream
+  can answer the extra one with a 400. It is now sent one.
 
 ## [26.12_23] - 2026-12-23
 

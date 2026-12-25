@@ -2644,6 +2644,13 @@ impl ProxyHttp for ZentinelProxy {
         }
 
         if end_of_stream {
+            // The empty chunk that stands for one held back or dropped is not
+            // needed at the end, where `None` is what ends the body. Pingora
+            // would write it: on a chunked HTTP/1.1 body that is a terminating
+            // chunk, and it writes its own after it.
+            if body.as_ref().is_some_and(|b| b.is_empty()) {
+                *body = None;
+            }
             trace!(
                 correlation_id = %ctx.trace_id,
                 total_body_bytes = ctx.request_body_bytes,
