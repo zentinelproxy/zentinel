@@ -131,6 +131,18 @@ for details.
 ## [Unreleased]
 
 ### Fixed
+- **A body agent in `request-body-mode "stream"` is told when a chunked request
+  body ends.** The end of a chunked body arrives as a call with no data of its
+  own, and the agent was sent it only if its last answer had asked for more
+  (`needs_more`). An agent that decides on the last chunk (`is_last`), such as
+  the WAF and AI Gateway agents, never decided on a chunked body, and the
+  request went through; with a `Content-Length` it was decided on as before.
+  The agent is now sent an empty last chunk with `is_last` set, once, for a
+  body it was sent a chunk of. `body-agent-time-ms` and the agents' body limits
+  apply to that chunk as to any other, so a `closed` filter whose agents have
+  already spent their time now refuses the request at the end of the body.
+  `request-body-mode "hybrid"` and `response-body-mode "stream"` already sent
+  the end.
 - **A chunked request body with nothing left to forward is ended once.** On a
   route with body agents, an HTTP/1.1 upstream was sent the terminating chunk
   twice when a chunked body had no data (`request-body-mode "buffer"`, the

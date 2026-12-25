@@ -2485,8 +2485,17 @@ impl ProxyHttp for ZentinelProxy {
                     if body.is_some() {
                         self.process_body_chunk_streaming(body, end_of_stream, ctx)
                             .await?;
-                    } else if end_of_stream && ctx.agent_needs_more {
-                        // Send final empty chunk to signal end
+                    } else if end_of_stream
+                        && !ctx.request_body_end_sent
+                        && ctx.request_body_chunk_index > 0
+                    {
+                        // A chunked body ends with a call that carries no
+                        // data. The agents were sent chunks of this body
+                        // and have not been told it is over, so they get
+                        // an empty last chunk: an agent that decides on
+                        // the last chunk gets its turn. A body they were
+                        // sent none of (no body, or one that is not
+                        // inspected) is not sent a call of its own.
                         self.process_body_chunk_streaming(body, end_of_stream, ctx)
                             .await?;
                     }
@@ -8547,6 +8556,7 @@ impl ZentinelProxy {
         let chunk_index = ctx.request_body_chunk_index;
         ctx.request_body_chunk_index += 1;
         ctx.body_bytes_inspected += chunk_data.len() as u64;
+        ctx.request_body_end_sent |= end_of_stream;
 
         debug!(
             correlation_id = %ctx.trace_id,
@@ -8606,9 +8616,6 @@ impl ZentinelProxy {
         );
         match outcome {
             Ok(mut decision) => {
-                // Track if agent needs more data
-                ctx.agent_needs_more = decision.needs_more;
-
                 // Apply body mutation if present
                 if let Some(ref mutation) = decision.request_body_mutation {
                     if !mutation.is_pass_through() {

@@ -613,8 +613,11 @@ pub struct RequestContext {
     pub(crate) request_body_streaming_mode: BodyStreamingMode,
     /// Current chunk index for request body streaming
     pub(crate) request_body_chunk_index: u32,
-    /// Whether agent needs more data (streaming mode)
-    pub(crate) agent_needs_more: bool,
+    /// The body agents were sent a chunk of this request's body with
+    /// `is_last` set (`stream` and `hybrid`). A chunked body ends with a
+    /// call that has no data of its own; this keeps the end from being sent
+    /// twice, and from being sent for a body the agents saw nothing of.
+    pub(crate) request_body_end_sent: bool,
     /// The request's `Content-Length`, when it declared one. The upstream is
     /// sent that header before any of the body, so a body agent's replacement
     /// chunk must keep the length then (#842).
@@ -913,7 +916,7 @@ impl RequestContext {
             geo_lookup_performed: false,
             request_body_streaming_mode: BodyStreamingMode::Buffer,
             request_body_chunk_index: 0,
-            agent_needs_more: false,
+            request_body_end_sent: false,
             request_declared_length: None,
             request_body_agent_time: std::time::Duration::ZERO,
             request_body_agent_time_spent: false,
