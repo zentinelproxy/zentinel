@@ -131,6 +131,13 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **A request answered by a builtin handler is no longer logged as an error.**
+  A builtin route without `filters` wrote its response and then logged two
+  ERROR lines reporting an InternalError with status 500, for example on every
+  404 from a `not-found` route, and counted a `proxy_error_500` in the blocked
+  requests metric.
+
 ## [26.12_24] - 2026-12-25
 
 **Crate version:** 0.6.91

@@ -405,6 +405,10 @@ pub struct RequestContext {
     /// could not be decoded or because an agent closed it: the client has
     /// been sent a close frame, and no HTTP error response is to follow
     pub(crate) websocket_closed_by_proxy: bool,
+    /// Whether a builtin handler answered the request in
+    /// `early_request_filter`, which ends it there with an error that is not
+    /// a failure
+    pub(crate) builtin_answered: bool,
     /// The response body bytes sent to the client when `response_body_filter`
     /// queued the proxy's WebSocket close frame. Once more have been sent,
     /// the close frame has been written. `None` when no close frame was
@@ -867,6 +871,7 @@ impl RequestContext {
             websocket_inspection_enabled: false,
             websocket_max_frame_size: zentinel_config::DEFAULT_WEBSOCKET_MAX_FRAME_SIZE,
             websocket_closed_by_proxy: false,
+            builtin_answered: false,
             websocket_close_queued_at: None,
             websocket_inspection_agents: Vec::new(),
             websocket_handler: None,

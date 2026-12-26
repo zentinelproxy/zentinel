@@ -864,6 +864,7 @@ impl ProxyHttp for ZentinelProxy {
 
             if handled {
                 // Return error to signal that request is complete (Pingora will not continue)
+                ctx.builtin_answered = true;
                 return Err(Error::explain(
                     ErrorType::InternalError,
                     "Builtin handler complete",
@@ -4724,7 +4725,8 @@ impl ProxyHttp for ZentinelProxy {
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _error: &Error) -> bool {
         // A WebSocket the proxy closed itself, for a frame it could not
         // decode or because an agent closed it, was logged where it happened.
-        ctx.websocket_closed_by_proxy
+        // A request a builtin handler answered has not failed.
+        ctx.websocket_closed_by_proxy || ctx.builtin_answered
     }
 
     /// Handle fatal proxy errors by generating custom error pages.
@@ -4745,6 +4747,15 @@ impl ProxyHttp for ZentinelProxy {
         if ctx.websocket_closed_by_proxy {
             return pingora_proxy::FailToProxy {
                 error_code: 101,
+                can_reuse_downstream: false,
+            };
+        }
+
+        // A builtin handler has written the whole response: the error only
+        // ended the request, so report the status the client got.
+        if let Some(written) = session.response_written().filter(|_| ctx.builtin_answered) {
+            return pingora_proxy::FailToProxy {
+                error_code: written.status.as_u16(),
                 can_reuse_downstream: false,
             };
         }
