@@ -378,8 +378,12 @@ pub struct RequestContext {
     pub(crate) host: Option<String>,
 
     // === Body tracking ===
-    /// Request body bytes received
+    /// Request body bytes received, counted from the start of the body for
+    /// each attempt at the request
     pub(crate) request_body_bytes: u64,
+    /// A new attempt has started, and `request_body_filter` has not been
+    /// called for it yet: its first call is given the body from the start.
+    pub(crate) request_body_restarts: bool,
     /// Response body bytes (set during response)
     pub(crate) response_bytes: u64,
 
@@ -478,6 +482,9 @@ pub struct RequestContext {
     /// Set when the body exceeded what the evaluator will parse, so evaluation
     /// treats it as uninspectable rather than judging a truncated prefix.
     pub(crate) agentic_body_oversize: bool,
+    /// The policy has let this request's body through. A retry sends the same
+    /// body, which is not judged (or counted against a rate limit) again.
+    pub(crate) agentic_body_passed: bool,
     /// MCP method resolved **from the body**, for metrics and audit. Recording
     /// the header value instead would describe what a client claimed rather
     /// than what the upstream will execute.
@@ -864,6 +871,7 @@ impl RequestContext {
             referer: None,
             host: None,
             request_body_bytes: 0,
+            request_body_restarts: false,
             response_bytes: 0,
             connection_reused: false,
             is_websocket_upgrade: false,
@@ -884,6 +892,7 @@ impl RequestContext {
             body_buffer: Vec::new(),
             agentic_body: Vec::new(),
             agentic_body_oversize: false,
+            agentic_body_passed: false,
             mcp_method: None,
             mcp_target: None,
             mcp_listing: None,
@@ -1218,6 +1227,34 @@ impl RequestContext {
             pool.release_half_open_slot(ticket).await;
         }
         self.attempt_failure_reported = false;
+        self.request_body_restarts = true;
+    }
+
+    /// Forget what earlier attempts counted and held of the request body.
+    ///
+    /// Pingora replays the body from its start on a retry, so what an earlier
+    /// attempt left behind would be added to it: the body would count twice
+    /// against `max-body-size`, and a part of it held for the body agents
+    /// would be sent twice. What was decided on the whole body stays decided.
+    ///
+    /// Called from `request_body_filter` rather than when the attempt starts:
+    /// until the replay arrives, the counts describe what was received.
+    pub(crate) fn restart_request_body(&mut self) {
+        if !std::mem::take(&mut self.request_body_restarts) {
+            return;
+        }
+        self.request_body_bytes = 0;
+        if !self.agentic_body_passed {
+            self.agentic_body.clear();
+            self.agentic_body_oversize = false;
+        }
+        if !self.request_body_decided {
+            self.body_bytes_inspected = 0;
+            self.body_buffer.clear();
+            self.request_body_held.clear();
+            self.request_body_chunk_index = 0;
+            self.request_body_end_sent = false;
+        }
     }
 
     /// Record the target the current attempt selected, from `pool`.

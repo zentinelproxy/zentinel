@@ -2291,6 +2291,9 @@ impl ProxyHttp for ZentinelProxy {
             return Ok(());
         }
 
+        // A retry is given the body from its start again.
+        ctx.restart_request_body();
+
         // A body consumed for API schema validation is forwarded from here, in
         // one piece at end of stream; everything below then sees it as usual.
         //
@@ -2331,8 +2334,12 @@ impl ProxyHttp for ZentinelProxy {
         // MCP / A2A policy. Runs before agent inspection because it decides
         // whether the request may be made at all, from data already in hand;
         // agents decide whether its contents are safe.
-        self.evaluate_agentic_policy(session, body.as_ref(), end_of_stream, ctx)
-            .await?;
+        // A retry's body has been judged already.
+        if !ctx.agentic_body_passed || ctx.websocket_upgraded {
+            self.evaluate_agentic_policy(session, body.as_ref(), end_of_stream, ctx)
+                .await?;
+            ctx.agentic_body_passed |= end_of_stream;
+        }
 
         // Handle WebSocket frame inspection (client -> server). A body sent
         // with the upgrade request is not the connection's data, and is
@@ -2566,14 +2573,17 @@ impl ProxyHttp for ZentinelProxy {
                             .await?;
                     }
                 }
+                // The agents have decided on the whole body, or it is over
+                // the limit and their failure modes let it through: what
+                // follows of it goes on as it comes, and so does all of it on
+                // a retry. (The other modes send agents the body in pieces,
+                // which they may have changed, so they see a retry's again.)
+                BodyStreamingMode::Buffer | BodyStreamingMode::InspectFirst
+                    if ctx.request_body_decided => {}
                 // `InspectFirst` was decided in `request_filter`, which
                 // turns body inspection off here; should it not have run,
                 // it is buffer mode.
                 BodyStreamingMode::Buffer | BodyStreamingMode::InspectFirst => {
-                    // Until the agents have decided, nothing is passed on:
-                    // a refused body must not have reached the upstream.
-                    let undecided = !ctx.request_body_decided;
-
                     // Buffer mode: collect chunks until ready to send
                     if let Some(ref chunk) = body {
                         if ctx.body_bytes_inspected < max_inspection_bytes {
@@ -2596,19 +2606,19 @@ impl ProxyHttp for ZentinelProxy {
                         }
                     }
 
-                    if undecided {
-                        // Held as an empty chunk, not `None`: Pingora takes
-                        // `None` for the end of the upstream body.
-                        if let Some(chunk) = body.replace(Bytes::new()) {
-                            ctx.request_body_held.extend_from_slice(&chunk);
-                        }
+                    // Until the agents have decided, nothing is passed on:
+                    // a refused body must not have reached the upstream.
+                    // Held as an empty chunk, not `None`: Pingora takes
+                    // `None` for the end of the upstream body.
+                    if let Some(chunk) = body.replace(Bytes::new()) {
+                        ctx.request_body_held.extend_from_slice(&chunk);
                     }
 
                     // Send when complete, or once the body is known to be
                     // longer than the limit. A body of exactly the limit is
                     // not over it until more follows, so it is held until
                     // the next call brings that or the end.
-                    let over_limit = undecided && ctx.request_body_bytes > max_inspection_bytes;
+                    let over_limit = ctx.request_body_bytes > max_inspection_bytes;
                     let should_send = end_of_stream || over_limit;
                     if over_limit {
                         // Only the start of the body is buffered, and an
@@ -2631,7 +2641,7 @@ impl ProxyHttp for ZentinelProxy {
                             ctx.request_body_replacement = Some(replaced);
                         }
                     }
-                    if undecided && should_send {
+                    if should_send {
                         // Allowed (a refusal returned above): pass on what
                         // was held, and from now on the rest as it comes.
                         ctx.request_body_decided = true;

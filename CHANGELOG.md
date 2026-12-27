@@ -137,6 +137,25 @@ for details.
   ERROR lines reporting an InternalError with status 500, for example on every
   404 from a `not-found` route, and counted a `proxy_error_500` in the blocked
   requests metric.
+- **A request that is sent to an upstream again is judged as it was the first
+  time.** A retry replays the request body from its start, and it was added to
+  what the first attempt had counted and held (#1044):
+  - A body longer than half of `max-body-size` was answered with 413 on the
+    retry. The body now counts once for each attempt.
+  - In `request-body-mode "buffer"`, the default, the body agents were sent the
+    body again, and only the start of it, marked as the whole body, when it was
+    longer than half of `max-inspection-bytes`. They are not asked again about
+    a body they have decided on.
+  - When the first attempt failed while a part of the body was held for the
+    agents (`"buffer"` and `"hybrid"`), the agents and the upstream got that
+    part twice.
+  - An MCP or A2A call that the policy of its route had allowed was refused
+    with 403. It is now judged once, and counts once against a rate limit by
+    tool or method.
+
+  In the modes `"stream"` and `"hybrid"` the agents are sent the body again on a
+  retry, now as a body that starts again (`chunk_index` 0), so that what they
+  replace in it stays replaced.
 
 ## [26.12_24] - 2026-12-25
 
