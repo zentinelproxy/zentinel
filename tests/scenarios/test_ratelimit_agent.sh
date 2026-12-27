@@ -32,9 +32,9 @@ echo ""
 # Test 1: Basic rate limit headers
 info "Test 1: Rate limit headers present"
 headers=$(curl -sI "${BASE_URL}/limited/test" 2>/dev/null)
-if echo "$headers" | grep -qi "X-RateLimit"; then
+if grep -qi "X-RateLimit" <<< "$headers"; then
     pass "Rate limit headers present in response"
-    echo "$headers" | grep -i "X-RateLimit" | head -3
+    grep -i -m 3 "X-RateLimit" <<< "$headers"
 else
     info "Rate limit headers not detected"
 fi
@@ -44,7 +44,7 @@ info "Test 2: Rate limit agent metrics endpoint"
 metrics=$(curl -sf "http://${PROXY_HOST}:${RATELIMIT_METRICS_PORT}/metrics" 2>/dev/null || echo "")
 if [[ -n "$metrics" ]]; then
     pass "Rate limit agent metrics accessible"
-    if echo "$metrics" | grep -q "ratelimit\|requests"; then
+    if grep -q "ratelimit\|requests" <<< "$metrics"; then
         info "Found rate limiting metrics"
     fi
 else
@@ -106,10 +106,10 @@ for i in {1..100}; do
 done
 
 headers=$(curl -sI "${BASE_URL}/limited/retry-after-test" 2>/dev/null)
-status=$(echo "$headers" | head -1 | grep -o '[0-9]\{3\}')
+status=$(head -1 <<< "$headers" | grep -o '[0-9]\{3\}')
 
 if [[ "$status" == "429" ]]; then
-    if echo "$headers" | grep -qi "Retry-After"; then
+    if grep -qi "Retry-After" <<< "$headers"; then
         pass "Retry-After header present on 429"
     else
         info "429 returned but no Retry-After header"

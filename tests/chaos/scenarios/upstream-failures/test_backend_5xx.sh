@@ -105,7 +105,7 @@ test_error_metrics_exist() {
     responses=$(get_metrics_matching "zentinel_upstream_responses_total")
     if [[ -n "$responses" ]]; then
         log_pass "Response metrics exist"
-        echo "$responses" | head -3 | while read -r line; do
+        head -3 <<< "$responses" | while read -r line; do
             log_info "  $line"
         done
     else
