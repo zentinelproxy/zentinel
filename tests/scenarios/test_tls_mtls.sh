@@ -188,7 +188,7 @@ test_mtls_fails_without_cert() {
         "$MTLS_URL/health" 2>&1 || true)
 
     # Connection should be rejected (SSL error or 4xx)
-    if echo "$response" | grep -qiE "ssl|certificate|alert|handshake|4[0-9][0-9]"; then
+    if grep -qiE "ssl|certificate|alert|handshake|4[0-9][0-9]" <<< "$response"; then
         log_pass "mTLS correctly rejected request without client certificate"
     elif curl -s -o /dev/null -w "%{http_code}" \
         --cacert "$CA_CERT" \
@@ -217,7 +217,7 @@ test_mtls_fails_with_untrusted_cert() {
         "$MTLS_URL/health" 2>&1 || true)
 
     # Connection should be rejected (SSL error)
-    if echo "$response" | grep -qiE "ssl|certificate|alert|handshake|unknown ca|verify"; then
+    if grep -qiE "ssl|certificate|alert|handshake|unknown ca|verify" <<< "$response"; then
         log_pass "mTLS correctly rejected untrusted client certificate"
     else
         # Check HTTP status
@@ -253,7 +253,7 @@ test_client_dn_extraction() {
         -H "Accept: application/json" \
         "$MTLS_URL/debug/client-info" 2>&1 || true)
 
-    if echo "$response" | grep -qi "test-client\|CN="; then
+    if grep -qi "test-client\|CN=" <<< "$response"; then
         log_pass "Client certificate DN is accessible"
     else
         log_skip "Client DN endpoint not available or not configured"
@@ -277,7 +277,7 @@ run_offline_tests() {
     local key_usage
     key_usage=$(openssl x509 -in "$CLIENT_CERT" -noout -text 2>/dev/null | grep -A1 "Extended Key Usage" || true)
 
-    if echo "$key_usage" | grep -qi "client"; then
+    if grep -qi "client" <<< "$key_usage"; then
         log_pass "Client certificate has clientAuth key usage"
     else
         log_skip "Client certificate key usage not verified (may still work)"

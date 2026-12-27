@@ -260,7 +260,7 @@ start_services() {
 
     # Start agents if their services exist
     for service in "$ECHO_SERVICE" "$RATELIMIT_SERVICE"; do
-        if systemctl list-unit-files | grep -q "$service"; then
+        if grep -q "$service" <<< "$(systemctl list-unit-files)"; then
             systemctl start "$service" || log_warn "Failed to start $service"
         fi
     done
@@ -300,12 +300,12 @@ show_status() {
 
     # Check main proxy
     echo "Proxy Service ($PROXY_SERVICE):"
-    systemctl status "$PROXY_SERVICE" --no-pager | head -n 10
+    systemctl status "$PROXY_SERVICE" --no-pager | head -n 10 || true
     echo
 
     # Check agents
     for service in "$ECHO_SERVICE" "$RATELIMIT_SERVICE" "$DENYLIST_SERVICE"; do
-        if systemctl list-unit-files | grep -q "$service"; then
+        if grep -q "$service" <<< "$(systemctl list-unit-files)"; then
             echo "Agent Service ($service):"
             systemctl status "$service" --no-pager | head -n 10 || true
             echo
