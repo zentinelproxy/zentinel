@@ -18,6 +18,7 @@ for details.
 
 | CalVer | Crate Version | Date | Highlights |
 |--------|---------------|------|------------|
+| [26.12_25](#261225---2026-12-27) | 0.6.92 | 2026-12-27 | **A request that is sent to an upstream again is judged as it was the first time**: a retry no longer counts and inspects the body twice, which could refuse a request with 413 or 403, or send a held part of its body twice (**update if you use body limits, body agents, or MCP or A2A routes**; it can happen without a `retry-policy` too, for example with a fallback upstream); builtin routes no longer log their answers as errors |
 | [26.12_24](#261224---2026-12-25) | 0.6.91 | 2026-12-25 | **Body agents in `request-body-mode "stream"` are told when a chunked request body ends**, so agents that decide on the last chunk, such as the WAF and AI Gateway agents, now decide on chunked bodies too (**update if you use that mode**); a chunked body with nothing left to forward is ended once, not twice |
 | [26.12_23](#261223---2026-12-23) | 0.6.90 | 2026-12-23 | **The bundle pins ZentinelSec 0.12.0**, built on zentinel-modsec 0.20.0: XML request bodies are no longer in `ARGS` unless the rules say `SecParseXmlIntoArgs On`, as in ModSecurity v3; stock CRS still blocks attacks in XML bodies (**read the changelog entry if you have rules of your own**) |
 | [26.12_22](#261222---2026-12-21) | 0.6.89 | 2026-12-21 | **The bundle pins Auth 0.3.4**, which refuses SAML responses crafted to be slow to parse, before parsing them; update if you use SAML login |
@@ -130,6 +131,10 @@ for details.
 ---
 
 ## [Unreleased]
+
+## [26.12_25] - 2026-12-27
+
+**Crate version:** 0.6.92
 
 ### Fixed
 - **A request answered by a builtin handler is no longer logged as an error.**
