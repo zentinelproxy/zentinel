@@ -273,7 +273,7 @@ assert_contains() {
 
     local body=$(get_body "$response")
 
-    if echo "$body" | grep -q "$expected"; then
+    if grep -q "$expected" <<< "$body"; then
         log_success "$test_name"
         return 0
     else
@@ -291,7 +291,7 @@ assert_header() {
 
     local headers=$(curl -sI "http://${PROXY_HOST}:${PROXY_PORT}${path}" 2>/dev/null)
 
-    if echo "$headers" | grep -qi "^${header_name}:"; then
+    if grep -qi "^${header_name}:" <<< "$headers"; then
         log_success "$test_name"
         return 0
     else
@@ -347,7 +347,7 @@ test_health_endpoints() {
 
     log_test "Proxy metrics endpoint"
     response=$(curl -sf "http://${PROXY_HOST}:${METRICS_PORT}/metrics" 2>/dev/null)
-    if echo "$response" | grep -q "zentinel_"; then
+    if grep -q "zentinel_" <<< "$response"; then
         log_success "Proxy metrics endpoint returns zentinel metrics"
     else
         log_failure "Proxy metrics endpoint missing zentinel metrics"
@@ -384,7 +384,7 @@ test_echo_agent() {
     local headers
     headers=$(curl -s -D - -o /dev/null "http://${PROXY_HOST}:${PROXY_PORT}/echo/test" 2>/dev/null)
 
-    if echo "$headers" | grep -qi "X-Echo-Response-Status"; then
+    if grep -qi "X-Echo-Response-Status" <<< "$headers"; then
         log_success "Echo agent added X-Echo-Response-Status"
     else
         log_failure "X-Echo-Response-Status missing; the agent did not process the response"
@@ -413,7 +413,7 @@ test_echo_agent() {
     # Deliberately the agent's own header, not a bare match on "Correlation":
     # the proxy sets X-Correlation-Id regardless, so matching that proves
     # nothing about the agent.
-    if echo "$headers" | grep -qi "X-Echo-Response-Correlation-Id"; then
+    if grep -qi "X-Echo-Response-Correlation-Id" <<< "$headers"; then
         log_success "Echo agent added X-Echo-Response-Correlation-Id"
     else
         log_failure "X-Echo-Response-Correlation-Id missing"
@@ -426,7 +426,7 @@ test_echo_agent() {
     local body
     body=$(curl -s "http://${PROXY_HOST}:${PROXY_PORT}/echo/test" 2>/dev/null)
 
-    if echo "$body" | grep -qi "X-Echo-Agent"; then
+    if grep -qi "X-Echo-Agent" <<< "$body"; then
         log_success "Echo agent request headers arrived upstream"
     else
         log_failure "X-Echo-Agent not seen by the upstream; request-side agent processing did not happen"
@@ -456,7 +456,7 @@ test_mcp_policy() {
     local raw
     raw=$(curl -s -X POST "http://${PROXY_HOST}:${PROXY_PORT}/mcp-raw" \
         "${mcp_headers[@]}" -d "$list_body" 2>/dev/null)
-    if echo "$raw" | grep -q "execute_sql"; then
+    if grep -q "execute_sql" <<< "$raw"; then
         log_success "Upstream offers execute_sql without a policy in front"
     else
         log_failure "Fixture did not return the expected tool list: $raw"
@@ -466,9 +466,9 @@ test_mcp_policy() {
     local filtered
     filtered=$(curl -s -X POST "http://${PROXY_HOST}:${PROXY_PORT}/mcp" \
         "${mcp_headers[@]}" -d "$list_body" 2>/dev/null)
-    if echo "$filtered" | grep -q "execute_sql"; then
+    if grep -q "execute_sql" <<< "$filtered"; then
         log_failure "execute_sql was advertised on a route that forbids it"
-    elif echo "$filtered" | grep -q "search_docs"; then
+    elif grep -q "search_docs" <<< "$filtered"; then
         log_success "execute_sql hidden, permitted tools still listed"
     else
         log_failure "Listing lost its permitted tools too: $filtered"
@@ -478,7 +478,7 @@ test_mcp_policy() {
     local sse
     sse=$(curl -s -X POST "http://${PROXY_HOST}:${PROXY_PORT}/mcp/sse" \
         "${mcp_headers[@]}" -d "$list_body" 2>/dev/null)
-    if echo "$sse" | grep -q "event: message" && ! echo "$sse" | grep -q "execute_sql"; then
+    if grep -q "event: message" <<< "$sse" && ! grep -q "execute_sql" <<< "$sse"; then
         log_success "SSE listing filtered with its framing intact"
     else
         log_failure "SSE listing not filtered as expected: $sse"
@@ -508,7 +508,7 @@ test_mcp_policy() {
     log_test "Hidden entries are counted"
     local metrics
     metrics=$(curl -sf "http://${PROXY_HOST}:${METRICS_PORT}/metrics" 2>/dev/null)
-    if echo "$metrics" | grep -q "zentinel_mcp_listing_entries_hidden_total"; then
+    if grep -q "zentinel_mcp_listing_entries_hidden_total" <<< "$metrics"; then
         log_success "zentinel_mcp_listing_entries_hidden_total is reported"
     else
         log_failure "Listing filter metric missing from /metrics"
@@ -530,7 +530,7 @@ test_ratelimit_agent() {
     log_test "Rate limit headers present"
     local headers=$(curl -sI "http://${PROXY_HOST}:${PROXY_PORT}/limited/test" 2>/dev/null)
 
-    if echo "$headers" | grep -qi "X-RateLimit"; then
+    if grep -qi "X-RateLimit" <<< "$headers"; then
         log_success "Rate limit headers present"
     else
         log_skip "Rate limit headers not detected"
@@ -632,10 +632,10 @@ test_multi_agent() {
     local headers=$(curl -sI "http://${PROXY_HOST}:${PROXY_PORT}/multi/test" 2>/dev/null)
 
     local agents_detected=0
-    if echo "$headers" | grep -qi "X-.*Agent"; then
+    if grep -qi "X-.*Agent" <<< "$headers"; then
         agents_detected=$((agents_detected + 1))
     fi
-    if echo "$headers" | grep -qi "X-RateLimit"; then
+    if grep -qi "X-RateLimit" <<< "$headers"; then
         agents_detected=$((agents_detected + 1))
     fi
 
