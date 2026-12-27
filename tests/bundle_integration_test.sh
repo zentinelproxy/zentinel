@@ -101,25 +101,25 @@ test_bundle_status() {
 
     local output=$("$ZENTINEL_BIN" bundle status 2>&1)
 
-    if echo "$output" | grep -q "Zentinel Bundle Status"; then
+    if grep -q "Zentinel Bundle Status" <<< "$output"; then
         log_success "bundle status shows header"
     else
         log_failure "bundle status missing header"
     fi
 
-    if echo "$output" | grep -q "Bundle version:"; then
+    if grep -q "Bundle version:" <<< "$output"; then
         log_success "bundle status shows version"
     else
         log_failure "bundle status missing version"
     fi
 
-    if echo "$output" | grep -q "waf"; then
+    if grep -q "waf" <<< "$output"; then
         log_success "bundle status lists waf agent"
     else
         log_failure "bundle status missing waf agent"
     fi
 
-    if echo "$output" | grep -q "Total:"; then
+    if grep -q "Total:" <<< "$output"; then
         log_success "bundle status shows summary"
     else
         log_failure "bundle status missing summary"
@@ -139,13 +139,13 @@ test_bundle_list() {
 
     local output=$("$ZENTINEL_BIN" bundle list 2>&1)
 
-    if echo "$output" | grep -q "waf"; then
+    if grep -q "waf" <<< "$output"; then
         log_success "bundle list shows waf"
     else
         log_failure "bundle list missing waf"
     fi
 
-    if echo "$output" | grep -q "ratelimit"; then
+    if grep -q "ratelimit" <<< "$output"; then
         log_success "bundle list shows ratelimit"
     else
         log_failure "bundle list missing ratelimit"
@@ -157,25 +157,25 @@ test_bundle_list_verbose() {
 
     local output=$("$ZENTINEL_BIN" bundle list --verbose 2>&1)
 
-    if echo "$output" | grep -q "Repository:"; then
+    if grep -q "Repository:" <<< "$output"; then
         log_success "bundle list --verbose shows repository"
     else
         log_failure "bundle list --verbose missing repository"
     fi
 
-    if echo "$output" | grep -q "Binary:"; then
+    if grep -q "Binary:" <<< "$output"; then
         log_success "bundle list --verbose shows binary name"
     else
         log_failure "bundle list --verbose missing binary name"
     fi
 
-    if echo "$output" | grep -q "URL:"; then
+    if grep -q "URL:" <<< "$output"; then
         log_success "bundle list --verbose shows download URL"
     else
         log_failure "bundle list --verbose missing download URL"
     fi
 
-    if echo "$output" | grep -q "github.com/zentinelproxy"; then
+    if grep -q "github.com/zentinelproxy" <<< "$output"; then
         log_success "bundle list --verbose has correct GitHub URLs"
     else
         log_failure "bundle list --verbose has incorrect URLs"
@@ -187,7 +187,7 @@ test_bundle_install_dry_run() {
 
     local output=$("$ZENTINEL_BIN" bundle install --dry-run 2>&1 || true)
 
-    if echo "$output" | grep -qi "dry.run\|would\|preview"; then
+    if grep -qi "dry.run\|would\|preview" <<< "$output"; then
         log_success "bundle install --dry-run works"
     else
         log_info "bundle install --dry-run output: $output"
@@ -367,7 +367,7 @@ test_basic_proxy() {
 
     local response=$(curl -s "http://127.0.0.1:$PROXY_PORT/test")
 
-    if echo "$response" | grep -q '"path": "/test"'; then
+    if grep -q '"path": "/test"' <<< "$response"; then
         log_success "Basic proxy request works"
     else
         log_failure "Basic proxy request failed"
@@ -381,7 +381,7 @@ test_echo_agent_headers() {
     local headers=$(curl -sI "http://127.0.0.1:$PROXY_PORT/echo/test" 2>/dev/null)
 
     # Check for proxy-added headers (Zentinel adds X-Correlation-Id)
-    if echo "$headers" | grep -qi "X-Correlation-Id"; then
+    if grep -qi "X-Correlation-Id" <<< "$headers"; then
         log_success "Proxy/agent added correlation headers to response"
     else
         log_info "Response headers:"
