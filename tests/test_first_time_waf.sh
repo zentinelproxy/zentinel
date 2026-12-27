@@ -340,7 +340,7 @@ test_waf_blocks_with_body() {
     response=$(curl -s --max-time 5 -g \
         "${CLEAN_HEADERS[@]}" "http://127.0.0.1:$PROXY_PORT/?id=1'OR'1'='1" || true)
 
-    if echo "$response" | grep -qi "Forbidden"; then
+    if grep -qi "Forbidden" <<< "$response"; then
         log_success "WAF block response includes 'Forbidden' body"
     else
         log_failure "WAF block response missing expected body"

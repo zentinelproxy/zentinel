@@ -282,7 +282,7 @@ build_wasm_module() {
         return 1
     fi
 
-    if ! rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
+    if ! grep -q wasm32-unknown-unknown <<< "$(rustup target list --installed 2>/dev/null)"; then
         log_info "  wasm module: installing wasm32-unknown-unknown target..."
         rustup target add wasm32-unknown-unknown
     fi
@@ -956,7 +956,7 @@ scan_logs() {
 
         if [[ "$matches" -gt 0 ]]; then
             log_failure "  $name: $matches error(s) in log"
-            grep -E "$error_pattern" "$log_file" | head -5
+            grep -m 5 -E "$error_pattern" "$log_file"
             set_state "$name" log "DIRTY"
             LOGS_DIRTY=$((LOGS_DIRTY + 1))
             any_dirty=true
@@ -971,7 +971,7 @@ scan_logs() {
         matches=$(grep -cE "$error_pattern" "$LOGS/proxy.log" 2>/dev/null) || true
         if [[ "$matches" -gt 0 ]]; then
             log_failure "  proxy: $matches error(s) in log"
-            grep -E "$error_pattern" "$LOGS/proxy.log" | head -5
+            grep -m 5 -E "$error_pattern" "$LOGS/proxy.log"
             any_dirty=true
         else
             log_success "  proxy: clean"
