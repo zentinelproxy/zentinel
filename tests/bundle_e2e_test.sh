@@ -898,7 +898,7 @@ main() {
         error_count=$(grep -cE "(ERROR|PANIC|FATAL|panicked)" "$proxy_log" 2>/dev/null) || error_count=0
         if [[ $error_count -gt 0 ]]; then
             log_warn "Found $error_count error entries in proxy log"
-            grep -E "(ERROR|PANIC|FATAL|panicked)" "$proxy_log" | head -5
+            grep -m 5 -E "(ERROR|PANIC|FATAL|panicked)" "$proxy_log"
         else
             log_success "No errors in proxy log"
         fi

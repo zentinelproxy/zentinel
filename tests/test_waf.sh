@@ -635,14 +635,14 @@ test_waf_metrics() {
         echo "  ✓ Metrics endpoint accessible"
 
         # Check for specific metrics
-        if echo "$metrics" | grep -q "waf_requests_total"; then
+        if grep -q "waf_requests_total" <<< "$metrics"; then
             echo "  ✓ Request metrics present"
         else
             echo "  ✗ Request metrics missing"
             return 1
         fi
 
-        if echo "$metrics" | grep -q "waf_requests_blocked_total"; then
+        if grep -q "waf_requests_blocked_total" <<< "$metrics"; then
             echo "  ✓ Block metrics present"
         else
             echo "  ✗ Block metrics missing"
