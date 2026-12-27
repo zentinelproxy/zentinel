@@ -301,25 +301,25 @@ test_echo_agent() {
         "http://127.0.0.1:$PROXY_PORT/echo/test")
 
     # Check for echo headers
-    if echo "$response" | grep -q "X-Test-Agent: echo-agent"; then
+    if grep -q "X-Test-Agent: echo-agent" <<< "$response"; then
         log_success "Echo agent added agent header"
     else
         log_failure "Echo agent did not add agent header"
     fi
 
-    if echo "$response" | grep -q "X-Test-Correlation-Id:"; then
+    if grep -q "X-Test-Correlation-Id:" <<< "$response"; then
         log_success "Echo agent added correlation ID"
     else
         log_failure "Echo agent did not add correlation ID"
     fi
 
-    if echo "$response" | grep -q "X-Test-Method: GET"; then
+    if grep -q "X-Test-Method: GET" <<< "$response"; then
         log_success "Echo agent echoed method"
     else
         log_failure "Echo agent did not echo method"
     fi
 
-    if echo "$response" | grep -q "X-Test-Path: /echo/test"; then
+    if grep -q "X-Test-Path: /echo/test" <<< "$response"; then
         log_success "Echo agent echoed path"
     else
         log_failure "Echo agent did not echo path"
@@ -359,7 +359,7 @@ test_ratelimit_agent() {
     # Test rate limit headers
     local response=$(curl -s -i "http://127.0.0.1:$PROXY_PORT/ratelimit/test")
 
-    if echo "$response" | grep -q "X-RateLimit-"; then
+    if grep -q "X-RateLimit-" <<< "$response"; then
         log_success "Rate limit agent added rate limit headers"
     else
         log_failure "Rate limit agent did not add rate limit headers"
@@ -426,13 +426,13 @@ test_metrics() {
 
     local metrics=$(curl -s "http://127.0.0.1:$METRICS_PORT/metrics")
 
-    if echo "$metrics" | grep -q "zentinel_agent_calls_total"; then
+    if grep -q "zentinel_agent_calls_total" <<< "$metrics"; then
         log_success "Agent metrics exposed"
     else
         log_failure "Agent metrics not exposed"
     fi
 
-    if echo "$metrics" | grep -q "zentinel_agent_latency_seconds"; then
+    if grep -q "zentinel_agent_latency_seconds" <<< "$metrics"; then
         log_success "Agent latency metrics exposed"
     else
         log_failure "Agent latency metrics not exposed"
