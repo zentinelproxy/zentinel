@@ -154,7 +154,7 @@ test_tls_fails_without_ca() {
     log_info "Testing TLS connection fails without CA cert (strict)..."
 
     # This should fail because we're using a self-signed cert
-    if curl -s --connect-timeout 5 "$PROXY_URL/health" 2>&1 | grep -qi "certificate"; then
+    if grep -qi "certificate" <<< "$(curl -s --connect-timeout 5 "$PROXY_URL/health" 2>&1)"; then
         log_pass "TLS correctly requires certificate verification"
     else
         log_skip "Cannot verify strict TLS (may have system CA installed)"
@@ -181,7 +181,7 @@ test_sni_certificate_selection() {
         return
     fi
 
-    if echo "$cert_info" | grep -qi "$expected_cn"; then
+    if grep -qi "$expected_cn" <<< "$cert_info"; then
         log_pass "SNI '$hostname' returned correct certificate (CN=$expected_cn)"
     else
         log_fail "SNI '$hostname' returned wrong certificate. Expected CN containing '$expected_cn', got: $cert_info"
@@ -207,7 +207,7 @@ test_wildcard_certificate() {
         return
     fi
 
-    if echo "$cert_info" | grep -qi "$expected_pattern"; then
+    if grep -qi "$expected_pattern" <<< "$cert_info"; then
         log_pass "Wildcard certificate matched for '$subdomain'"
     else
         log_fail "Wildcard certificate not matched for '$subdomain'. Got: $cert_info"
@@ -224,7 +224,7 @@ test_certificate_chain() {
         -CAfile "$CA_CERT" \
         2>&1 | grep -i "verify" | head -1 || true)
 
-    if echo "$verify_result" | grep -qi "ok"; then
+    if grep -qi "ok" <<< "$verify_result"; then
         log_pass "Certificate chain verified successfully"
     else
         log_fail "Certificate chain verification failed: $verify_result"
@@ -245,7 +245,7 @@ test_tls_version() {
         -CAfile "$CA_CERT" \
         2>/dev/null | grep -i "protocol" | head -1 || true)
 
-    if echo "$protocol" | grep -qi "TLSv1.[23]"; then
+    if grep -qi "TLSv1.[23]" <<< "$protocol"; then
         log_pass "TLS version is acceptable: $protocol"
     else
         log_fail "TLS version check failed: $protocol"
@@ -263,7 +263,7 @@ test_alpn_negotiation() {
         -CAfile "$CA_CERT" \
         2>/dev/null | grep -i "ALPN" || true)
 
-    if echo "$alpn_result" | grep -qi "h2\|http"; then
+    if grep -qi "h2\|http" <<< "$alpn_result"; then
         log_pass "ALPN negotiation successful: $alpn_result"
     else
         log_skip "ALPN negotiation not available or no protocol selected"

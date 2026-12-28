@@ -40,7 +40,7 @@ fi
 # Test 2: Echo agent adds headers
 info "Test 2: Echo agent adds headers"
 headers=$(curl -sI "${BASE_URL}/echo/test" 2>/dev/null)
-if echo "$headers" | grep -qi "X-.*Agent\|X-.*Echo"; then
+if grep -qi "X-.*Agent\|X-.*Echo" <<< "$headers"; then
     pass "Echo agent added custom headers"
 else
     info "No echo agent headers detected (agent may not be active)"
@@ -49,7 +49,7 @@ fi
 # Test 3: Correlation ID header
 info "Test 3: Correlation ID tracking"
 headers=$(curl -sI "${BASE_URL}/echo/test" 2>/dev/null)
-if echo "$headers" | grep -qi "Correlation\|Request-Id\|Trace-Id"; then
+if grep -qi "Correlation\|Request-Id\|Trace-Id" <<< "$headers"; then
     pass "Correlation/Request ID header present"
 else
     info "No correlation ID header (may not be configured)"
@@ -69,7 +69,7 @@ done
 # Test 5: Custom header passthrough
 info "Test 5: Custom header passthrough"
 response=$(curl -s "${BASE_URL}/echo/headers" -H "X-Custom-Test: zentinel-test-value")
-if echo "$response" | grep -q "zentinel-test-value"; then
+if grep -q "zentinel-test-value" <<< "$response"; then
     pass "Custom headers passed through to backend"
 else
     info "Custom header not visible in response (backend may not echo)"

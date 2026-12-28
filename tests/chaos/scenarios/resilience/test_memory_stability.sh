@@ -50,7 +50,7 @@ get_proxy_memory_mb() {
 
     # Simplified: just get the number, docker usually reports in MiB
     # Truncate to integer for bash arithmetic compatibility
-    echo "$bytes" | head -1 | awk '{printf "%d", $1}'
+    head -1 <<< "$bytes" | awk '{printf "%d", $1}'
 }
 
 format_bytes() {

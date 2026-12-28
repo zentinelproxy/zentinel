@@ -213,7 +213,7 @@ test_health_check_metrics() {
     transitions=$(get_metrics_matching "zentinel_upstream_health_state_transitions")
     if [[ -n "$transitions" ]]; then
         log_info "Health state transitions:"
-        echo "$transitions" | head -5 | while read -r line; do
+        head -5 <<< "$transitions" | while read -r line; do
             log_info "  $line"
         done
     fi

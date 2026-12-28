@@ -379,7 +379,7 @@ test_lua_adds_header() {
     local body
     body=$(curl -s --max-time 5 "http://127.0.0.1:$PROXY_PORT/" || true)
 
-    if echo "$body" | grep -qi "x-processed-by: lua-agent"; then
+    if grep -qi "x-processed-by: lua-agent" <<< "$body"; then
         log_success "Lua agent injected X-Processed-By request header"
     else
         log_failure "Lua agent did not inject X-Processed-By header (body: $body)"

@@ -390,7 +390,12 @@ there is no chain.
 
 ### RequestBodyChunk
 
-Sent for each chunk of the request body.
+Sent for each chunk of the request body. `chunk_index` counts from 0, and
+`is_last` is set on the final chunk, which is sent once. In `request-body-mode
+"stream"` the final chunk is empty when the body ends without data of its own:
+a chunked body ends with a chunk that has none, and HTTP/2 can end a stream
+with an empty DATA frame. An agent that was sent no chunk of a request body is
+not sent an empty one.
 
 ```rust
 pub struct RequestBodyChunkMessage {

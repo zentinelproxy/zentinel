@@ -506,7 +506,13 @@ agents {
 ```
 
 Each chunk is sent as a `RequestBodyChunk` event and forwarded upstream once
-the agent has answered it. Two settings bound how long that can take:
+the agent has answered it. `chunk_index` counts from 0, and `is_last` is set on
+the final chunk, once. A body sent with a `Content-Length` ends with its last
+data chunk. A chunked body ends with a chunk of its own that has no data, and
+the agent is sent that as an empty chunk with `is_last` set, whatever its
+earlier answers said (`needs_more` or not). A request with no body, or one the
+agent was sent no chunk of, gets no body event. Two settings bound how long
+that can take:
 `chunk-timeout-ms` limits each chunk call (it can only shorten `timeout-ms`),
 and `body-agent-time-ms` limits the agents' total time on one body, so a slow
 agent cannot hold a large upload open one chunk at a time. Past either, the

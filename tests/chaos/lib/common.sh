@@ -203,7 +203,7 @@ get_metrics_matching() {
 # Usage: metric_exists <metric_name>
 metric_exists() {
     local metric="$1"
-    curl -s "$METRICS_URL" 2>/dev/null | grep -q "^${metric}" && echo "true" || echo "false"
+    grep -q "^${metric}" <<< "$(curl -s "$METRICS_URL" 2>/dev/null)" && echo "true" || echo "false"
 }
 
 # ============================================================================
