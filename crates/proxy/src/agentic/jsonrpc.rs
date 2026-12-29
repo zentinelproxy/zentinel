@@ -45,11 +45,11 @@ pub struct Envelope {
     /// JSON-RPC allows a string, a number, or null. It is kept as a string
     /// because the proxy only ever correlates or logs it — never arithmetic.
     pub id: Option<String>,
-    /// `params.name`, then `params.uri` as a fallback.
+    /// What the message is invoked on, read from the member the method defines
+    /// (see [`target_member`]): the tool name for `tools/call`, the prompt name
+    /// for `prompts/get`, the resource URI for `resources/read`.
     ///
-    /// MCP mirrors exactly this precedence into its `Mcp-Name` header: the
-    /// tool name for `tools/call`, the resource URI for `resources/read`, the
-    /// prompt name for `prompts/get`.
+    /// For a method that defines none, `params.name`, then `params.uri`.
     pub target: Option<String>,
     /// Whether the message carried an `id`.
     ///
@@ -69,6 +69,20 @@ pub struct Envelope {
     /// (objects, arrays, floats) is omitted, because the specification does not
     /// permit those to be mirrored and a rendering of them would be a guess.
     pub arguments: Vec<(String, String)>,
+}
+
+/// The member of `params` that names what an MCP method acts on, for the
+/// methods that must name something.
+///
+/// The server reads this member and ignores any other, so policy has to be
+/// resolved from the same one: a `resources/read` with a permitted `name` next
+/// to its `uri` reads the `uri`.
+pub fn target_member(method: &str) -> Option<&'static str> {
+    match method {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => Some("uri"),
+        _ => None,
+    }
 }
 
 /// Why an envelope could not be read.
@@ -135,10 +149,11 @@ pub fn parse(body: &[u8]) -> Result<Envelope, ParseError> {
         .get("params")
         .and_then(|params| params.as_object())
         .and_then(|params| {
-            params
-                .get("name")
-                .or_else(|| params.get("uri"))
-                .and_then(|v| v.as_str())
+            match method.as_deref().and_then(target_member) {
+                Some(member) => params.get(member),
+                None => params.get("name").or_else(|| params.get("uri")),
+            }
+            .and_then(|v| v.as_str())
         })
         .map(str::to_string);
 
@@ -201,9 +216,9 @@ mod tests {
     }
 
     /// `resources/read` carries a URI where `tools/call` carries a name, and
-    /// MCP mirrors whichever is present into the same header.
+    /// MCP mirrors each into the same header.
     #[test]
-    fn falls_back_to_params_uri() {
+    fn reads_the_uri_of_a_resource() {
         let body = br#"{
             "jsonrpc": "2.0",
             "id": 2,
@@ -214,8 +229,50 @@ mod tests {
         assert_eq!(envelope.target.as_deref(), Some("file:///etc/passwd"));
     }
 
+    /// The server reads one member, chosen by the method. The other one, or a
+    /// value that is not a string, must not stand in for it.
     #[test]
-    fn prefers_name_over_uri_when_both_are_present() {
+    fn the_method_decides_which_member_is_the_target() {
+        let target = |method: &str, params: &str| {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            parse(body.as_bytes()).expect("should parse").target
+        };
+        for method in [
+            "resources/read",
+            "resources/subscribe",
+            "resources/unsubscribe",
+        ] {
+            for params in [
+                r#"{"name":"n","uri":"u"}"#,
+                r#"{"name":null,"uri":"u"}"#,
+                r#"{"name":7,"uri":"u"}"#,
+            ] {
+                assert_eq!(
+                    target(method, params).as_deref(),
+                    Some("u"),
+                    "{method} {params}"
+                );
+            }
+            for params in [
+                r#"{"name":"n"}"#,
+                r#"{"name":"n","uri":null}"#,
+                r#"{"uri":7}"#,
+            ] {
+                assert_eq!(target(method, params), None, "{method} {params}");
+            }
+        }
+        for method in ["tools/call", "prompts/get"] {
+            assert_eq!(
+                target(method, r#"{"name":"n","uri":"u"}"#).as_deref(),
+                Some("n")
+            );
+            assert_eq!(target(method, r#"{"uri":"u"}"#), None, "{method}");
+        }
+    }
+
+    #[test]
+    fn prefers_name_over_uri_for_a_method_that_defines_neither() {
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"m","params":{"name":"n","uri":"u"}}"#;
         assert_eq!(parse(body).unwrap().target.as_deref(), Some("n"));
     }

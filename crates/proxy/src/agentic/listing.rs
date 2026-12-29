@@ -362,8 +362,8 @@ fn filter_document(doc: &mut Value, field: &str, keep: &dyn Fn(&str) -> bool) ->
 
     let before = entries.len();
     // An entry whose identity cannot be read is kept. Hiding it would be a
-    // guess, and the enforcer would not refuse a call it cannot name either.
-    entries.retain(|e| match identity(e) {
+    // guess, and a client cannot call what has no name either.
+    entries.retain(|e| match identity(field, e) {
         Some(name) => keep(name),
         None => true,
     });
@@ -376,16 +376,14 @@ fn filter_document(doc: &mut Value, field: &str, keep: &dyn Fn(&str) -> bool) ->
     }
 }
 
-/// An entry's identity, by the rule the request path uses: `name`, then `uri`.
+/// An entry's identity: the member a call names it by.
 ///
-/// [`super::jsonrpc::Envelope`] resolves a call's target as `params.name`
-/// falling back to `params.uri`, so a tool is identified by its name, a
-/// resource by its URI, and a prompt by its name -- on both sides.
-fn identity(entry: &Value) -> Option<&str> {
-    entry
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| entry.get("uri").and_then(Value::as_str))
+/// [`super::jsonrpc::target_member`] resolves a call's target the same way, so
+/// a tool is identified by its name, a resource by its URI, and a prompt by its
+/// name -- on both sides. A resource has a `name` too, but that is a label.
+fn identity<'a>(field: &str, entry: &'a Value) -> Option<&'a str> {
+    let member = if field == "resources" { "uri" } else { "name" };
+    entry.get(member).and_then(Value::as_str)
 }
 
 #[cfg(test)]
@@ -522,12 +520,12 @@ mod tests {
         assert_eq!(names_in(&body), ["keep"]);
     }
 
-    /// Resources are identified by `uri`, matching the fallback the request
-    /// path uses when `params.name` is absent.
+    /// Resources are identified by `uri`, as the request path does. Their
+    /// `name` is a label the server chose, and every resource has one.
     #[test]
     fn resources_are_matched_on_their_uri() {
         let body = br#"{"jsonrpc":"2.0","id":1,"result":{"resources":[
-            {"uri":"file:///public/a.txt"},{"uri":"file:///secret/b.txt"}]}}"#;
+            {"name":"a","uri":"file:///public/a.txt"},{"name":"b","uri":"file:///secret/b.txt"}]}}"#;
         let Filtered::Rewritten { body, hidden } = filter(
             body,
             Framing::Json,

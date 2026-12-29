@@ -199,6 +199,14 @@ pub enum DenyReason {
         /// The tool or resource that was refused.
         target: String,
     },
+    /// The method must name a tool, resource or prompt and names none, so the
+    /// route's lists cannot be applied to it.
+    TargetMissing {
+        /// The method being invoked.
+        method: String,
+        /// The member of `params` that should have held it.
+        member: &'static str,
+    },
     /// The method itself is not permitted on this route.
     MethodNotAllowed {
         /// The method that was refused.
@@ -219,9 +227,9 @@ impl DenyReason {
     /// refused rather than only counted.
     pub fn method(&self) -> Option<&str> {
         match self {
-            Self::TargetNotAllowed { method, .. } | Self::MethodNotAllowed { method } => {
-                Some(method)
-            }
+            Self::TargetNotAllowed { method, .. }
+            | Self::TargetMissing { method, .. }
+            | Self::MethodNotAllowed { method } => Some(method),
             Self::HeaderBodyMismatch { .. }
             | Self::ParamHeaderMismatch { .. }
             | Self::UnvalidatedProtocolVersion { .. }
@@ -235,6 +243,7 @@ impl DenyReason {
         match self {
             Self::TargetNotAllowed { target, .. } => Some(target),
             Self::MethodNotAllowed { .. }
+            | Self::TargetMissing { .. }
             | Self::HeaderBodyMismatch { .. }
             | Self::ParamHeaderMismatch { .. }
             | Self::UnvalidatedProtocolVersion { .. }
@@ -285,6 +294,10 @@ impl std::fmt::Display for DenyReason {
                 "protocol version {claimed:?} is not a known MCP revision; accepted are \
                  {FIRST_VALIDATED_VERSION} and later, and {}",
                 EARLIER_REVISIONS.join(", ")
+            ),
+            Self::TargetMissing { method, member } => write!(
+                f,
+                "{method} without a params.{member} string cannot be checked against this route's lists"
             ),
             Self::TargetNotAllowed { method, target } => {
                 write!(f, "{target:?} is not permitted for {method} on this route")
@@ -555,6 +568,17 @@ pub fn evaluate(policy: &Policy, headers: &[(String, String)], body: &[u8]) -> D
                     reason: DenyReason::TargetNotAllowed {
                         method: method.to_string(),
                         target: target.to_string(),
+                    },
+                };
+            }
+        } else if let Some(member) = jsonrpc::target_member(method) {
+            // Not "names nothing, so nothing to refuse": the server may still
+            // act on something this proxy could not read.
+            if !policy.allowed_targets.is_empty() || !policy.denied_targets.is_empty() {
+                return Decision::Deny {
+                    reason: DenyReason::TargetMissing {
+                        method: method.to_string(),
+                        member,
                     },
                 };
             }
@@ -1436,6 +1460,108 @@ mod tests {
             assert!(!version_is_validated(""));
             assert!(!version_is_validated("2026-07-28-extra"));
         }
+    }
+
+    /// The server reads `params.uri` and ignores a `name` next to it, so the
+    /// lists apply to the URI whatever `name` says, on every revision.
+    #[test]
+    fn a_name_next_to_a_resource_uri_does_not_change_what_is_checked() {
+        let mut allow = permissive_policy();
+        allow.allowed_targets = ["docs://a".to_string()].into_iter().collect();
+        let mut deny = permissive_policy();
+        deny.denied_targets = ["docs://b".to_string()].into_iter().collect();
+        for policy in [&allow, &deny] {
+            for method in ["resources/read", "resources/subscribe"] {
+                for name in [r#""docs://a""#, "null", "7"] {
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"name":{name},"uri":"docs://b"}}}}"#
+                    );
+                    for version in ["2025-11-25", "2026-07-28"] {
+                        let headers = headers_from(&[("mcp-protocol-version", version)]);
+                        assert_eq!(
+                            evaluate(policy, &headers, body.as_bytes()),
+                            Decision::Deny {
+                                reason: DenyReason::TargetNotAllowed {
+                                    method: method.into(),
+                                    target: "docs://b".into(),
+                                }
+                            },
+                            "{version} {body}"
+                        );
+                    }
+                }
+            }
+            let allowed = br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"docs://a"}}"#;
+            assert!(matches!(
+                evaluate(
+                    policy,
+                    &headers_from(&[("mcp-protocol-version", "2025-11-25")]),
+                    allowed
+                ),
+                Decision::Allow { .. }
+            ));
+        }
+    }
+
+    /// `Mcp-Name` mirrors the URI on `resources/read`, not a stray `name`.
+    #[test]
+    fn mcp_name_is_compared_with_the_resource_uri() {
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"name":"docs://a","uri":"docs://b"}}"#;
+        let with = |name| {
+            headers_from(&[
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "resources/read"),
+                ("mcp-name", name),
+            ])
+        };
+        assert!(matches!(
+            evaluate(&permissive_policy(), &with("docs://a"), body),
+            Decision::Deny {
+                reason: DenyReason::HeaderBodyMismatch { .. }
+            }
+        ));
+        assert!(matches!(
+            evaluate(&permissive_policy(), &with("docs://b"), body),
+            Decision::Allow { .. }
+        ));
+    }
+
+    /// A call that names nothing readable cannot pass a list, and without a
+    /// list there is nothing to check it against.
+    #[test]
+    fn a_call_without_a_readable_target_does_not_pass_a_list() {
+        let headers = headers_from(&[("mcp-protocol-version", "2025-11-25")]);
+        for (method, params) in [
+            ("resources/read", r#"{"name":"docs://a"}"#),
+            ("resources/read", r#"{"uri":["docs://b"]}"#),
+            ("tools/call", r#"{"name":null}"#),
+            ("prompts/get", "{}"),
+        ] {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            let mut listed = permissive_policy();
+            listed.denied_targets = ["docs://b".to_string()].into_iter().collect();
+            let Decision::Deny { reason } = evaluate(&listed, &headers, body.as_bytes()) else {
+                panic!("{body} passed the deny list");
+            };
+            assert!(
+                matches!(reason, DenyReason::TargetMissing { .. }),
+                "{reason}"
+            );
+            assert_eq!(reason.method(), Some(method));
+            assert!(matches!(
+                evaluate(&permissive_policy(), &headers, body.as_bytes()),
+                Decision::Allow { .. }
+            ));
+        }
+        // A listing names nothing by design and still passes.
+        let mut listed = permissive_policy();
+        listed.allowed_targets = ["docs://a".to_string()].into_iter().collect();
+        let list = br#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#;
+        assert!(matches!(
+            evaluate(&listed, &headers, list),
+            Decision::Allow { .. }
+        ));
     }
 }
 
