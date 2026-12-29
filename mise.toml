@@ -9,7 +9,8 @@ ZENTINEL_CONFIG = "config/zentinel.kdl"
 ZENTINEL_WORKERS = "0"
 
 [tools]
-rust = "1.92.0"
+# Keep in step with rust-toolchain.toml.
+rust = "1.99.1"
 # These cargo tools are not recognized by mise yet, commenting out to avoid warnings
 # cargo-audit = "latest"
 # cargo-tarpaulin = "latest"
