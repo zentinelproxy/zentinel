@@ -120,6 +120,11 @@ impl Granted {
         {
             return false;
         }
+        // A grant covers "requests that name none", such as a listing. A call
+        // that must name something and does not is not one of them.
+        if target.is_none() && super::jsonrpc::target_member(method).is_some() {
+            return false;
+        }
         self.matched.iter().any(|g| g.allows(method, target))
     }
 
@@ -397,5 +402,19 @@ mod tests {
         assert!(g.permits(Some("tools/list"), None));
         assert!(!g.permits(Some("prompts/get"), Some("greet")));
         assert!(!g.permits(Some("resources/list"), None));
+    }
+
+    /// A grant covers requests that name nothing, such as a listing, but not a
+    /// call that should name something and does not.
+    #[test]
+    fn a_call_that_names_nothing_is_not_granted() {
+        let granted =
+            Granted::from_matching([grant(("scope", "a"), &[], &["docs://a"], &[])].iter());
+        assert!(granted.permits(Some("resources/read"), Some("docs://a")));
+        assert!(!granted.permits(Some("resources/read"), Some("docs://b")));
+        for method in ["resources/read", "tools/call", "prompts/get"] {
+            assert!(!granted.permits(Some(method), None), "{method}");
+        }
+        assert!(granted.permits(Some("resources/list"), None));
     }
 }

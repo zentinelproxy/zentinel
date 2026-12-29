@@ -638,6 +638,34 @@ fn an_allowed_call_on_a_plain_route_is_recorded() {
     s.assert_nothing_secret(&[]);
 }
 
+/// A `resources/read` is judged and recorded by its `uri`, which is what the
+/// server reads. A `name` next to it changes neither, and a read that names no
+/// resource does not get past the route's deny list.
+#[test]
+fn a_name_next_to_a_resource_uri_is_not_what_is_judged() {
+    let s = setup();
+    let read = |params: Value| {
+        json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":params}).to_string()
+    };
+    let names = [json!("file:///allowed"), Value::Null, json!(7)];
+    for (sent, name) in names.iter().enumerate() {
+        let r = s.post_plain("/plain", &read(json!({"name":name,"uri":"forbidden"})));
+        assert_eq!(r.status, 403, "{name}: {r:?}");
+        let events = s.events_named("forbidden", sent + 1);
+        assert_eq!(events[sent]["mcp"]["decision"], "denied", "{events:#?}");
+    }
+    let r = s.post_plain("/plain", &read(json!({"name":"file:///allowed"})));
+    assert_eq!(r.status, 403, "{r:?}");
+
+    // A stray `name` that the list refuses does not refuse the resource.
+    let r = s.post_plain(
+        "/plain",
+        &read(json!({"name":"forbidden","uri":"file:///ok"})),
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(s.event_named("file:///ok")["mcp"]["decision"], "allowed");
+}
+
 /// A call on a multiplexing route carries the name the client sent and the
 /// name the upstream knows, and the upstream the prefix chose. The gateway's
 /// session token, which carries the upstream sessions, is recorded only as

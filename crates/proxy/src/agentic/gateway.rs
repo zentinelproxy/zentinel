@@ -469,10 +469,9 @@ pub fn request_headers(body: &Value, state: &UpstreamState) -> Vec<(&'static str
             method,
             Some("tools/call" | "prompts/get" | "resources/read")
         ) {
-            let name = body
-                .pointer("/params/name")
-                .or_else(|| body.pointer("/params/uri"))
-                .and_then(Value::as_str);
+            let name = method
+                .and_then(super::jsonrpc::target_member)
+                .and_then(|member| body.get("params")?.get(member)?.as_str());
             if let Some(n) = name {
                 headers.push((mcp::HEADER_NAME, mcp::encode_header_value(n)));
             }

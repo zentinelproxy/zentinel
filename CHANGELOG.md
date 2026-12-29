@@ -132,6 +132,17 @@ for details.
 
 ## [Unreleased]
 
+### Security
+
+- **MCP routes judge `resources/read` by `params.uri`, the member the server
+  reads.** A `name` next to the `uri` was used instead, so a client could read
+  a resource that the route's `tools` lists or a caller's grants refuse, and
+  the audit log recorded the other name. `resources/subscribe` and
+  `resources/unsubscribe` are judged the same way.
+- On a route with `tools` lists or grants, `tools/call`, `prompts/get` and the
+  three methods above are refused when they do not name what they act on.
+- `resources/list` hides resources by their `uri`, not by their `name`.
+
 ## [26.12_25] - 2026-12-27
 
 **Crate version:** 0.6.92

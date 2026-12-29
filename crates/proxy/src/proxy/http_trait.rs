@@ -7352,7 +7352,17 @@ impl ZentinelProxy {
         // Rewrite the call to the name the upstream knows it by.
         let mut outbound: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        for field in ["name", "uri"] {
+        // Only the member the upstream reads: a stray `name` next to a `uri`
+        // must not be the one that is rewritten.
+        let member = outbound
+            .get("method")
+            .and_then(|m| m.as_str())
+            .and_then(crate::agentic::jsonrpc::target_member);
+        let fields: &[&str] = match &member {
+            Some(member) => std::slice::from_ref(member),
+            None => &["name", "uri"],
+        };
+        for &field in fields {
             if let Some(params) = outbound.get_mut("params").and_then(|p| p.as_object_mut()) {
                 if params.get(field).and_then(|v| v.as_str()) == Some(target) {
                     params.insert(field.to_string(), serde_json::Value::from(bare.clone()));

@@ -731,8 +731,9 @@ status: the body the client sent is rewritten again for the fallback.
 ### McpConfig
 
 The route's `mcp` block. Method and tool policy is resolved from the JSON-RPC
-request body (`method`, and `params.name` or `params.uri`), never from the
-mirrored `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers. A mirrored
+request body (`method`, and `params.uri` for `resources/read`,
+`resources/subscribe` and `resources/unsubscribe` or `params.name` for
+`tools/call` and `prompts/get`), never from the mirrored `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers. A mirrored
 header that is present must agree with the body, whatever protocol revision
 the request claims; one that disagrees is refused.
 
