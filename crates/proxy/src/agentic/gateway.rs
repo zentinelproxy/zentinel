@@ -1027,6 +1027,30 @@ mod tests {
         assert!(!h.iter().any(|(k, _)| *k == SESSION_HEADER));
     }
 
+    /// `Mcp-Name` mirrors the member the upstream reads: the `uri` of a
+    /// resource, whatever a `name` next to it says, and nothing when the
+    /// member is missing.
+    #[test]
+    fn the_mirrored_name_of_a_resource_is_its_uri() {
+        let name_for = |method: &str, params: Value| {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            request_headers(&body, &UpstreamState::modern())
+                .into_iter()
+                .find(|(k, _)| *k == mcp::HEADER_NAME)
+                .map(|(_, v)| v)
+        };
+        let both = serde_json::json!({"name":"docs://a","uri":"docs://b"});
+        assert_eq!(
+            name_for("resources/read", both.clone()).as_deref(),
+            Some("docs://b")
+        );
+        assert_eq!(name_for("tools/call", both).as_deref(), Some("docs://a"));
+        assert_eq!(
+            name_for("resources/read", serde_json::json!({"name":"docs://a"})),
+            None
+        );
+    }
+
     /// A 2026-07-28 client's own capabilities are kept; its version is set to
     /// the upstream's.
     #[test]

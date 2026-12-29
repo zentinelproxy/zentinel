@@ -368,6 +368,29 @@ fn a_per_tool_rate_limit_applies_to_a_multiplexed_tool_call() {
     );
 }
 
+/// A multiplexing route serves no resources. A tool name next to the `uri` does
+/// not turn a `resources/read` into a call that is routed by that name.
+#[test]
+fn a_resource_read_is_not_routed_by_a_name_next_to_its_uri() {
+    let setup = setup("\"inspector\"", INSPECTOR);
+    for params in [
+        serde_json::json!({"name": "a.search", "uri": "docs://not-for-you"}),
+        serde_json::json!({"uri": "docs://not-for-you"}),
+    ] {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": params
+        })
+        .to_string();
+        let (_, raw) = send(setup.port, "POST", &body, "");
+        assert!(raw.contains("\"error\""), "{raw}");
+    }
+    let seen = setup.upstream_requests();
+    assert!(
+        !seen.iter().any(|b| b.contains("not-for-you")),
+        "a resource request reached an MCP server: {seen:?}"
+    );
+}
+
 impl Setup {
     /// Every request either MCP server has been sent.
     fn upstream_requests(&self) -> Vec<String> {
