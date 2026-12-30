@@ -133,6 +133,17 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A gRPC agent no longer logs an error when the proxy stops.** The agent
+  server logged `Stream error` at ERROR, with `h2 protocol error: error reading
+  a body from connection` and a broken pipe, for each of the proxy's
+  connections whenever the proxy stopped or restarted, or a connection was
+  reset. It is logged at DEBUG now, as `Stream closed by the proxy`, as the UDS
+  server does not log a connection the proxy closes between messages. Other
+  errors on a stream are still logged at ERROR. Agents get this once they are
+  built on this `zentinel-agent-protocol`.
+
 ## [26.12_26] - 2026-12-29
 
 **Crate version:** 0.6.93

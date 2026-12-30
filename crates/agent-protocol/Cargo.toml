@@ -47,6 +47,9 @@ anyhow = { workspace = true }
 
 # HTTP
 http = { workspace = true }
+# Tells a gRPC stream the proxy closed from a protocol error; already in the
+# dependency graph through tonic, so this adds no new crate to the build.
+h2 = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 
 # TLS (for custom certificate verification)
