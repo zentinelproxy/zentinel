@@ -301,6 +301,37 @@ async fn spawn_event<F, Fut>(
     });
 }
 
+/// Whether `status`, which ended a stream from the proxy, says only that the
+/// proxy went away: its connection ended under the open stream, as it does
+/// when the proxy stops or restarts, or when the connection is reset.
+///
+/// That is not an error of the agent's, and is not logged as one; the UDS
+/// server does not log a connection the proxy closes between messages either.
+/// A protocol error on the stream is still an error. (A stream the proxy
+/// resets with CANCEL ends without an error.)
+fn closed_by_proxy(status: &Status) -> bool {
+    // tonic keeps what it was made from as the source: the h2 error, or the
+    // hyper error that holds it.
+    let mut source = std::error::Error::source(status);
+    while let Some(err) = source {
+        let io = match err.downcast_ref::<h2::Error>() {
+            Some(h2) => h2.get_io(),
+            None => err.downcast_ref::<std::io::Error>(),
+        };
+        if let Some(io) = io {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        source = err.source();
+    }
+    false
+}
+
 type ProcessResponseStream = Pin<Box<dyn Stream<Item = Result<AgentToProxy, Status>> + Send>>;
 type ControlResponseStream =
     Pin<Box<dyn Stream<Item = Result<grpc_v2::ProxyControl, Status>> + Send>>;
@@ -331,6 +362,10 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
             while let Some(result) = inbound.next().await {
                 let msg = match result {
                     Ok(m) => m,
+                    Err(e) if closed_by_proxy(&e) => {
+                        debug!(agent_id = %agent_id, error = %e, "Stream closed by the proxy");
+                        break;
+                    }
                     Err(e) => {
                         error!(agent_id = %agent_id, error = %e, "Stream error");
                         break;
@@ -550,6 +585,14 @@ impl AgentServiceV2 for GrpcAgentHandlerV2 {
             while let Some(result) = inbound.next().await {
                 let msg = match result {
                     Ok(m) => m,
+                    Err(e) if closed_by_proxy(&e) => {
+                        debug!(
+                            agent_id = %agent_id_clone,
+                            error = %e,
+                            "Control stream closed by the proxy"
+                        );
+                        break;
+                    }
                     Err(e) => {
                         error!(agent_id = %agent_id_clone, error = %e, "Control stream error");
                         break;
@@ -1051,6 +1094,143 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// Serves `ProcessStream` and reports how the first stream ended: for an
+    /// error, whether it was closed by the proxy; `None` for no error.
+    struct ClosedProbe(mpsc::Sender<Option<bool>>);
+
+    #[tonic::async_trait]
+    impl AgentServiceV2 for ClosedProbe {
+        type ProcessStreamStream = ProcessResponseStream;
+        type ControlStreamStream = ControlResponseStream;
+
+        async fn process_stream(
+            &self,
+            request: Request<Streaming<ProxyToAgent>>,
+        ) -> Result<Response<Self::ProcessStreamStream>, Status> {
+            let mut inbound = request.into_inner();
+            let tx = self.0.clone();
+            tokio::spawn(async move {
+                while let Some(result) = inbound.next().await {
+                    if let Err(e) = result {
+                        let _ = tx.send(Some(closed_by_proxy(&e))).await;
+                        return;
+                    }
+                }
+                let _ = tx.send(None).await;
+            });
+            Ok(Response::new(
+                Box::pin(tokio_stream::pending()) as Self::ProcessStreamStream
+            ))
+        }
+
+        async fn control_stream(
+            &self,
+            _request: Request<Streaming<grpc_v2::AgentControl>>,
+        ) -> Result<Response<Self::ControlStreamStream>, Status> {
+            Err(Status::unimplemented("not probed"))
+        }
+
+        async fn process_event(
+            &self,
+            _request: Request<ProxyToAgent>,
+        ) -> Result<Response<AgentToProxy>, Status> {
+            Err(Status::unimplemented("not probed"))
+        }
+    }
+
+    /// How the test ends the stream it opened.
+    enum End {
+        /// Drop the connection under the open stream.
+        Connection,
+        /// Reset the stream with this reason.
+        Reset(h2::Reason),
+        /// Leave it to what was sent.
+        Nothing,
+    }
+
+    /// Opens a process stream to a `ClosedProbe` from a bare HTTP/2 client,
+    /// sends it `data` and ends it as `end` says. Returns what the probe
+    /// reported.
+    async fn closed_by_proxy_when(data: &'static [u8], end: End) -> Option<bool> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(AgentServiceV2Server::new(ClosedProbe(tx)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+        let request = http::Request::post(format!(
+            "http://{addr}/zentinel.agent.v2.AgentServiceV2/ProcessStream"
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        stream
+            .send_data(bytes::Bytes::from_static(data), false)
+            .unwrap();
+        // The probe has the stream once its response has started.
+        response.await.unwrap();
+        match end {
+            End::Connection => {
+                connection.abort();
+                let _ = connection.await;
+            }
+            End::Reset(reason) => stream.send_reset(reason),
+            End::Nothing => {}
+        }
+
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the stream ends")
+            .unwrap();
+        drop(stream);
+        server.abort();
+        closed
+    }
+
+    /// An empty `ProxyToAgent`, framed as a gRPC message.
+    const EMPTY_MESSAGE: &[u8] = &[0, 0, 0, 0, 0];
+
+    /// The proxy stops, or restarts, and its connection ends under the open
+    /// stream: the stream ends with a broken pipe. It is not an error.
+    #[tokio::test]
+    async fn a_stream_whose_connection_ends_is_closed_by_the_proxy() {
+        assert_eq!(
+            closed_by_proxy_when(EMPTY_MESSAGE, End::Connection).await,
+            Some(true)
+        );
+    }
+
+    /// A stream reset with an error code ends with an HTTP/2 error, which is
+    /// still logged as one.
+    #[tokio::test]
+    async fn a_stream_reset_with_an_error_is_not_closed_by_the_proxy() {
+        assert_eq!(
+            closed_by_proxy_when(EMPTY_MESSAGE, End::Reset(h2::Reason::INTERNAL_ERROR)).await,
+            Some(false)
+        );
+    }
+
+    /// A message the server cannot read ends the stream with an error that
+    /// is still logged as one.
+    #[tokio::test]
+    async fn a_malformed_message_is_not_closed_by_the_proxy() {
+        // Compressed, with no `grpc-encoding` to say how.
+        assert_eq!(
+            closed_by_proxy_when(&[1, 0, 0, 0, 0], End::Nothing).await,
+            Some(false)
+        );
     }
 
     /// A gRPC agent reads the chain in order; an empty list is no chain.

@@ -7763,6 +7763,7 @@ dependencies = [
  "criterion",
  "dashmap 6.2.1",
  "futures",
+ "h2",
  "http",
  "hyper-rustls",
  "hyper-util",
