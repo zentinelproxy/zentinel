@@ -588,6 +588,12 @@ pub struct RequestContext {
     /// a healthy backend out of rotation by sending bodies an agent refuses.
     pub(crate) request_refused_by_agent: bool,
 
+    /// The proxy refused the request itself: no route matched it (404), its
+    /// body is over `max-body-size` (413), or its headers are over the
+    /// header limits (431). The refusal was logged where it was decided, and
+    /// the error that ends the request is that refusal, not a failure.
+    pub(crate) request_refused_by_proxy: bool,
+
     // === Body Decompression ===
     /// Whether decompression is enabled for body inspection
     pub(crate) decompression_enabled: bool,
@@ -908,6 +914,7 @@ impl RequestContext {
             agent_block: None,
             response_blocked: false,
             request_refused_by_agent: false,
+            request_refused_by_proxy: false,
             a2a_method: None,
             jsonrpc_refusal: None,
             a2a_card: None,
@@ -1210,6 +1217,12 @@ impl RequestContext {
     #[inline]
     pub fn set_selected_upstream_address(&mut self, address: impl Into<String>) {
         self.selected_upstream_address = Some(address.into());
+    }
+
+    /// Whether the error that ends this request is a refusal, by an agent
+    /// or by the proxy, that was logged where it was decided.
+    pub(crate) fn refusal_logged(&self) -> bool {
+        self.request_refused_by_agent || self.request_refused_by_proxy
     }
 
     /// Start a new attempt at the request by ending the one before it.

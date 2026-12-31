@@ -251,7 +251,7 @@ struct Setup {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
     chunks: Arc<Mutex<Vec<Seen>>>,
-    _proxy: ProxyProcess,
+    proxy: ProxyProcess,
     _rt: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -360,7 +360,7 @@ observability {{
         port,
         seen,
         chunks,
-        _proxy: proxy,
+        proxy,
         _rt: rt,
         _dir: dir,
     }
@@ -461,4 +461,41 @@ fn hybrid_mode_refused_buffered_part_never_reaches_the_upstream() {
 #[test]
 fn stream_mode_refused_chunk_never_reaches_the_upstream() {
     check("stream");
+}
+
+/// A refusal on the body is the agent's answer, logged where the agent
+/// decided. The upstream request it abandons was logged again as a proxy
+/// error: a WARN from `error_while_proxy`, an ERROR from `fail_to_proxy` and
+/// Pingora's "Fail to proxy" at ERROR, for every refused body.
+fn check_refusal_log(mode: &str) {
+    let setup = setup(mode);
+    // What the setup logged while it waited for the agent is counted out.
+    std::thread::sleep(Duration::from_millis(500));
+    let before = setup.proxy.output();
+
+    let resp = post(setup.port, "{\"do\":\"block-me\"}");
+    assert_eq!(resp.status, 403, "{mode}: {resp:?}");
+    let resp = chunked(
+        setup.port,
+        &["{\"first\":\"innocent-429\",", "\"do\":\"rate-limit-me\"}"],
+    );
+    assert_eq!(resp.status, 429, "{mode}: {resp:?}");
+    // The errors, if any, are logged after the response is sent.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let after = setup.proxy.output();
+    let added = |what: &str| after.matches(what).count() - before.matches(what).count();
+    assert_eq!(added("Request blocked by agent"), 2, "{mode}: {after}");
+    assert_eq!(added("ERROR"), 0, "{mode}: {after}");
+    assert_eq!(added("Error during proxy operation"), 0, "{mode}: {after}");
+}
+
+#[test]
+fn buffer_mode_refused_body_is_not_logged_as_a_proxy_error() {
+    check_refusal_log("buffer");
+}
+
+#[test]
+fn stream_mode_refused_chunk_is_not_logged_as_a_proxy_error() {
+    check_refusal_log("stream");
 }
