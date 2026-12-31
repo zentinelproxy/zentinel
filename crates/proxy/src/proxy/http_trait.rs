@@ -352,6 +352,7 @@ impl ZentinelProxy {
             );
 
             self.metrics.record_blocked_request("header_count_exceeded");
+            ctx.request_refused_by_proxy = true;
             return Err(header_fields_too_large("Too many headers"));
         }
 
@@ -372,6 +373,7 @@ impl ZentinelProxy {
                 );
 
                 self.metrics.record_blocked_request("header_size_exceeded");
+                ctx.request_refused_by_proxy = true;
                 return Err(header_fields_too_large("Headers too large"));
             }
         }
@@ -1045,6 +1047,8 @@ impl ProxyHttp for ZentinelProxy {
                     route_matcher.match_request(&request_info)
                 };
 
+                // Refused here, and logged below: no route, no failure.
+                ctx.request_refused_by_proxy |= matched.is_none();
                 let route_match = matched.ok_or_else(|| {
                     warn!(
                         correlation_id = %ctx.trace_id,
@@ -1746,6 +1750,7 @@ impl ProxyHttp for ZentinelProxy {
                     "Request body size limit exceeded"
                 );
                 self.metrics.record_blocked_request("body_size_exceeded");
+                ctx.request_refused_by_proxy = true;
                 return Err(body_too_large());
             }
         }
@@ -2469,6 +2474,7 @@ impl ProxyHttp for ZentinelProxy {
                     "Request body size limit exceeded"
                 );
                 self.metrics.record_blocked_request("body_size_exceeded");
+                ctx.request_refused_by_proxy = true;
                 return Err(body_too_large());
             }
         }
@@ -4735,8 +4741,10 @@ impl ProxyHttp for ZentinelProxy {
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _error: &Error) -> bool {
         // A WebSocket the proxy closed itself, for a frame it could not
         // decode or because an agent closed it, was logged where it happened.
-        // A request a builtin handler answered has not failed.
-        ctx.websocket_closed_by_proxy || ctx.builtin_answered
+        // A request a builtin handler answered has not failed, and neither
+        // has one an agent or the proxy refused, which was logged where the
+        // refusal was decided.
+        ctx.websocket_closed_by_proxy || ctx.builtin_answered || ctx.refusal_logged()
     }
 
     /// Handle fatal proxy errors by generating custom error pages.
@@ -4824,15 +4832,26 @@ impl ProxyHttp for ZentinelProxy {
                 "Nothing of the blocked response was sent, answering with the block response"
             );
         } else {
-            error!(
-                correlation_id = %ctx.trace_id,
-                route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-                upstream = ctx.upstream.as_deref().unwrap_or("unknown"),
-                error_type = ?e.etype(),
-                error = %e,
-                error_code = error_code,
-                "Proxy error occurred"
-            );
+            if ctx.refusal_logged() {
+                // An agent refused the request, or the proxy did itself,
+                // logged where that was decided. The refusal is the
+                // answer, written below; nothing failed.
+                debug!(
+                    correlation_id = %ctx.trace_id,
+                    status = error_code,
+                    "Answering a refused request"
+                );
+            } else {
+                error!(
+                    correlation_id = %ctx.trace_id,
+                    route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                    upstream = ctx.upstream.as_deref().unwrap_or("unknown"),
+                    error_type = ?e.etype(),
+                    error = %e,
+                    error_code = error_code,
+                    "Proxy error occurred"
+                );
+            }
 
             // Record the error in metrics
             self.metrics
@@ -4963,18 +4982,30 @@ impl ProxyHttp for ZentinelProxy {
                 | ErrorType::ConnectRefused
         );
 
-        // Log the error with context
-        warn!(
-            correlation_id = %ctx.trace_id,
-            route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
-            upstream = %upstream_id,
-            peer_address = %peer.address(),
-            error_type = ?error_type,
-            error = %e,
-            client_reused = client_reused,
-            is_retryable = is_retryable,
-            "Error during proxy operation"
-        );
+        if ctx.refusal_logged() {
+            // The upstream request was abandoned because the request was
+            // refused on its body, by an agent or for a limit, which was
+            // logged where that was decided. Nothing failed.
+            debug!(
+                correlation_id = %ctx.trace_id,
+                upstream = %upstream_id,
+                error_type = ?error_type,
+                "Upstream request abandoned for a refusal"
+            );
+        } else {
+            // Log the error with context
+            warn!(
+                correlation_id = %ctx.trace_id,
+                route_id = ctx.route_id.as_deref().unwrap_or("unknown"),
+                upstream = %upstream_id,
+                peer_address = %peer.address(),
+                error_type = ?error_type,
+                error = %e,
+                client_reused = client_reused,
+                is_retryable = is_retryable,
+                "Error during proxy operation"
+            );
+        }
 
         // Metrics tracking
         self.metrics
@@ -9015,6 +9046,7 @@ impl ZentinelProxy {
                     "Request body size limit exceeded ({what})"
                 );
                 self.metrics.record_blocked_request("body_size_exceeded");
+                ctx.request_refused_by_proxy = true;
                 return Err(Error::explain(
                     ErrorType::HTTPStatus(413),
                     "Request body exceeds the configured limit",

@@ -133,6 +133,19 @@ for details.
 
 ## [Unreleased]
 
+### Fixed
+- **A request the proxy or an agent refuses is no longer logged as a proxy
+  error.** A request no route matches (404), a body over `max-body-size`
+  (413), headers over the header limits (431), and an agent's block, redirect
+  or challenge on the request body are logged where they are decided. The
+  request was then logged again as a failure, with two ERROR lines,
+  `Proxy error occurred` and Pingora's `Fail to proxy` (or
+  `Fail to filter request`), and a WARN `Error during proxy operation` when
+  the upstream had been contacted. Those are now DEBUG lines, or not written.
+  On a listener open to the internet, every request for a host the proxy does
+  not serve wrote the two ERROR lines. The counts in the blocked requests
+  metric are unchanged.
+
 ## [26.12_26] - 2026-12-29
 
 **Crate version:** 0.6.93
